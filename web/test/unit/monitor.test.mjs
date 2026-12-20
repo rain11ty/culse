@@ -31,14 +31,15 @@ test("quota order and warning use exact, uncapped ratios, with unmetered nodes l
 });
 
 test("expiry keeps expired nodes, includes day 14 and sorts unknown dates last", () => {
+  const now = Date.now();
   const date = (offset) => {
-    const d = new Date();
+    const d = new Date(now);
     d.setDate(d.getDate() + offset);
     return { expires_at: [d.getFullYear(), String(d.getMonth() + 1).padStart(2, "0"), String(d.getDate()).padStart(2, "0")].join("-") };
   };
   const list = [date(-1), date(0), date(14), date(15), {}, { expires_at: "2026-02-29" }];
-  assert.deepEqual(list.map(n => matchesFilter(n, "expiring", 85)), [true, true, true, false, false, false]);
-  assert.deepEqual([list[4], list[3], list[0], list[1], list[2], list[5]].sort(compareExpiry), list);
+  assert.deepEqual(list.map(n => matchesFilter(n, "expiring", 85, now)), [true, true, true, false, false, false]);
+  assert.deepEqual([list[4], list[3], list[0], list[1], list[2], list[5]].sort((a, b) => compareExpiry(a, b, now)), list);
 });
 
 test("remaining is based on the billed counter and daily allowance on fractional UTC days", () => {

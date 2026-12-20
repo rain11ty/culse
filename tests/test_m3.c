@@ -133,6 +133,9 @@ static void test_geoip_resolution(void) {
     assert(strcmp(r.region, "ZZ") == 0 && strcmp(r.name, "ZZ") == 0 && !r.has_coords);
     culse_geoip_describe("X1", &r);
     assert(!r.region[0] && !r.has_coords);
+    char bad_iso[3] = { (char)0xe9, 'A', '\0' };
+    culse_geoip_describe(bad_iso, &r);
+    assert(!r.region[0] && !r.has_coords);
     culse_geoip_describe("", &r);
     assert(r.region[0] == '\0' && r.name[0] == '\0' && !r.has_coords);
     culse_geoip_describe(NULL, &r);
@@ -4222,6 +4225,9 @@ static void test_origin_check(void) {
     assert(origin_post(port, "[::1]:8080", "http://[::1]:8080", out, sizeof(out)) == 200);
     assert(raw_request(port, "POST /api/logout HTTP/1.1\r\nHost: probe.example.com\r\n"
                        "X-Forwarded-Proto: https\r\nOrigin: https://probe.example.com:443\r\n"
+                       "Content-Length: 0\r\nConnection: close\r\n\r\n", out, sizeof(out)) == 200);
+    assert(raw_request(port, "POST /api/logout HTTP/1.1\r\nHost: probe.example.com\r\n"
+                       "X-Forwarded-Proto: https, http\r\nOrigin: https://probe.example.com:443\r\n"
                        "Content-Length: 0\r\nConnection: close\r\n\r\n", out, sizeof(out)) == 200);
     /* ...another site, another port, "null" and a non-web scheme do not */
     assert(origin_post(port, host, "http://evil.example", out, sizeof(out)) == 403);

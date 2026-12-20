@@ -22,17 +22,17 @@ export function compareQuota(a: NodeState, b: NodeState): number {
   return fraction(b) - fraction(a);
 }
 
-export function compareExpiry(a: NodeState, b: NodeState): number {
-  const left = daysLeft(a.expires_at), right = daysLeft(b.expires_at);
+export function compareExpiry(a: NodeState, b: NodeState, now = Date.now()): number {
+  const left = daysLeft(a.expires_at, now), right = daysLeft(b.expires_at, now);
   if (left === null || right === null) return Number(left === null) - Number(right === null);
   return left - right;
 }
 
-export function matchesFilter(n: NodeState, filter: NodeFilter, warnPct: number): boolean {
+export function matchesFilter(n: NodeState, filter: NodeFilter, warnPct: number, now = Date.now()): boolean {
   if (filter === "offline") return !n.online;
   if (filter === "warning") return warnPct > 0 && fraction(n) >= warnPct / 100;
   if (filter === "expiring") {
-    const days = daysLeft(n.expires_at);
+    const days = daysLeft(n.expires_at, now);
     return days !== null && days <= EXPIRY_SOON_DAYS;
   }
   return true;

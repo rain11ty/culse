@@ -120,14 +120,13 @@ static void settle(culse_hub_t *hub) {
     }
 }
 
-static void observe(culse_hub_t *hub, const culse_alert_cfg_t *cfg, const char *kind, const char *node,
+static bool observe(culse_hub_t *hub, const culse_alert_cfg_t *cfg, const char *kind, const char *node,
                     const char *detail, int64_t duration, culse_receipt_t *receipt, bool report) {
     if (hub->event_count == CULSE_ALERT_QUEUE_CAP) settle(hub);
     /* Each waiting receipt owns a slot in the same bounded queue. */
     if (hub->event_count == CULSE_ALERT_QUEUE_CAP) {
         CULSE_LOGW("events", "no free receipt slot");
-        culse_receipt_release(receipt);
-        return;
+        return false;
     }
     alert_delivery_t *job = &hub->events[hub->event_count++];
     *job = (alert_delivery_t){ .receipt = receipt, .report = report };
@@ -136,12 +135,17 @@ static void observe(culse_hub_t *hub, const culse_alert_cfg_t *cfg, const char *
         if (enabled(cfg, ch))
             job->ids[ch] = record(hub, kind, node, detail, ch, CULSE_EVENT_QUEUED, duration);
     }
+    return true;
 }
 
-void hub_record_report(culse_hub_t *hub, const culse_alert_cfg_t *cfg, const char *kind,
+bool hub_record_report(culse_hub_t *hub, const culse_alert_cfg_t *cfg, const char *kind,
                        const char *node, culse_receipt_t *receipt) {
+    if (!observe(hub, cfg, kind, !strcmp(kind, "traffic_daily_limit") ? node : "", "", 0, receipt, true)) {
+        return false;
+    }
+    /* The report delivery list owns this extra reference while the event is pending. */
     culse_receipt_retain(receipt);
-    observe(hub, cfg, kind, !strcmp(kind, "traffic_daily_limit") ? node : "", "", 0, receipt, true);
+    return true;
 }
 
 static bool dispatch(culse_hub_t *hub, const culse_alert_cfg_t *cfg, const char *kind, const char *node,
@@ -155,7 +159,11 @@ static bool dispatch(culse_hub_t *hub, const culse_alert_cfg_t *cfg, const char 
     if (hub->event_count == CULSE_ALERT_QUEUE_CAP) return false;
     culse_receipt_t *receipt = culse_alert_track(cfg, kind, node, message);
     if (!receipt) return false;
-    observe(hub, cfg, kind, node, detail, duration, receipt, false);
+    if (!observe(hub, cfg, kind, node, detail, duration, receipt, false)) {
+        /* The worker still owns its reference and will release it after delivery. */
+        culse_receipt_release(receipt);
+        return false;
+    }
     return true;
 }
 

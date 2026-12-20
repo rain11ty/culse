@@ -295,7 +295,7 @@ void hub_admin_alert_history(culse_hub_t *hub, hub_conn_t *c, const hub_http_ctx
 /* events.c: only the hub loop mutates history and active outages */
 bool hub_notify(culse_hub_t *hub, const culse_alert_cfg_t *cfg, const char *kind,
                 const char *node, const char *detail, const char *message);
-void hub_record_report(culse_hub_t *hub, const culse_alert_cfg_t *cfg, const char *kind,
+bool hub_record_report(culse_hub_t *hub, const culse_alert_cfg_t *cfg, const char *kind,
                        const char *node, culse_receipt_t *receipt);
 void hub_record_test(culse_hub_t *hub, const culse_alert_test_status_t *test);
 bool hub_notify_offline(culse_hub_t *hub, culse_node_live_t *lv, uint64_t now_ms, int64_t now);

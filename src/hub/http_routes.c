@@ -82,10 +82,15 @@ static bool req_is_https(const hub_conn_t *c, const culse_http_req_t *req) {
     if (!culse_http_header_get(req->headers, req->num_headers, "X-Forwarded-Proto", &v, &vl)) {
         return false;
     }
-    return vl == 5U &&
-           tolower((unsigned char)v[0]) == 'h' && tolower((unsigned char)v[1]) == 't' &&
-           tolower((unsigned char)v[2]) == 't' && tolower((unsigned char)v[3]) == 'p' &&
-           tolower((unsigned char)v[4]) == 's';
+    /* A trusted proxy may pass a comma-separated chain. The left-most value is
+     * the scheme seen by the browser. Whitespace around it is harmless. */
+    const char *start = v;
+    const char *end = v + vl;
+    while (start < end && (*start == ' ' || *start == '\t')) start++;
+    const char *comma = memchr(start, ',', (size_t)(end - start));
+    if (comma != NULL) end = comma;
+    while (end > start && (end[-1] == ' ' || end[-1] == '\t')) end--;
+    return (size_t)(end - start) == 5U && culse_ieq_slice(start, 5U, "https");
 }
 
 /* Browser Origin must match the proxy-normalized scheme, host and effective port. */

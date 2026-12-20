@@ -1,4 +1,4 @@
-import { useEffect, useState } from "preact/hooks";
+import { useEffect, useMemo, useState } from "preact/hooks";
 import { api } from "../api";
 import type { AlertEvent, NodeState } from "../types";
 import { alertHistory } from "../i18n/alert-history";
@@ -48,9 +48,10 @@ export function AlertHistory({ nodes, testPhase }: { nodes: NodeState[]; testPha
   const pages = Math.ceil(entries.length / PAGE_SIZE);
   const current = Math.max(0, Math.min(page, pages - 1));
   const names = new Map(nodes.map((n) => [n.id, n.name]));
-  const time = new Intl.DateTimeFormat(langTag(), {
+  const locale = langTag();
+  const time = useMemo(() => new Intl.DateTimeFormat(locale, {
     month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23"
-  });
+  }), [locale]);
   const refresh = () => { setStatus("loading"); setRevision((n) => n + 1); setPage(0); };
   return (
     <section class="pane events" aria-labelledby="event-title">
@@ -75,10 +76,11 @@ export function AlertHistory({ nodes, testPhase }: { nodes: NodeState[]; testPha
               row.state === "failed" || row.state === "rejected" ? "err" :
               row.state === "unconfigured" ? "i3" : "warn";
             const date = new Date(row.ts * 1000);
+            const validDate = Number.isFinite(date.getTime());
             const name = row.node ? names.get(row.node) || row.node : t.all;
             return (
               <div class="event-row" key={row.id}>
-                <time dateTime={date.toISOString()} class="i3 num">{time.format(date)}</time>
+                <time dateTime={validDate ? date.toISOString() : undefined} class="i3 num">{validDate ? time.format(date) : "—"}</time>
                 <span class="event-node" title={name}>{name}</span>
                 <span class="event-kind">
                   {describe(t.kind, row.kind)}

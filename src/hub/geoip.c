@@ -62,8 +62,12 @@ static const geo_entry_t k_countries[] = {
 
 static void normalize_iso(const char *in, char out[8]) {
     size_t i = 0;
-    if (in && in[0] && in[1] && !in[2] &&
-        isalpha((unsigned char)in[0]) && isalpha((unsigned char)in[1])) {
+    const size_t len = in ? strnlen(in, 3U) : 0U;
+    const unsigned char a = len > 0U ? (unsigned char)in[0] : 0U;
+    const unsigned char b = len > 1U ? (unsigned char)in[1] : 0U;
+    const bool ascii_alpha = ((a >= 'A' && a <= 'Z') || (a >= 'a' && a <= 'z')) &&
+                             ((b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z'));
+    if (len == 2U && ascii_alpha) {
         out[0] = (char)toupper((unsigned char)in[0]);
         out[1] = (char)toupper((unsigned char)in[1]);
         i = 2U;
@@ -161,6 +165,12 @@ bool culse_geoip_lookup_ip(const culse_geoip_t *g, const char *ip, culse_geo_res
     MMDB_entry_data_s ed;
     if (MMDB_get_value(&res.entry, &ed, "country", "iso_code", NULL) != MMDB_SUCCESS ||
         !ed.has_data || ed.type != MMDB_DATA_TYPE_UTF8_STRING || ed.data_size != 2U) {
+        return false;
+    }
+    if (!((ed.utf8_string[0] >= 'A' && ed.utf8_string[0] <= 'Z') ||
+          (ed.utf8_string[0] >= 'a' && ed.utf8_string[0] <= 'z')) ||
+        !((ed.utf8_string[1] >= 'A' && ed.utf8_string[1] <= 'Z') ||
+          (ed.utf8_string[1] >= 'a' && ed.utf8_string[1] <= 'z'))) {
         return false;
     }
     char iso[4] = { ed.utf8_string[0], ed.utf8_string[1], '\0', '\0' };

@@ -170,10 +170,16 @@ static bool queue_report(culse_hub_t *hub, const culse_alert_cfg_t *ac, const pr
                          int64_t target, const char *event, const char *node, const char *message) {
     if (target <= 0 || p->done >= target || p->due <= -target) return true;
     if (p->due != target && !intent(hub, p->key, &target, true)) return false;
-    if (hub->delivery_count == CULSE_ALERT_QUEUE_CAP) return false;
+    /* A report needs both a delivery slot and an event-history slot. Refuse it before
+     * dispatch when history is full so the durable intent can be retried without
+     * sending an unrecorded notification. */
+    if (hub->delivery_count == CULSE_ALERT_QUEUE_CAP || hub->event_count == CULSE_ALERT_QUEUE_CAP) return false;
     culse_receipt_t *ticket = culse_alert_track(ac, event, node, message);
     if (!ticket) return false;
-    hub_record_report(hub, ac, event, node, ticket);
+    if (!hub_record_report(hub, ac, event, node, ticket)) {
+        culse_receipt_release(ticket);
+        return false;
+    }
     report_delivery_t *d = &hub->deliveries[hub->delivery_count++];
     *d = (report_delivery_t){ .receipt = ticket, .target = target };
     culse_strlcpy(d->key, sizeof(d->key), p->key);
