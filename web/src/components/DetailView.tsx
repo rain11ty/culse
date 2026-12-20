@@ -8,7 +8,8 @@ import {
   billingLabel, cyclePct, daysLeft, fmtBytes, fmtDaysLeft, fmtDiskPair, fmtGiB, fmtLoss, fmtMemPair, fmtMoney, fmtOffline, fmtPrice,
   fmtUptime, monthlyPrice, pingGrade, spanGrade, zramRatio
 } from "../format";
-import { EXPIRY_SOON_DAYS, fmtLoad } from "./BoardView";
+import { fmtLoad } from "./BoardView";
+import { EXPIRY_SOON_DAYS, hasLiveMetrics, trafficBudget } from "../monitor";
 import { Icon } from "./Icon";
 import { Meter } from "./Meter";
 import { Pct, Rate, RateNone } from "./Num";
@@ -231,11 +232,13 @@ export function DetailView({ hub, theme, trail, nodeId }: DetailViewProps) {
     return <div class="ph"><Back /><h1>{c.nodeMissing}</h1></div>;
   }
 
-  const warnPct = hub.site.traffic_warn_pct ?? 85;
+  const warnPct = (hub.site.traffic_warn_pct ?? 85) || Infinity;
   const cp = cyclePct(node.cycle_used_bytes, node.cycle_quota_gb);
   const nt = trail.nodes.get(node.id);
   // Live figures of an offline node are its last report, not its present: they show a dash
-  const on = node.online;
+  const on = hasLiveMetrics(node);
+  const stale = node.online && !on;
+  const budget = trafficBudget(node, hub.server_ts);
 
   const price = fmtPrice(node.price, node.currency, node.bill_cycle);
   const perMonth = monthlyPrice(node.price, node.bill_cycle);
@@ -248,8 +251,9 @@ export function DetailView({ hub, theme, trail, nodeId }: DetailViewProps) {
         <Back />
         {node.region ? <span class="tag">{node.region}</span> : null}
         <h1 title={node.name}>{node.name}</h1>
-        {node.online
-          ? <span class="pill"><span class="d" />{c.online}</span>
+        {stale
+          ? <span class="pill stale"><span class="d" />{node.metric_age_sec === null ? c.awaiting : c.stale}</span>
+          : on ? <span class="pill"><span class="d" />{c.online}</span>
           : <span class="pill off"><span class="d" />{fmtOffline(node.last_seen, hub.server_ts)}</span>}
         {hub.is_admin ? (
           <div class="r">
@@ -265,8 +269,8 @@ export function DetailView({ hub, theme, trail, nodeId }: DetailViewProps) {
         <Gauge k="RAM" v={on ? <Pct value={node.ram_pct ?? 0} /> : <span class="i3">{NONE}</span>} pct={on ? node.ram_pct ?? 0 : 0}>
           {fmtMemPair(on ? node.ram_used_mb : null, node.ram_total_mb)}
         </Gauge>
-        <Gauge k={c.disk} v={<Pct value={node.disk_pct ?? 0} />} pct={node.disk_pct ?? 0}>
-          {fmtDiskPair(node.disk_used_gb, node.disk_total_gb)}
+        <Gauge k={c.disk} v={stale ? NONE : <Pct value={node.disk_pct ?? 0} />} pct={stale ? 0 : node.disk_pct ?? 0}>
+          {stale ? NONE : fmtDiskPair(node.disk_used_gb, node.disk_total_gb)}
         </Gauge>
         <Gauge
           k={t.cycleTraffic}
@@ -287,7 +291,10 @@ export function DetailView({ hub, theme, trail, nodeId }: DetailViewProps) {
             <Row k={t.os}>{node.os_full || node.os_family || "—"}</Row>
             <Row k={t.arch}>{[node.arch, node.virt].filter(Boolean).join(" · ") || "—"}</Row>
             {hub.is_admin && node.kernel ? <Row k={t.kernel}>{node.kernel}</Row> : null}
-            <Row k={t.uptime}>{node.online ? fmtUptime(node.uptime) : "—"}</Row>
+            <Row k={t.uptime}>{on ? fmtUptime(node.uptime) : "—"}</Row>
+            <Row k={t.processes} m>{on ? node.processes ?? NONE : NONE}</Row>
+            <Row k={t.diskRead} m>{on && node.disk_read_bps != null ? <Rate bps={node.disk_read_bps} /> : NONE}</Row>
+            <Row k={t.diskWrite} m>{on && node.disk_write_bps != null ? <Rate bps={node.disk_write_bps} /> : NONE}</Row>
             <Row k="Swap" m>{node.swap_total_mb ? fmtMemPair(on ? node.swap_used_mb : null, node.swap_total_mb) : <span class="i3">{t.off}</span>}</Row>
             <Row k="ZRAM" m>
               {node.zram_total_mb || node.zram_orig_mb || node.zram_orig_bytes ? (() => {
@@ -334,6 +341,17 @@ export function DetailView({ hub, theme, trail, nodeId }: DetailViewProps) {
           <dl class="kv">
             <Row k={t.conns} m>{on ? <>TCP {node.tcp ?? 0}<span class="i3">UDP {node.udp ?? 0}</span></> : NONE}</Row>
             <Row k={t.cycle}>{c.fmt.resetDay(node.reset_day)}<span class="i3">{billingLabel(node.cycle_mode)}</span></Row>
+            {budget && <>
+              <Row k={t.remaining} m>
+                <span class={budget.remaining === 0 ? "err" : ""}>{fmtBytes(budget.remaining)}</span>
+                <span class="i3">{t.untilReset(budget.seconds)}</span>
+              </Row>
+              {budget.daily !== null && <Row k={t.dailyBudget} m>
+                <span>{fmtBytes(budget.daily)}</span>
+                <span class="i3">{t.perDay}</span>
+              </Row>}
+              <Row k={t.resetAt} m>{new Date(budget.reset * 1000).toISOString().slice(0, 10)} 00:00 UTC</Row>
+            </>}
             <Row k={t.totalTraffic} m>
               <span class="io up"><Icon name="up" size={12} />{fmtBytes(node.total_tx_bytes)}</span>
               <span class="io dn"><Icon name="down" size={12} />{fmtBytes(node.total_rx_bytes)}</span>

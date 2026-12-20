@@ -77,7 +77,7 @@ export function follow(e: MouseEvent): void {
   if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
   const a = (e.currentTarget as HTMLElement).closest("a");
   const url = a?.getAttribute("href");
-  if (!url || !url.startsWith("/")) return;
+  if (!url || !url.startsWith("/") || /^\/[\/\\]/.test(url)) return;
   e.preventDefault();
   navigate(url);
 }

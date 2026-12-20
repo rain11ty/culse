@@ -17,9 +17,22 @@ export interface SiteState {
   telegram_token_set?: boolean;
   webhook_url?: string;
   webhook_secret_set?: boolean;
+  webhook_disabled?: boolean;
 
   /* Admin-only */
   admin_username?: string;
+  daily_warn_gib?: number;
+  cpu_warn_pct?: number;
+  ram_warn_pct?: number;
+  disk_warn_pct?: number;
+  rx_warn_mbps?: number;
+  tx_warn_mbps?: number;
+  resource_hold_sec?: number;
+  report_daily?: boolean;
+  report_weekly?: boolean;
+  report_monthly?: boolean;
+  report_hour?: number;
+  report_utc_offset?: number;
   /** directory the hub keeps its database in; the MMDB lives here as geoip.mmdb */
   data_dir?: string;
   /** whether a region database is loaded: regions come from it and from nowhere else */
@@ -29,6 +42,18 @@ export interface SiteState {
   mmdb_dl?: MmdbDownload;
   /** the outcome of the last test notification; it stays until the next test or a hub restart */
   alert_test?: AlertTest;
+}
+
+export interface AlertEvent {
+  id: number;
+  ts: number;
+  node: string;
+  kind: string;
+  detail: string;
+  channel: "telegram" | "webhook" | "none";
+  state: "queued" | "sent" | "failed" | "rejected" | "interrupted" | "unconfigured" | "retrying";
+  code: number;
+  duration: number;
 }
 
 export interface AlertTest {
@@ -81,6 +106,8 @@ export interface NodeState {
   lat?: number;
   lon?: number;
   online: boolean;
+  /** Age of the last valid metrics packet. null means no sample on this connection yet. */
+  metric_age_sec?: number | null;
   /** unix seconds of the last report; only while offline, and only when the hub knows it */
   last_seen?: number;
   public_remark: string;
@@ -124,6 +151,10 @@ export interface NodeState {
   disk_pct?: number;
   disk_used_gb?: number;
   disk_total_gb?: number;
+  /** Optional live values. Rates are bytes per second. */
+  disk_read_bps?: number;
+  disk_write_bps?: number;
+  processes?: number;
   rx_bps?: number;
   tx_bps?: number;
   load1?: number;

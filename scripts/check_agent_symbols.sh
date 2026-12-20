@@ -20,7 +20,7 @@ if [ ! -f "$BIN" ]; then
 fi
 
 # SYM-00: external process execution
-EXEC_REGEX='(^|[[:space:]])(system|popen|execl|execle|execlp|execv|execve|execvp|execvpe|fexecve|posix_spawn|posix_spawnp|fork|vfork)(@|$)'
+EXEC_REGEX='(^|[[:space:]])(system|popen|execl|execle|execlp|execv|execve|execvp|execvpe|fexecve|execveat|posix_spawn|posix_spawnp|fork|vfork)(@|$)'
 
 # SYM-01: inbound server socket control-plane symbols (binary + objects)
 LISTEN_REGEX='(^|[[:space:]])(listen|accept|accept4|mbedtls_net_bind|mbedtls_net_accept)(@|$)'
@@ -32,7 +32,7 @@ BIND_OBJ_REGEX='(^|[[:space:]])(bind)(@|$)'
 HUB_LIB_REGEX='(^|[[:space:]])(yyjson_|sqlite3_|MMDB_)'
 
 # SYM-03 (objects only): agent is read-only telemetry; zero filesystem mutation / self-update syscalls
-FS_MUT_OBJ_REGEX='(^|[[:space:]])(unlink|unlinkat|rename|renameat|renameat2|chmod|fchmod|fchmodat|mkdir|mkdirat|rmdir|symlink|symlinkat|link|linkat|truncate|ftruncate)(@|$)'
+FS_MUT_OBJ_REGEX='(^|[[:space:]])(unlink|unlinkat|rename|renameat|renameat2|chmod|fchmod|fchmodat|mkdir|mkdirat|rmdir|symlink|symlinkat|link|linkat|truncate|ftruncate|ftruncate64|truncate64|chown|fchown|fchownat|lchown|memfd_create)(@|$)'
 
 # Dynamic undefined check: full exec + listen/accept + Hub libs.
 # Static linked-symbol check: exec + Hub libs only, because distro static libmbedtls.a compiles
@@ -41,38 +41,29 @@ FS_MUT_OBJ_REGEX='(^|[[:space:]])(unlink|unlinkat|rename|renameat|renameat2|chmo
 # listen/accept/bind/mbedtls_net_bind/mbedtls_net_accept in every agent/common translation unit.
 BIN_UNDEF_REGEX="${EXEC_REGEX}|${LISTEN_REGEX}|${HUB_LIB_REGEX}"
 BIN_STATIC_REGEX="${EXEC_REGEX}|${HUB_LIB_REGEX}"
-OBJ_FORBIDDEN_REGEX="${EXEC_REGEX}|${LISTEN_REGEX}|${BIND_OBJ_REGEX}|${HUB_LIB_REGEX}|${FS_MUT_OBJ_REGEX}"
+# Check thread-loader internals only in our own objects. Static libc references clone.
+PROC_OBJ_REGEX='(^|[[:space:]])(clone|clone3|__clone|dlopen|dlmopen|ptrace)(@|$)'
+OBJ_FORBIDDEN_REGEX="${EXEC_REGEX}|${LISTEN_REGEX}|${BIND_OBJ_REGEX}|${HUB_LIB_REGEX}|${FS_MUT_OBJ_REGEX}|${PROC_OBJ_REGEX}"
 
 fail=0
 
-# Check undefined/referenced and statically linked symbols in the binary itself
-if command -v nm >/dev/null 2>&1; then
-  if nm -u "$BIN" >/dev/null 2>&1; then
-    HITS=$(nm -u "$BIN" 2>/dev/null | awk '{print $NF}' | grep -E "$BIN_UNDEF_REGEX" || true)
-    if [ -n "$HITS" ]; then
-      echo "FAIL: forbidden symbol(s) in $BIN (undefined):" >&2
-      echo "$HITS" >&2
-      fail=1
-    fi
-  fi
-  # For static unstripped binaries, check linked-in libc/library symbols as well
-  STATIC_HITS=$(nm "$BIN" 2>/dev/null | awk '$2 ~ /^[TUW]$/ {print $3}' | grep -E "$BIN_STATIC_REGEX" || true)
-  if [ -n "$STATIC_HITS" ]; then
-    echo "FAIL: forbidden symbol(s) linked into $BIN:" >&2
-    echo "$STATIC_HITS" >&2
-    fail=1
-  fi
+command -v nm >/dev/null 2>&1 || { echo "FAIL: nm is required" >&2; exit 1; }
+# Do not let a later grep in a pipeline hide an nm failure.
+SYMS=$(nm "$BIN") || exit 1
+[ -n "$SYMS" ] || { echo "FAIL: check the unstripped agent before stripping" >&2; exit 1; }
+HITS=$(printf '%s\n' "$SYMS" | awk '$1 == "U" || $1 == "w" {print $NF}' | grep -E "$BIN_UNDEF_REGEX" || true)
+STATIC_HITS=$(printf '%s\n' "$SYMS" | awk '$2 ~ /^[TW]$/ {print $NF}' | grep -E "$BIN_STATIC_REGEX" || true)
+if [ -n "$HITS$STATIC_HITS" ]; then
+  printf 'FAIL: forbidden symbol in %s\n%s\n%s\n' "$BIN" "$HITS" "$STATIC_HITS" >&2
+  fail=1
 fi
 
-# Check each object file directly (works even if binary was stripped)
 for obj in "$@"; do
-  if [ -f "$obj" ] && command -v nm >/dev/null 2>&1; then
-    OBJ_HITS=$(nm -u "$obj" 2>/dev/null | awk '{print $NF}' | grep -E "$OBJ_FORBIDDEN_REGEX" || true)
-    if [ -n "$OBJ_HITS" ]; then
-      echo "FAIL: forbidden symbol(s) in $obj:" >&2
-      echo "$OBJ_HITS" >&2
-      fail=1
-    fi
+  SYMS=$(nm -u "$obj") || exit 1
+  OBJ_HITS=$(printf '%s\n' "$SYMS" | awk '{print $NF}' | grep -E "$OBJ_FORBIDDEN_REGEX" || true)
+  if [ -n "$OBJ_HITS" ]; then
+    printf 'FAIL: forbidden symbol in %s\n%s\n' "$obj" "$OBJ_HITS" >&2
+    fail=1
   fi
 done
 

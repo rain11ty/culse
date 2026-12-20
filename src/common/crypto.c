@@ -24,7 +24,7 @@ static culse_err_t run_argon2id(const char *password, size_t password_len,
                                 uint32_t mem_kib, uint32_t passes,
                                 uint8_t out_hash[CULSE_HASH_BYTES]) {
     if (password == NULL || mem_kib < CULSE_ARGON2_MIN_KIB || mem_kib > CULSE_ARGON2_MAX_KIB ||
-        passes == 0U || passes > CULSE_ARGON2_MAX_PASSES || password_len > 1024U) {
+        passes == 0U || passes > CULSE_ARGON2_MAX_PASSES || password_len > CULSE_PASSWORD_MAX_BYTES) {
         return CULSE_ERR_INVAL;
     }
 
@@ -106,8 +106,9 @@ culse_err_t culse_password_verify(const char *password, size_t password_len,
     char salt_hex[CULSE_ARGON2_SALT_BYTES * 2U + 1U];
     char hash_hex[CULSE_HASH_BYTES * 2U + 1U];
 
-    if (sscanf(encoded, "argon2id$m=%u,t=%u,p=%u$%32[0-9a-fA-F]$%64[0-9a-fA-F]",
-               &mem_kib, &passes, &lanes, salt_hex, hash_hex) != 5) {
+    int consumed = 0;
+    if (sscanf(encoded, "argon2id$m=%9u,t=%9u,p=%9u$%32[0-9a-fA-F]$%64[0-9a-fA-F]%n",
+               &mem_kib, &passes, &lanes, salt_hex, hash_hex, &consumed) != 5 || encoded[consumed] != '\0') {
         return CULSE_ERR_PROTO;
     }
     if (lanes != 1U || strlen(salt_hex) != CULSE_ARGON2_SALT_BYTES * 2U ||

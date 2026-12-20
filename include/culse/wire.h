@@ -6,6 +6,10 @@
 
 #define CULSE_WIRE_HEADER_BYTES 8U
 
+/* Agent 101 response capability. Without it the Agent sends the original METRICS layout. */
+#define CULSE_METRICS_HEADER "X-Culse-Metrics"
+#define CULSE_METRICS_IO_V1  "io-v1"
+
 typedef enum {
     CULSE_MSG_HELLO       = 0x01, /* Agent -> Hub */
     CULSE_MSG_METRICS     = 0x02, /* Agent -> Hub */
@@ -63,7 +67,11 @@ typedef struct {
     uint64_t iface_hash;
     uint32_t tcp_conns;
     uint32_t udp_conns;
-    uint32_t procs;
+    uint32_t procs;           /* legacy: tasks from loadavg, only a PID count if has_processes */
+    bool     has_processes;
+    bool     has_disk_io;
+    uint64_t disk_read_bps;
+    uint64_t disk_write_bps;
 } culse_msg_metrics_t;
 
 typedef struct {

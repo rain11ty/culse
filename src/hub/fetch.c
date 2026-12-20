@@ -1,4 +1,5 @@
 #include "culse/fetch.h"
+#include "culse/geoip.h"
 #include "culse/http.h"
 #include "culse/net.h"
 #include "culse/version.h"
@@ -63,6 +64,7 @@ typedef struct {
     uint64_t            left;
     bool                digit;
     size_t              tline;
+    size_t              metadata_bytes;
     bool                done;
 } body_dec_t;
 
@@ -95,7 +97,7 @@ const char *culse_fetch_state_str(culse_fetch_state_t st) {
 static bool url_chars_ok(const char *s) {
     for (; *s != '\0'; s++) {
         unsigned char ch = (unsigned char)*s;
-        if (ch <= 0x20U || ch >= 0x7fU) return false;
+        if (ch <= 0x20U || ch >= 0x7fU || ch == '\\') return false;
     }
     return true;
 }
@@ -128,7 +130,8 @@ static culse_err_t loc_from_url(const char *url, fetch_loc_t *out) {
 
     culse_url_t u;
     if (culse_url_parse(origin, &u) != CULSE_OK) return CULSE_ERR_INVAL;
-    if (strcmp(u.scheme, "http") != 0 && strcmp(u.scheme, "https") != 0) return CULSE_ERR_INVAL;
+    if ((strcmp(u.scheme, "http") != 0 && strcmp(u.scheme, "https") != 0) ||
+        !culse_https_endpoint(u.host, u.is_tls)) return CULSE_ERR_INVAL;
 
     memset(out, 0, sizeof(*out));
     out->tls = u.is_tls;
@@ -223,6 +226,7 @@ static bool chunk_size_line_done(fetch_run_t *r, body_dec_t *d) {
     if (!d->digit) return run_fail(r, "bad_response");
     d->digit = false;
     d->tline = 0U;
+    d->metadata_bytes = 0U;
     d->cst = (d->left == 0ULL) ? CH_TRAILER : CH_DATA;
     return true;
 }
@@ -240,6 +244,8 @@ static bool body_feed(fetch_run_t *r, body_dec_t *d, const uint8_t *p, size_t n)
     size_t i = 0;
     while (i < n && !d->done) {
         uint8_t ch = p[i];
+        if (d->cst != CH_DATA && ++d->metadata_bytes > FETCH_HEAD_MAX)
+            return run_fail(r, "bad_response");
         switch (d->cst) {
             case CH_SIZE:
                 if (isxdigit(ch)) {
@@ -288,16 +294,6 @@ static bool body_feed(fetch_run_t *r, body_dec_t *d, const uint8_t *p, size_t n)
     return true;
 }
 
-static bool slice_has_ci(const char *p, size_t n, const char *lit) {
-    size_t ll = strlen(lit);
-    for (size_t i = 0; i + ll <= n; i++) {
-        size_t k = 0;
-        while (k < ll && tolower((unsigned char)p[i + k]) == lit[k]) k++;
-        if (k == ll) return true;
-    }
-    return false;
-}
-
 static bool run_stopped(fetch_run_t *r) {
     pthread_mutex_lock(&r->f->lock);
     bool cancel = r->f->cancel;
@@ -313,9 +309,11 @@ static int fetch_hop(fetch_run_t *r) {
     culse_conn_t *conn = NULL;
     int rc = -1;
 
-    culse_err_t cerr = culse_conn_connect(loc->host, loc->port, loc->tls, CULSE_FETCH_IO_TIMEOUT_MS, &conn);
+    culse_err_t cerr = culse_conn_connect_public(loc->host, loc->port, loc->tls,
+                                                 CULSE_FETCH_IO_TIMEOUT_MS, r->deadline_ms, CULSE_DNS_NORMAL, &conn);
     if (cerr != CULSE_OK) {
-        (void)run_fail(r, cerr == CULSE_ERR_UNSUPPORTED ? "https_unsupported"
+        (void)run_fail(r, culse_now_mono_ms() >= r->deadline_ms ? "timeout"
+                        : cerr == CULSE_ERR_UNSUPPORTED ? "https_unsupported"
                         : cerr == CULSE_ERR_AUTH ? "tls_failed" : "connect_failed");
         return -1;
     }
@@ -335,7 +333,7 @@ static int fetch_hop(fetch_run_t *r) {
                       loc->target, host_hdr);
     if (rn < 0 || (size_t)rn >= sizeof(r->text)) { (void)run_fail(r, "invalid_url"); goto out; }
     if (culse_conn_write_all(conn, (const uint8_t *)r->text, (size_t)rn) != CULSE_OK) {
-        (void)run_fail(r, "send_failed");
+        (void)run_fail(r, culse_now_mono_ms() >= r->deadline_ms ? "timeout" : "send_failed");
         goto out;
     }
 
@@ -346,7 +344,7 @@ static int fetch_hop(fetch_run_t *r) {
         errno = 0;
         ssize_t n = culse_conn_read(conn, (uint8_t *)r->head + have, sizeof(r->head) - have);
         if (n <= 0) {
-            (void)run_fail(r, (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) ? "timeout" : "bad_response");
+            (void)run_fail(r, (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == ETIMEDOUT)) ? "timeout" : "bad_response");
             goto out;
         }
         have += (size_t)n;
@@ -354,7 +352,9 @@ static int fetch_hop(fetch_run_t *r) {
     }
 
     const char *h = r->head;
-    if (head_len < 14U || memcmp(h, "HTTP/1.", 7U) != 0 || h[8] != ' ' ||
+    if (head_len < 16U || memcmp(h, "HTTP/1.", 7U) != 0 || (h[7] != '0' && h[7] != '1') ||
+        h[8] != ' ' || (h[12] != ' ' && h[12] != '\r') || h[9] < '1' || h[9] > '5' ||
+        memchr(h, '\0', head_len) != NULL ||
         !isdigit((unsigned char)h[9]) || !isdigit((unsigned char)h[10]) || !isdigit((unsigned char)h[11])) {
         (void)run_fail(r, "bad_response");
         goto out;
@@ -368,23 +368,31 @@ static int fetch_hop(fetch_run_t *r) {
     p = (p != NULL) ? p + 1 : end;
     while (p < end) {
         const char *eol = memchr(p, '\n', (size_t)(end - p));
-        if (eol == NULL) break;
-        const char *le = (eol > p && eol[-1] == '\r') ? eol - 1 : eol;
+        if (!eol || eol == p || eol[-1] != '\r') { (void)run_fail(r, "bad_response"); goto out; }
+        const char *le = eol - 1;
         if (le == p) break;
         const char *colon = memchr(p, ':', (size_t)(le - p));
-        if (colon != NULL) {
+        if (!colon || colon == p || memchr(p, '\r', (size_t)(le - p)) != NULL) {
+            (void)run_fail(r, "bad_response"); goto out;
+        }
+        for (const char *c = p; c < colon; c++) {
+            if ((unsigned char)*c <= ' ' || (unsigned char)*c >= 0x7f) {
+                (void)run_fail(r, "bad_response"); goto out;
+            }
+        }
+        {
             const char *v = colon + 1;
             while (v < le && (*v == ' ' || *v == '\t')) v++;
             const char *ve = le;
             while (ve > v && (ve[-1] == ' ' || ve[-1] == '\t')) ve--;
             size_t nl = (size_t)(colon - p), vl = (size_t)(ve - v);
             if (culse_ieq_slice(p, nl, "location")) {
-                if (vl >= sizeof(r->text)) { (void)run_fail(r, "bad_redirect"); goto out; }
+                if (has_loc || vl >= sizeof(r->text)) { (void)run_fail(r, "bad_redirect"); goto out; }
                 memcpy(r->text, v, vl);
                 r->text[vl] = '\0';
                 has_loc = true;
             } else if (culse_ieq_slice(p, nl, "content-length")) {
-                if (vl == 0U || vl > 19U) { (void)run_fail(r, "bad_response"); goto out; }
+                if (has_len || chunked || vl == 0U || vl > 19U) { (void)run_fail(r, "bad_response"); goto out; }
                 clen = 0ULL;
                 for (size_t i = 0; i < vl; i++) {
                     if (!isdigit((unsigned char)v[i])) { (void)run_fail(r, "bad_response"); goto out; }
@@ -392,7 +400,10 @@ static int fetch_hop(fetch_run_t *r) {
                 }
                 has_len = true;
             } else if (culse_ieq_slice(p, nl, "transfer-encoding")) {
-                chunked = slice_has_ci(v, vl, "chunked");
+                if (has_len || chunked || !culse_ieq_slice(v, vl, "chunked")) {
+                    (void)run_fail(r, "bad_response"); goto out;
+                }
+                chunked = true;
             }
         }
         p = eol + 1;
@@ -433,7 +444,7 @@ static int fetch_hop(fetch_run_t *r) {
     r->f->st.total = (dec.mode == BODY_LEN) ? clen : 0ULL;
     pthread_mutex_unlock(&r->f->lock);
 
-    r->fd = open(r->f->part, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    r->fd = open(r->f->part, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (r->fd < 0) { (void)run_fail(r, "write_failed"); goto out; }
 
     if (have > head_len && !body_feed(r, &dec, (const uint8_t *)r->head + head_len, have - head_len)) goto out;
@@ -448,7 +459,7 @@ static int fetch_hop(fetch_run_t *r) {
         /* A close-delimited body ends on clean EOF (net.c maps TLS close_notify to 0). */
         if (dec.mode == BODY_CLOSE && n == 0) break;
         (void)run_fail(r, n == 0 ? "truncated"
-                        : (errno == EAGAIN || errno == EWOULDBLOCK) ? "timeout" : "read_failed");
+                        : (errno == EAGAIN || errno == EWOULDBLOCK || errno == ETIMEDOUT) ? "timeout" : "read_failed");
         goto out;
     }
     rc = 0;
@@ -521,6 +532,7 @@ static void *fetch_thread_fn(void *arg) {
             }
         }
 
+        bool owns_part = r->fd >= 0;
         bool ok = stored;
         if (ok && !part_has_marker(r)) ok = run_fail(r, "not_mmdb");
         if (ok && fsync(r->fd) != 0) ok = run_fail(r, "write_failed");
@@ -528,11 +540,19 @@ static void *fetch_thread_fn(void *arg) {
             if (close(r->fd) != 0 && ok) ok = run_fail(r, "write_failed");
             r->fd = -1;
         }
+#if CULSE_HAVE_MAXMINDDB
+        if (ok) {
+            culse_geoip_t *check = culse_geoip_open(f->part);
+            if (!culse_geoip_is_mmdb_active(check)) ok = run_fail(r, "not_mmdb");
+            culse_geoip_close(check);
+        }
+#endif
+        if (ok && run_stopped(r)) ok = false;
         if (ok && rename(f->part, f->dest) != 0) ok = run_fail(r, "write_failed");
         if (ok) {
             sync_parent_dir(f->dest);
         } else {
-            (void)unlink(f->part);
+            if (owns_part) (void)unlink(f->part);
             (void)snprintf(errbuf, sizeof(errbuf), "%s", r->err != NULL ? r->err : "failed");
             err = errbuf;
         }

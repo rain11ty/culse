@@ -20,6 +20,16 @@ void culse_alert_set_telegram_api(const char *base_url) {
     atomic_store(&g_telegram_api, base_url);
 }
 
+bool culse_webhook_allowed(const char *url) {
+    if (!url || !*url) return false;
+    culse_url_t u = {0};
+    bool ok = culse_url_parse(url, &u) == CULSE_OK &&
+              (strcmp(u.scheme, "https") == 0 || strcmp(u.scheme, "http") == 0) &&
+              culse_https_endpoint(u.host, u.is_tls);
+    culse_wipe(&u, sizeof(u));
+    return ok;
+}
+
 bool culse_alert_cfg_has_channel(const culse_alert_cfg_t *cfg) {
     if (cfg == NULL) return false;
     return (cfg->tg_bot_token[0] != '\0' && cfg->tg_chat_id[0] != '\0') || cfg->webhook_url[0] != '\0';
@@ -30,25 +40,34 @@ bool culse_alert_cfg_has_channel(const culse_alert_cfg_t *cfg) {
  * when one was read (whatever it was), 0 when none came.
  */
 static culse_err_t post_json(const char *url_str, const char *secret_hdr, const char *json_body,
-                             int *out_status) {
+                             culse_dns_priority_t dns, int *out_status) {
     *out_status = 0;
-    culse_url_t u;
+    culse_url_t u = {0};
     culse_err_t err = culse_url_parse(url_str, &u);
-    if (err != CULSE_OK) return err;
-    if (strcmp(u.scheme, "http") != 0 && strcmp(u.scheme, "https") != 0) {
-        return CULSE_ERR_INVAL;
+    if (err != CULSE_OK || (strcmp(u.scheme, "http") != 0 && strcmp(u.scheme, "https") != 0)) {
+        culse_wipe(&u, sizeof(u));
+        return err != CULSE_OK ? err : CULSE_ERR_INVAL;
     }
 
     culse_conn_t *conn = NULL;
-    err = culse_conn_connect(u.host, u.port, u.is_tls, 5000U, &conn);
-    if (err != CULSE_OK) return err;
+    err = culse_conn_connect_public(u.host, u.port, u.is_tls, 5000U, culse_now_mono_ms() + 10000U, dns, &conn);
+    if (err != CULSE_OK) {
+        culse_wipe(&u, sizeof(u));
+        return err;
+    }
 
     char host_hdr[160];
     if (!culse_http_format_host(u.host, u.port, u.is_tls, host_hdr, sizeof(host_hdr))) {
+        culse_wipe(&u, sizeof(u));
         culse_conn_close(conn);
         return CULSE_ERR_INVAL;
     }
 
+    if (secret_hdr && (strlen(secret_hdr) >= 128U || strpbrk(secret_hdr, "\r\n"))) {
+        culse_wipe(&u, sizeof(u));
+        culse_conn_close(conn);
+        return CULSE_ERR_INVAL;
+    }
     char clean_secret[128];
     culse_strlcpy_clean(clean_secret, sizeof(clean_secret), secret_hdr);
 
@@ -83,7 +102,7 @@ static culse_err_t post_json(const char *url_str, const char *secret_hdr, const 
     }
 
     if (err == CULSE_OK) {
-        uint8_t rbuf[4096];
+        uint8_t rbuf[CULSE_HTTP_MAX_HEAD_BYTES];
         size_t rlen = 0;
         culse_http_resp_t resp;
         culse_http_parse_status_t pr = CULSE_HTTP_NEED_MORE;
@@ -137,7 +156,7 @@ static void send_telegram(const culse_alert_cfg_t *cfg, const char *message, cha
     char url[320];
     int un = snprintf(url, sizeof(url), "%s/bot%s/sendMessage", api ? api : TELEGRAM_API_DEFAULT, cfg->tg_bot_token);
     if (un > 0 && (size_t)un < sizeof(url)) {
-        r->ok = post_json(url, NULL, body, &r->status) == CULSE_OK;
+        r->ok = post_json(url, NULL, body, CULSE_DNS_PRIORITY, &r->status) == CULSE_OK;
     }
     culse_wipe(url, sizeof(url));
     free(body);
@@ -163,7 +182,7 @@ static void send_webhook(const culse_alert_cfg_t *cfg, const char *event_type, c
     char *body = yyjson_mut_write(doc, 0, NULL);
     yyjson_mut_doc_free(doc);
     if (body == NULL) return;
-    r->ok = post_json(cfg->webhook_url, cfg->webhook_secret, body, &r->status) == CULSE_OK;
+    r->ok = post_json(cfg->webhook_url, cfg->webhook_secret, body, CULSE_DNS_NORMAL, &r->status) == CULSE_OK;
     free(body);
     if (!r->ok) {
         char host[160];
@@ -197,6 +216,37 @@ static bool start_detached(void *(*fn)(void *), void *arg) {
     return ok;
 }
 
+struct culse_receipt {
+    atomic_uint refs;
+    _Atomic(culse_delivery_t) status;
+    int code[2]; /* worker-owned until this channel publishes its final outcome */
+    _Atomic(culse_delivery_t) outcome[2];
+};
+
+culse_delivery_t culse_receipt_status(const culse_receipt_t *receipt) {
+    return atomic_load(&receipt->status);
+}
+
+void culse_receipt_retain(culse_receipt_t *receipt) {
+    (void)atomic_fetch_add(&receipt->refs, 1U);
+}
+
+culse_delivery_t culse_receipt_result(const culse_receipt_t *r, int channel, int *http_code) {
+    if (channel < 0 || channel > 1) return CULSE_DELIVERY_WAITING;
+    culse_delivery_t result = atomic_load(&r->outcome[channel]);
+    if (result != CULSE_DELIVERY_WAITING && http_code) *http_code = r->code[channel];
+    return result;
+}
+
+void culse_receipt_release(culse_receipt_t *receipt) {
+    if (receipt && atomic_fetch_sub(&receipt->refs, 1U) == 1U) free(receipt);
+}
+
+static bool transient_result(const chan_result_t *r) {
+    return !r->ok && (r->status == 0 || r->status == 408 || r->status == 425 ||
+                      r->status == 429 || r->status >= 500);
+}
+
 /* ---- Queued delivery ---- */
 
 /*
@@ -212,8 +262,10 @@ typedef struct {
     culse_alert_cfg_t cfg;
     char              event_type[32];
     char              node_id[32];
-    char              message[256];
+    char              message[CULSE_ALERT_MESSAGE_CAP];
     int64_t           ts;         /* when the event happened, sent with every attempt */
+    culse_receipt_t  *receipt;
+    bool              rejected;
     bool              tg_pending;
     bool              wh_pending;
     unsigned          attempts;
@@ -252,16 +304,29 @@ static void q_wait_ms(uint64_t ms) {
     (void)pthread_cond_timedwait(&g_q_cv, &g_q_mu, &ts);
 }
 
+static void channel_result(alert_job_t *job, int index, const chan_result_t *r) {
+    if (!job->receipt) return;
+    bool retry = transient_result(r);
+    if (retry && job->attempts < ALERT_ATTEMPTS) return;
+    job->receipt->code[index] = r->status;
+    atomic_store(&job->receipt->outcome[index], r->ok ? CULSE_DELIVERY_OK :
+                 retry ? CULSE_DELIVERY_RETRY : CULSE_DELIVERY_REJECTED);
+}
+
 static void deliver(alert_job_t *j) {
     chan_result_t r;
     j->attempts++;
     if (j->tg_pending) {
         send_telegram(&j->cfg, j->message, &r);
-        j->tg_pending = !r.ok;
+        channel_result(j, 0, &r);
+        j->tg_pending = transient_result(&r);
+        if (!r.ok && !j->tg_pending) j->rejected = true;
     }
     if (j->wh_pending) {
         send_webhook(&j->cfg, j->event_type, j->node_id, j->message, j->ts, &r);
-        j->wh_pending = !r.ok;
+        channel_result(j, 1, &r);
+        j->wh_pending = transient_result(&r);
+        if (!r.ok && !j->wh_pending) j->rejected = true;
     }
 }
 
@@ -296,20 +361,27 @@ static void *alert_worker_fn(void *arg) {
         if ((job.tg_pending || job.wh_pending) && job.attempts < ALERT_ATTEMPTS) {
             job.due_ms = culse_now_mono_ms() + ALERT_RETRY_MS[job.attempts - 1U];
             g_q[g_q_len++] = job;
-        } else if (job.tg_pending || job.wh_pending) {
-            CULSE_LOGW("alerts", "giving up on event=%s node=%s after %u attempts",
-                       job.event_type, job.node_id, job.attempts);
+        } else {
+            bool retry = job.tg_pending || job.wh_pending;
+            if (retry || job.rejected) {
+                CULSE_LOGW("alerts", "event=%s node=%s failed after %u attempt(s)",
+                           job.event_type, job.node_id, job.attempts);
+            }
+            if (job.receipt) {
+                atomic_store(&job.receipt->status, retry ? CULSE_DELIVERY_RETRY :
+                             job.rejected ? CULSE_DELIVERY_REJECTED : CULSE_DELIVERY_OK);
+                culse_receipt_release(job.receipt);
+            }
         }
         culse_wipe(&job, sizeof(job));
     }
     return NULL;
 }
 
-bool culse_alert_dispatch_async(const culse_alert_cfg_t *cfg,
-                                const char *event_type,
-                                const char *node_id,
-                                const char *message) {
-    if (cfg == NULL || message == NULL) return false;
+static bool enqueue_alert(const culse_alert_cfg_t *cfg, const char *event_type, const char *node_id,
+                          const char *message, culse_receipt_t *receipt) {
+    if (!cfg || !message || strlen(message) >= CULSE_ALERT_MESSAGE_CAP ||
+        !culse_utf8_valid(message, strlen(message))) return false;
     bool tg = cfg->tg_bot_token[0] != '\0' && cfg->tg_chat_id[0] != '\0';
     bool wh = cfg->webhook_url[0] != '\0';
     if (!tg && !wh) return true; /* nowhere to send it: nothing is left to do */
@@ -343,6 +415,7 @@ bool culse_alert_dispatch_async(const culse_alert_cfg_t *cfg,
     alert_job_t *j = &g_q[g_q_len++];
     memset(j, 0, sizeof(*j));
     j->cfg = *cfg;
+    j->receipt = receipt;
     if (event_type) (void)snprintf(j->event_type, sizeof(j->event_type), "%s", event_type);
     if (node_id)    (void)snprintf(j->node_id, sizeof(j->node_id), "%s", node_id);
     (void)snprintf(j->message, sizeof(j->message), "%s", message);
@@ -353,6 +426,24 @@ bool culse_alert_dispatch_async(const culse_alert_cfg_t *cfg,
     (void)pthread_cond_signal(&g_q_cv);
     pthread_mutex_unlock(&g_q_mu);
     return true;
+}
+
+bool culse_alert_dispatch_async(const culse_alert_cfg_t *cfg, const char *event_type,
+                                const char *node_id, const char *message) {
+    return enqueue_alert(cfg, event_type, node_id, message, NULL);
+}
+
+culse_receipt_t *culse_alert_track(const culse_alert_cfg_t *cfg, const char *event,
+                                    const char *node, const char *message) {
+    if (!culse_alert_cfg_has_channel(cfg)) return NULL;
+    culse_receipt_t *r = calloc(1, sizeof(*r));
+    if (!r) return NULL;
+    atomic_init(&r->refs, 2U);
+    atomic_init(&r->status, CULSE_DELIVERY_WAITING);
+    for (int ch = 0; ch < 2; ch++) atomic_init(&r->outcome[ch], CULSE_DELIVERY_WAITING);
+    if (enqueue_alert(cfg, event, node, message, r)) return r;
+    free(r);
+    return NULL;
 }
 
 /* ---- Test message with an outcome ---- */
@@ -404,6 +495,8 @@ static void *alert_test_thread_fn(void *arg) {
 
     pthread_mutex_lock(&t->lock);
     t->st.state = (err[0] == '\0') ? CULSE_ALERT_TEST_OK : CULSE_ALERT_TEST_ERROR;
+    t->st.http_code[0] = tg.attempted ? tg.status : -1;
+    t->st.http_code[1] = wh.attempted ? wh.status : -1;
     memcpy(t->st.error, err, sizeof(err));
     pthread_mutex_unlock(&t->lock);
     alert_test_unref(t);

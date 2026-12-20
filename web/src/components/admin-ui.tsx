@@ -217,7 +217,7 @@ export function useLeaveGuard(dirty: boolean) {
   const [held, setHeld] = useState(false);
   const pending = useRef<(() => void) | null>(null);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!dirty) return;
     const hold: LeaveGuard = (proceed) => {
       pending.current = proceed;
@@ -417,7 +417,7 @@ export function CopyButton({ text, target, onCopy }: { text: string; target: Ref
     const ok = await copyText(text);
     if (!alive.current) return;
     if (!ok && target.current) getSelection()?.selectAllChildren(target.current);
-    onCopy?.();
+    if (ok) onCopy?.();
     setState(ok ? "copied" : "selected");
     clearTimeout(timer.current);
     timer.current = window.setTimeout(() => { if (alive.current) setState("idle"); }, 2400);

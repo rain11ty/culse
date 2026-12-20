@@ -33,7 +33,7 @@ export function fmtGiB(gb = 0): string {
 }
 
 export function fmtUptime(sec = 0): string {
-  if (!sec) return common().offline;
+  if (!Number.isFinite(sec) || sec < 0) return common().offline;
   const d = Math.floor(sec / 86400);
   const h = Math.floor((sec % 86400) / 3600);
   const m = Math.floor((sec % 3600) / 60);
@@ -42,7 +42,7 @@ export function fmtUptime(sec = 0): string {
 
 export function billingLabel(mode: BillingMode): string {
   const t = common().billMode;
-  return t[mode] ?? t.both;
+  return Object.hasOwn(t, mode) ? t[mode] : t.both;
 }
 
 const RATE_UNITS = ["B/s", "KiB/s", "MiB/s", "GiB/s"];
@@ -85,7 +85,7 @@ const NUM_FMT_2 = new Intl.NumberFormat("en-US", { minimumFractionDigits: 2, max
 
 /** Uniform single-glyph currency formatting independent of browser CLDR locale prefixes (no US$/JP¥). */
 export function fmtMoney(amount: number, currency: Currency = "USD"): string {
-  const sym = CURRENCY_SYMBOL[currency] ?? "$";
+  const sym = Object.hasOwn(CURRENCY_SYMBOL, currency) ? CURRENCY_SYMBOL[currency] : "$";
   const fmt = currency === "JPY" || Number.isInteger(amount) ? NUM_FMT_0 : NUM_FMT_2;
   const sign = amount < 0 ? "-" : "";
   return `${sign}${sym}${fmt.format(Math.abs(amount))}`;
@@ -96,12 +96,12 @@ export function fmtPrice(price: number | undefined, currency: Currency | undefin
   if (!price) return "";
   const m = fmtMoney(price, currency);
   const f = common().fmt;
-  return cycle === "once" ? f.priceOnce(m) : f.pricePer(m, f.cycle[cycle] ?? f.cycle.month);
+  return cycle === "once" ? f.priceOnce(m) : f.pricePer(m, Object.hasOwn(f.cycle, cycle) ? f.cycle[cycle] : f.cycle.month);
 }
 
 /** Price normalised to one month, or null for one-off purchases and monthly plans. */
 export function monthlyPrice(price: number | undefined, cycle: BillCycle): number | null {
-  const months = CYCLE_MONTHS[cycle];
+  const months = Object.hasOwn(CYCLE_MONTHS, cycle) ? CYCLE_MONTHS[cycle] : 0;
   if (!price || months <= 1) return null;
   return price / months;
 }
@@ -111,8 +111,12 @@ export function daysLeft(expiresAt: string | undefined, now = Date.now()): numbe
   if (!expiresAt) return null;
   const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(expiresAt);
   if (!m) return null;
-  const end = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]), 23, 59, 59).getTime();
-  return Math.floor((end - now) / 86400000);
+  const y = Number(m[1]), mon = Number(m[2]) - 1, day = Number(m[3]);
+  const expiry = new Date(Date.UTC(y, mon, day));
+  if (expiry.getUTCFullYear() !== y || expiry.getUTCMonth() !== mon || expiry.getUTCDate() !== day || !Number.isFinite(now)) return null;
+  const today = new Date(now);
+  const start = Date.UTC(today.getFullYear(), today.getMonth(), today.getDate());
+  return (expiry.getTime() - start) / 86400000;
 }
 
 export function fmtDaysLeft(days: number): string {
@@ -122,7 +126,8 @@ export function fmtDaysLeft(days: number): string {
 export function cyclePct(usedBytes: number, quotaGb: number): number {
   if (!quotaGb || quotaGb <= 0) return 0;
   const quotaBytes = quotaGb * 1024 * 1024 * 1024;
-  return Math.min(100, Math.round((usedBytes * 100) / quotaBytes));
+  // Match the Hub threshold. Rounding up can make a warning appear early.
+  return Math.min(100, Math.floor((usedBytes * 100) / quotaBytes));
 }
 
 export function zramRatio(origMb = 0, comprMb = 0): string {

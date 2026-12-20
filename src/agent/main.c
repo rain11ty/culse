@@ -50,14 +50,15 @@ static void print_usage(const char *prog) {
 static bool read_token_file(const char *path, char *out, size_t cap) {
     FILE *fp = fopen(path, "r");
     if (fp == NULL) return false;
-    bool ok = (fgets(out, (int)cap, fp) != NULL);
-    fclose(fp);
-    if (!ok) return false;
-    size_t len = strlen(out);
-    while (len > 0U && isspace((unsigned char)out[len - 1U])) {
-        out[--len] = '\0';
+    size_t len = fread(out, 1U, cap, fp);
+    bool ok = !ferror(fp) && len < cap && memchr(out, '\0', len) == NULL;
+    if (fclose(fp) != 0 || !ok) return false;
+    if (len && out[len - 1U] == '\n') {
+        len--;
+        if (len && out[len - 1U] == '\r') len--;
     }
-    return len > 0U;
+    out[len] = '\0';
+    return culse_agent_token_valid(out);
 }
 
 static int run_once_snapshot(void) {
@@ -133,8 +134,13 @@ int main(int argc, char **argv) {
             continue;
         }
         if (strcmp(argv[i], "--interval") == 0 && i + 1 < argc) {
-            unsigned long v = strtoul(argv[++i], NULL, 10);
-            if (v >= 500UL && v <= 60000UL) interval_ms = (uint32_t)v;
+            const char *value = argv[++i];
+            unsigned long v = strtoul(value, NULL, 10);
+            if (value[strspn(value, "0123456789")] || v < 500UL || v > 60000UL) {
+                CULSE_LOGE("agent", "invalid report interval");
+                return 2;
+            }
+            interval_ms = (uint32_t)v;
             continue;
         }
         CULSE_LOGE("agent", "unknown option: %s", argv[i]);
@@ -150,11 +156,16 @@ int main(int argc, char **argv) {
     memset(token_buf, 0, sizeof(token_buf));
     if (token_file != NULL) {
         if (!read_token_file(token_file, token_buf, sizeof(token_buf))) {
+            culse_wipe(token_buf, sizeof(token_buf));
             CULSE_LOGE("agent", "failed to read token file: %s", token_file);
             return 1;
         }
     } else if (token_arg != NULL && token_arg[0] != '\0') {
-        size_t n = strnlen(token_arg, sizeof(token_buf) - 1U);
+        if (!culse_agent_token_valid(token_arg)) {
+            CULSE_LOGE("agent", "invalid token");
+            return 2;
+        }
+        size_t n = strlen(token_arg);
         memcpy(token_buf, token_arg, n);
         token_buf[n] = '\0';
     }

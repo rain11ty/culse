@@ -63,6 +63,24 @@ typedef struct {
     char                 private_remark[128];
 } culse_node_cfg_t;
 
+typedef struct {
+    uint8_t  cpu_warn_pct;       /* 0 disables a resource threshold */
+    uint8_t  ram_warn_pct;
+    uint8_t  disk_warn_pct;
+    uint32_t rx_warn_mbps;       /* 0..1000000, 1 Mbps = 125000 bytes/sec */
+    uint32_t tx_warn_mbps;
+    uint32_t daily_warn_gib;     /* 0 disables the daily traffic alert, max 1000000 GiB */
+    uint32_t resource_hold_sec;  /* 1..86400 */
+    bool     report_daily;
+    bool     report_weekly;
+    bool     report_monthly;
+    uint8_t  report_hour;        /* 0..23 in the configured fixed UTC offset */
+    int8_t   report_utc_offset;  /* -12..14 hours */
+} culse_notify_rules_t;
+
+/* Validate before narrowing, for both API requests and persisted settings. */
+bool culse_notify_rule_set(culse_notify_rules_t *rules, const char *key, int64_t value);
+
 /*
  * Only the first four fields come from culse.ini (install-time, read once at start, never written
  * back). Everything below them lives in SQLite and is edited from the back office.
@@ -82,6 +100,7 @@ typedef struct {
     uint32_t           offline_grace_sec;
     uint8_t            traffic_warn_pct;
     uint16_t           expiry_warn_days;
+    culse_notify_rules_t rules;
     char               telegram_chat_id[64];
     char               webhook_url[256];
 

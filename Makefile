@@ -12,23 +12,25 @@ HAVE_MAXMINDDB ?= $(shell $(PKG_CONFIG) --exists libmaxminddb 2>/dev/null || tes
 STATIC ?= 0
 OPT    ?= -O2
 
-BASE_CPPFLAGS := -D_POSIX_C_SOURCE=200809L -D_GNU_SOURCE -Iinclude -Ithird_party/yyjson -Ithird_party/monocypher
+BASE_CPPFLAGS := -D_POSIX_C_SOURCE=200809L -D_GNU_SOURCE -D_FILE_OFFSET_BITS=64 -Iinclude -Ithird_party/yyjson -Ithird_party/monocypher
 BASE_CPPFLAGS += -DCULSE_HAVE_SQLITE3=$(HAVE_SQLITE3)
 BASE_CPPFLAGS += -DCULSE_HAVE_MBEDTLS=$(HAVE_MBEDTLS)
 BASE_CPPFLAGS += -DCULSE_HAVE_MAXMINDDB=$(HAVE_MAXMINDDB)
 
 # Release hardening. FORTIFY needs optimisation, so it is skipped for -O0 builds.
 HARDEN_CFLAGS := -fstack-protector-strong -fPIE
+HARDEN_CFLAGS += $(shell $(CC) -Werror -fstack-clash-protection -x c -c /dev/null -o /dev/null >/dev/null 2>&1 && echo -fstack-clash-protection)
 ifneq ($(filter -O0,$(OPT)),-O0)
   HARDEN_CFLAGS += -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2
 endif
 DEP_FLAGS := -MMD -MP
 EXTRA_CFLAGS ?=
+EXTRA_LDFLAGS ?=
 
 STRICT_CFLAGS := -std=c11 $(OPT) -Wall -Wextra -Werror -Wpedantic -Wshadow -Wformat=2 -fno-strict-aliasing -ffunction-sections -fdata-sections $(HARDEN_CFLAGS) $(EXTRA_CFLAGS)
 VENDOR_CFLAGS := -std=c11 $(OPT) -Wall -Wextra -Wno-unused-parameter -Wno-shadow -Wno-pedantic -fno-strict-aliasing -ffunction-sections -fdata-sections
 
-LDFLAGS_COMMON := -Wl,--gc-sections -Wl,-z,relro,-z,now
+LDFLAGS_COMMON := -Wl,--gc-sections -Wl,-z,relro,-z,now,-z,noexecstack $(EXTRA_LDFLAGS)
 ifeq ($(STATIC),1)
   LDFLAGS_COMMON += -static-pie
 else
@@ -76,6 +78,8 @@ HUB_LIB_SRCS := \
 	src/hub/auth.c \
 	src/hub/storage.c \
 	src/hub/alerts.c \
+	src/hub/notifications.c \
+	src/hub/events.c \
 	src/hub/fetch.c \
 	src/hub/projection.c \
 	src/hub/server.c \
@@ -127,15 +131,25 @@ ASAN_LDFLAGS := -fsanitize=address,undefined
 
 all: $(HUB_BIN) $(AGENT_BIN)
 
-$(BUILD_DIR)/obj/%.o: src/%.c
+# Preserve object timestamps on identical builds, including after switching flags back.
+.PHONY: FORCE
+FLAGS_STAMP := $(BUILD_DIR)/.build-flags
+$(FLAGS_STAMP): FORCE
+	@mkdir -p $(@D)
+	@printf '%s\n' '$(CC)' '$(BASE_CPPFLAGS)' '$(STRICT_CFLAGS)' '$(VENDOR_CFLAGS)' \
+	    '$(HUB_LIBS)' '$(AGENT_LIBS)' '$(LDFLAGS_COMMON)' '$(ASAN_CFLAGS)' '$(ASAN_LDFLAGS)' > $@.tmp
+	@cmp -s $@.tmp $@ && rm -f $@.tmp || mv -f $@.tmp $@
+
+
+$(BUILD_DIR)/obj/%.o: src/%.c $(FLAGS_STAMP)
 	@mkdir -p $(dir $@)
 	$(CC) $(BASE_CPPFLAGS) $(STRICT_CFLAGS) $(DEP_FLAGS) -c $< -o $@
 
-$(BUILD_DIR)/obj/vendor/yyjson.o: third_party/yyjson/yyjson.c
+$(BUILD_DIR)/obj/vendor/yyjson.o: third_party/yyjson/yyjson.c $(FLAGS_STAMP)
 	@mkdir -p $(dir $@)
 	$(CC) $(BASE_CPPFLAGS) $(VENDOR_CFLAGS) $(HARDEN_CFLAGS) $(DEP_FLAGS) -c $< -o $@
 
-$(BUILD_DIR)/obj/vendor/monocypher.o: third_party/monocypher/monocypher.c
+$(BUILD_DIR)/obj/vendor/monocypher.o: third_party/monocypher/monocypher.c $(FLAGS_STAMP)
 	@mkdir -p $(dir $@)
 	$(CC) $(BASE_CPPFLAGS) $(VENDOR_CFLAGS) $(HARDEN_CFLAGS) $(DEP_FLAGS) -c $< -o $@
 
@@ -158,29 +172,39 @@ ASAN_BINS  := $(addprefix $(ASAN_DIR)/,$(TEST_NAMES))
 # Objects each test links (mirrors what each test used to compile from source).
 OBJS_test_common    := $(COMMON_OBJS) $(HUB_COMMON_OBJS) $(VENDOR_OBJS)
 OBJS_test_m1        := $(COMMON_OBJS) $(HUB_COMMON_OBJS) $(BUILD_DIR)/obj/vendor/monocypher.o
-OBJS_test_m2        := $(COMMON_OBJS) $(AGENT_LIB_OBJS)
-OBJS_test_m3        := $(COMMON_OBJS) $(HUB_COMMON_OBJS) $(HUB_LIB_OBJS) $(ASSETS_OBJ) $(AGENT_LIB_OBJS) $(VENDOR_OBJS)
+TEST_LOOPBACK_OBJS  := $(filter-out $(BUILD_DIR)/obj/common/net.o,$(COMMON_OBJS)) $(BUILD_DIR)/obj/test/net.o
+OBJS_test_m2        := $(TEST_LOOPBACK_OBJS) $(AGENT_LIB_OBJS)
+OBJS_test_m3        := $(TEST_LOOPBACK_OBJS) $(HUB_COMMON_OBJS) $(HUB_LIB_OBJS) $(ASSETS_OBJ) $(AGENT_LIB_OBJS) $(VENDOR_OBJS)
 OBJS_test_contracts := $(OBJS_test_m3)
+
+# Only local integration tests use a loopback mirror. Production never links this object.
+$(BUILD_DIR)/obj/test/net.o: src/common/net.c $(FLAGS_STAMP)
+	@mkdir -p $(@D)
+	$(CC) $(BASE_CPPFLAGS) $(STRICT_CFLAGS) -DCULSE_TEST_LOOPBACK $(DEP_FLAGS) -c $< -o $@
+
+$(ASAN_DIR)/obj/test/net.o: src/common/net.c $(FLAGS_STAMP)
+	@mkdir -p $(@D)
+	$(CC) $(BASE_CPPFLAGS) $(ASAN_CFLAGS) -DCULSE_TEST_LOOPBACK $(DEP_FLAGS) -c $< -o $@
 
 define TEST_RULES
 $(BUILD_DIR)/tests/$(1): tests/$(1).c $$(OBJS_$(1))
 	@mkdir -p $$(dir $$@)
-	$$(CC) $$(BASE_CPPFLAGS) $$(STRICT_CFLAGS) $$(DEP_FLAGS) -o $$@ tests/$(1).c $$(OBJS_$(1)) $$(TEST_LIBS)
+	$$(CC) $$(BASE_CPPFLAGS) $$(STRICT_CFLAGS) -UNDEBUG $$(DEP_FLAGS) -o $$@ tests/$(1).c $$(OBJS_$(1)) $$(TEST_LIBS)
 $(ASAN_DIR)/$(1): tests/$(1).c $$(patsubst $(BUILD_DIR)/obj/%,$(ASAN_DIR)/obj/%,$$(OBJS_$(1)))
 	@mkdir -p $$(dir $$@)
-	$$(CC) $$(BASE_CPPFLAGS) $$(ASAN_CFLAGS) $$(DEP_FLAGS) -o $$@ tests/$(1).c $$(patsubst $(BUILD_DIR)/obj/%,$(ASAN_DIR)/obj/%,$$(OBJS_$(1))) $$(ASAN_LDFLAGS) $$(TEST_LIBS)
+	$$(CC) $$(BASE_CPPFLAGS) $$(ASAN_CFLAGS) -UNDEBUG $$(DEP_FLAGS) -o $$@ tests/$(1).c $$(patsubst $(BUILD_DIR)/obj/%,$(ASAN_DIR)/obj/%,$$(OBJS_$(1))) $$(ASAN_LDFLAGS) $$(TEST_LIBS)
 endef
 $(foreach t,$(TEST_NAMES),$(eval $(call TEST_RULES,$(t))))
 
-$(ASAN_DIR)/obj/vendor/yyjson.o: third_party/yyjson/yyjson.c
+$(ASAN_DIR)/obj/vendor/yyjson.o: third_party/yyjson/yyjson.c $(FLAGS_STAMP)
 	@mkdir -p $(dir $@)
 	$(CC) $(BASE_CPPFLAGS) $(VENDOR_CFLAGS) $(ASAN_SAN) $(DEP_FLAGS) -c $< -o $@
 
-$(ASAN_DIR)/obj/vendor/monocypher.o: third_party/monocypher/monocypher.c
+$(ASAN_DIR)/obj/vendor/monocypher.o: third_party/monocypher/monocypher.c $(FLAGS_STAMP)
 	@mkdir -p $(dir $@)
 	$(CC) $(BASE_CPPFLAGS) $(VENDOR_CFLAGS) $(ASAN_SAN) $(DEP_FLAGS) -c $< -o $@
 
-$(ASAN_DIR)/obj/%.o: src/%.c
+$(ASAN_DIR)/obj/%.o: src/%.c $(FLAGS_STAMP)
 	@mkdir -p $(dir $@)
 	$(CC) $(BASE_CPPFLAGS) $(ASAN_CFLAGS) $(DEP_FLAGS) -c $< -o $@
 
@@ -194,12 +218,21 @@ test: $(HUB_BIN) $(AGENT_BIN) check-symbols $(TEST_BINS)
 	$(AGENT_BIN) --version
 	$(AGENT_BIN) --once
 
-test-asan: $(ASAN_BINS)
+$(ASAN_DIR)/culse-hub: $(patsubst $(BUILD_DIR)/obj/%,$(ASAN_DIR)/obj/%,$(HUB_OBJS))
+	$(CC) $(ASAN_LDFLAGS) -o $@ $^ $(HUB_LIBS)
+
+$(ASAN_DIR)/culse-agent: $(patsubst $(BUILD_DIR)/obj/%,$(ASAN_DIR)/obj/%,$(AGENT_OBJS))
+	$(CC) $(ASAN_LDFLAGS) -o $@ $^ $(AGENT_LIBS)
+
+test-asan: $(ASAN_BINS) $(ASAN_DIR)/culse-hub $(ASAN_DIR)/culse-agent
 	$(ASAN_DIR)/test_common
 	$(ASAN_DIR)/test_m1
 	$(ASAN_DIR)/test_m2
 	$(ASAN_DIR)/test_m3
 	$(ASAN_DIR)/test_contracts
+	$(ASAN_DIR)/culse-hub --version
+	$(ASAN_DIR)/culse-agent --version
+	$(ASAN_DIR)/culse-agent --once
 
 # Optional libFuzzer harnesses (needs clang); not part of the default gate.
 # Run one for a while with: build/fuzz/fuzz_wire -max_total_time=60

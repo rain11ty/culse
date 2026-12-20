@@ -1,239 +1,279 @@
 #!/bin/sh
-# culse POSIX sh installer — supports Debian/Ubuntu (systemd) & Alpine (OpenRC)
-# Zero bash dependency. Installs a single static binary under dedicated non-root user `culse`.
+# Culse Linux installer. Run as root, with a pinned download or a trusted local build.
 set -eu
+umask 077
+export LC_ALL=C
 
-ROLE="agent"
-INIT_SYS="auto"
-HUB_URL=""
-TOKEN=""
-BINARY_SRC=""
-LISTEN="127.0.0.1:28080"
-REPO="DejavuMoe/culse"
-VERSION="latest"
-INSTALL_DIR="/usr/local/bin"
-
+ROLE=agent INIT_SYS=auto HUB_URL='' TOKEN='' TOKEN_MODE='' TOKEN_FILE=''
+LISTEN=127.0.0.1:28080 BINARY_SRC='' VERSION=v0.2.0 EXPECTED=''
+INSTALL_DIR=/usr/local/bin
+die() { printf '%s\n' "$*" >&2; exit 1; }
 usage() {
     cat <<EOF
-Usage: $0 [OPTIONS]
-  --role <agent|hub>         Component to install (default: agent)
-  --hub <ws://|wss://url>    Hub WebSocket URL (required for agent)
-  --token <token>            Node bearer token (required for agent)
-  --listen <addr:port>       Hub listen address (hub only, default: 127.0.0.1:28080)
-  --init <auto|systemd|openrc> Service manager (default: auto)
-  --binary <local-path>      Install from an already-downloaded static binary
-  --version <tag|latest>     GitHub release tag for the binary (default: latest); fetch this
-                             script from the same tag to pin both together
-  -h, --help                 Show this help
+Usage: $0 [--role agent|hub] [--init auto|systemd|openrc]
+  --hub URL               Agent connection, wss://host/ws/agent or ws://localhost:port/ws/agent
+  --token-prompt          Read a token interactively with terminal echo disabled
+  --token-file PATH       Read a token from a private file
+  --token-stdin           Read a token from standard input (when using a script file)
+  --listen ADDR:PORT      New hub address, default 127.0.0.1:28080, IPv6 example [::1]:28080
+  --binary PATH           Trusted local executable instead of an upstream download
+  --version TAG           Exact upstream release, default v0.2.0
+  --sha256 HEX            Trusted binary digest, required for other releases
 EOF
 }
-
+token_mode() {
+    [ -z "$TOKEN_MODE" ] || die "Select exactly one token source"
+    TOKEN_MODE=$1
+}
 while [ "$#" -gt 0 ]; do
     case "$1" in
-        --role)    ROLE="$2"; shift 2 ;;
-        --hub)     HUB_URL="$2"; shift 2 ;;
-        --token)   TOKEN="$2"; shift 2 ;;
-        --listen)  LISTEN="$2"; shift 2 ;;
-        --init)    INIT_SYS="$2"; shift 2 ;;
-        --binary)  BINARY_SRC="$2"; shift 2 ;;
-        --version) VERSION="$2"; shift 2 ;;
-        -h|--help) usage; exit 0 ;;
-        *) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
+        --help|-h) usage; exit 0 ;;
+        --token-stdin|--token-prompt) token_mode "$1"; shift; continue ;;
+        --role|--init|--hub|--listen|--binary|--version|--sha256|--token|--token-file)
+            [ "$#" -ge 2 ] || die "Missing option value" ;;
+        *) die "Unknown option. Run with --help." ;;
     esac
+    case "$1" in
+        --role) ROLE=$2 ;;
+        --init) INIT_SYS=$2 ;;
+        --hub) HUB_URL=$2 ;;
+        --listen) LISTEN=$2 ;;
+        --version) VERSION=$2 ;;
+        --binary) BINARY_SRC=$2 ;;
+        --sha256) EXPECTED=$2 ;;
+        --token-file) token_mode "$1"; TOKEN_FILE=$2 ;;
+        --token)
+            echo "Warning: --token exposes credentials in history and process listings. Use --token-prompt." >&2
+            token_mode "$1"; TOKEN=$2 ;;
+    esac
+    shift 2
 done
-
-if [ "$(id -u)" -ne 0 ]; then
-    echo "Please run as root (needed to create system user and register service)." >&2
-    exit 1
-fi
-
-case "$VERSION" in
-    latest) ;;
-    ''|*[!A-Za-z0-9._-]*) echo "Invalid --version: $VERSION (expected a release tag such as v0.2.0, or latest)" >&2; exit 2 ;;
+case "$ROLE" in agent|hub) ;; *) die "Invalid --role" ;; esac
+case "$INIT_SYS" in
+    auto) if [ -d /run/systemd/system ]; then INIT_SYS=systemd; else INIT_SYS=openrc; fi ;;
+    systemd|openrc) ;;
+    *) die "Invalid --init" ;;
 esac
-
-if [ "$ROLE" != "agent" ] && [ "$ROLE" != "hub" ]; then
-    echo "Invalid --role: $ROLE (expected agent or hub)" >&2
-    exit 2
-fi
-
-if [ "$ROLE" = "agent" ] && { [ -z "$HUB_URL" ] || [ -z "$TOKEN" ]; }; then
-    echo "Agent installation requires --hub and --token." >&2
-    exit 2
-fi
-
-if [ "$ROLE" = "agent" ]; then
+case "$VERSION" in ''|.|..|latest|*[!A-Za-z0-9._-]*) die "Specify an exact release tag" ;; esac
+case "$EXPECTED" in *[!0-9a-fA-F]*) die "Invalid --sha256" ;; esac
+[ -z "$EXPECTED" ] || [ "${#EXPECTED}" -eq 64 ] || die "Invalid --sha256 length"
+if [ "$ROLE" = agent ]; then
+    [ -n "$TOKEN_MODE" ] || die "Select --token-prompt, --token-stdin or --token-file"
     case "$HUB_URL" in
-        ws://?*|wss://?*) ;;
-        *) echo "Invalid --hub: $HUB_URL (expected ws://... or wss://...)" >&2; exit 2 ;;
+        wss://?*|ws://127.0.0.1[:/]*|ws://localhost[:/]*|ws://\[::1\][:/]*) ;;
+        *) die "Use --hub wss://host/ws/agent (plain ws is limited to loopback)" ;;
     esac
-    case "$HUB_URL" in
-        *[!A-Za-z0-9._~:/?@%+=,-]*) echo "Invalid --hub: unsupported characters in $HUB_URL" >&2; exit 2 ;;
-    esac
+    case "$HUB_URL" in *[!A-Za-z0-9._~:/%+=,\[\]-]*) die "Invalid --hub" ;; esac
+else
+    [ -z "$TOKEN_MODE" ] || die "Tokens are only used with --role agent"
 fi
-
-LISTEN_ADDR="${LISTEN%:*}"
-LISTEN_PORT="${LISTEN##*:}"
-case "$LISTEN_PORT" in
-    ''|*[!0-9]*) echo "Invalid --listen: $LISTEN (expected addr:port, e.g. 127.0.0.1:28080)" >&2; exit 2 ;;
+LISTEN_ADDR=${LISTEN%:*}
+LISTEN_PORT=${LISTEN##*:}
+case "$LISTEN_PORT" in ''|*[!0-9]*) die "Invalid --listen port" ;; esac
+[ "$LISTEN_ADDR" != "$LISTEN" ] && [ "${#LISTEN_PORT}" -le 5 ] &&
+    [ "$LISTEN_PORT" -ge 1 ] && [ "$LISTEN_PORT" -le 65535 ] || die "Invalid --listen"
+case "$LISTEN_ADDR" in
+    \[*:*\]) LISTEN_ADDR=${LISTEN_ADDR#\[}; LISTEN_ADDR=${LISTEN_ADDR%\]} ;;
+    *:*) die "Enclose IPv6 addresses in brackets" ;;
 esac
-if [ "$LISTEN_ADDR" = "$LISTEN" ] || [ -z "$LISTEN_ADDR" ] || [ "$LISTEN_PORT" -lt 1 ] || [ "$LISTEN_PORT" -gt 65535 ]; then
-    echo "Invalid --listen: $LISTEN (expected addr:port, e.g. 127.0.0.1:28080)" >&2
-    exit 2
+printf '%s\n' "$LISTEN_ADDR" | awk '
+    /:/ {
+        if (/[^0-9a-fA-F:]/ || /:::/ || /^:[^:]/ || /[^:]:$/) exit 1
+        n=split($0, a, ":"); used=0
+        for (i=1;i<=n;i++) if (length(a[i])) { if (length(a[i])>4) exit 1; used++ }
+        gaps=gsub(/::/, "", $0)
+        exit !((gaps==1 && used<8) || (gaps==0 && used==8))
+    }
+    {
+        if (split($0,a,"[.]")!=4) exit 1
+        for (i=1;i<=4;i++) if (a[i]!~/^[0-9]+$/ || a[i]~/^0[0-9]/ || a[i]+0>255) exit 1
+    }
+' || die "Invalid IP literal in --listen"
+[ "$(id -u)" -eq 0 ] || die "Run as root"
+if [ "$INIT_SYS" = systemd ]; then
+    command -v systemctl >/dev/null || die "Missing systemctl"
+    SERVICE=/etc/systemd/system/culse-$ROLE.service
+else
+    command -v rc-service >/dev/null || die "Missing rc-service"
+    command -v rc-update >/dev/null || die "Missing rc-update"
+    SERVICE=/etc/init.d/culse-$ROLE
 fi
+case "$(uname -m)" in x86_64|amd64) ARCH=amd64 ;; aarch64|arm64) ARCH=arm64 ;; *) die "Unsupported architecture" ;; esac
 
-ARCH_RAW="$(uname -m)"
-case "$ARCH_RAW" in
-    x86_64|amd64)  ARCH="amd64" ;;
-    aarch64|arm64) ARCH="arm64" ;;
-    *) echo "Unsupported architecture: $ARCH_RAW" >&2; exit 1 ;;
-esac
-
-if [ "$INIT_SYS" = "auto" ]; then
-    if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
-        INIT_SYS="systemd"
-    elif command -v rc-service >/dev/null 2>&1; then
-        INIT_SYS="openrc"
-    else
-        echo "Could not detect systemd or OpenRC; specify --init explicitly." >&2
-        exit 1
+BIN_NAME=culse-$ROLE
+TARGET_BIN=$INSTALL_DIR/$BIN_NAME
+WORK=$(mktemp -d /var/tmp/culse-install.XXXXXXXX)
+TTY_STATE='' TMP='' ACTIVATING=0 WAS_ACTIVE=0 WAS_ENABLED=0
+# $WORK is private. Record only paths chosen here, never strings supplied by the user.
+: > "$WORK/changes"
+cleanup() {
+    status=$?
+    trap - EXIT HUP INT TERM
+    set +e
+    if [ -n "$TTY_STATE" ]; then stty "$TTY_STATE" </dev/tty; fi
+    if [ -n "$TMP" ]; then rm -f -- "$TMP"; fi
+    if [ "$status" -ne 0 ] && [ -s "$WORK/changes" ]; then
+        echo "Installation failed. Restoring previous files." >&2
+        if [ "$ACTIVATING" = 1 ]; then
+            if [ "$INIT_SYS" = systemd ]; then
+                systemctl stop "$BIN_NAME"
+                if [ "$WAS_ENABLED" = 0 ]; then systemctl disable "$BIN_NAME"; fi
+            else
+                rc-service "$BIN_NAME" stop
+                if [ "$WAS_ENABLED" = 0 ]; then rc-update del "$BIN_NAME" default; fi
+            fi
+        fi
+        restored=1
+        while IFS=' ' read -r key dest; do
+            if [ -f "$WORK/$key.old" ]; then
+                tmp=$(mktemp "$dest.rollback.XXXXXXXX") &&
+                    cp -p "$WORK/$key.old" "$tmp" && mv -f "$tmp" "$dest" || restored=0
+            else
+                rm -f -- "$dest" || restored=0
+            fi
+        done < "$WORK/changes"
+        if [ "$INIT_SYS" = systemd ]; then systemctl daemon-reload; fi
+        if [ "$WAS_ACTIVE" = 1 ]; then
+            if [ "$INIT_SYS" = systemd ]; then systemctl restart "$BIN_NAME" || restored=0
+            else rc-service "$BIN_NAME" restart || restored=0; fi
+        fi
+        if [ "$restored" != 1 ]; then echo "Check rollback files in $WORK" >&2; exit 1; fi
     fi
-fi
-
-# Create dedicated unprivileged user `culse`
-if ! id culse >/dev/null 2>&1; then
-    if command -v useradd >/dev/null 2>&1; then
-        useradd --system --no-create-home --shell /sbin/nologin culse
-    elif command -v adduser >/dev/null 2>&1; then
-        addgroup -S culse 2>/dev/null || true
-        adduser -S -D -H -s /sbin/nologin -G culse culse
-    else
-        echo "Neither useradd nor adduser found." >&2
-        exit 1
-    fi
-fi
-
-BIN_NAME="culse-${ROLE}"
-TARGET_BIN="${INSTALL_DIR}/${BIN_NAME}"
-
-download_file() {
-    url="$1"
-    dest="$2"
-    if command -v curl >/dev/null 2>&1; then
-        curl -fsSL "$url" -o "$dest"
-    elif command -v wget >/dev/null 2>&1; then
-        wget -qO "$dest" "$url"
-    else
-        echo "Need curl or wget to download $url" >&2
-        exit 1
-    fi
+    rm -rf -- "$WORK"
+    exit "$status"
 }
-
-file_sha256() {
-    if command -v sha256sum >/dev/null 2>&1; then
-        sha256sum "$1" | awk '{ print $1 }'
-    elif command -v shasum >/dev/null 2>&1; then
-        shasum -a 256 "$1" | awk '{ print $1 }'
-    else
-        return 1
-    fi
-}
-
-mkdir -p "$INSTALL_DIR" /etc/culse
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
 
 if [ -n "$BINARY_SRC" ]; then
-    cp "$BINARY_SRC" "${TARGET_BIN}.tmp"
+    [ -f "$BINARY_SRC" ] && [ ! -L "$BINARY_SRC" ] || die "Invalid local binary"
+    cp -- "$BINARY_SRC" "$WORK/bin"
 else
-    ASSET_NAME="${BIN_NAME}-linux-${ARCH}"
-    if [ "$VERSION" = "latest" ]; then
-        BASE_URL="https://github.com/${REPO}/releases/latest/download"
-    else
-        BASE_URL="https://github.com/${REPO}/releases/download/${VERSION}"
-    fi
-    DL_URL="${BASE_URL}/${ASSET_NAME}"
-    SUMS_URL="${BASE_URL}/SHA256SUMS"
-    echo "Downloading ${DL_URL} ..."
-    download_file "$DL_URL" "${TARGET_BIN}.tmp"
-    SUMS_TMP="${TARGET_BIN}.sha256.tmp"
-    if ! download_file "$SUMS_URL" "$SUMS_TMP"; then
-        rm -f "$SUMS_TMP" "${TARGET_BIN}.tmp"
-        echo "Could not download ${SUMS_URL}; refusing to install an unverified binary." >&2
-        exit 1
-    fi
-    EXPECTED="$(awk -v f="$ASSET_NAME" '$2 == f || $2 == ("*" f) { print $1; exit }' "$SUMS_TMP")"
-    rm -f "$SUMS_TMP"
+    # These hashes are part of the reviewed script, independent of any download-time manifest.
     if [ -z "$EXPECTED" ]; then
-        rm -f "${TARGET_BIN}.tmp"
-        echo "No SHA-256 entry for ${ASSET_NAME} in SHA256SUMS; refusing to install an unverified binary." >&2
-        exit 1
+        case "$VERSION:$BIN_NAME-linux-$ARCH" in
+            v0.2.0:culse-agent-linux-amd64) EXPECTED=060e91e7cef84925de7b6de202f66c1c1010cfb50d8c3fb46ffc0f38779934cc ;;
+            v0.2.0:culse-agent-linux-arm64) EXPECTED=e90042828284c15f58a9123dbbe144456bbff045d62de1558f4c5145a815970f ;;
+            v0.2.0:culse-hub-linux-amd64) EXPECTED=8b138b9bddf60a0248bff0a7a12fc1cbb1cc9b6c042fbb56914b3734e22222d0 ;;
+            v0.2.0:culse-hub-linux-arm64) EXPECTED=e9608f88508d7e51290331d2f738427685e790739cf29405aa83e21c395c3aad ;;
+            *) die "This release requires a trusted --sha256" ;;
+        esac
     fi
-    ACTUAL="$(file_sha256 "${TARGET_BIN}.tmp")" || {
-        rm -f "${TARGET_BIN}.tmp"
-        echo "Neither sha256sum nor shasum is available; cannot verify the download." >&2
-        exit 1
-    }
-    if [ "$ACTUAL" != "$EXPECTED" ]; then
-        rm -f "${TARGET_BIN}.tmp"
-        echo "SHA-256 mismatch for ${ASSET_NAME} (expected ${EXPECTED}, got ${ACTUAL})." >&2
-        exit 1
-    fi
-    echo "Verified SHA-256 checksum for ${ASSET_NAME}."
+    curl --proto '=https' --proto-redir '=https' --tlsv1.2 --connect-timeout 15 --max-time 180 \
+        -fsSL "https://github.com/DejavuMoe/culse/releases/download/$VERSION/$BIN_NAME-linux-$ARCH" -o "$WORK/bin"
+fi
+if [ -n "$EXPECTED" ]; then
+    printf '%s  %s\n' "$EXPECTED" "$WORK/bin" | sha256sum -c - || die "Binary checksum mismatch"
+fi
+chmod 0700 "$WORK/bin"
+"$WORK/bin" --version 2>&1 | grep -q "^$BIN_NAME " || die "Binary does not match --role"
+
+if [ "$ROLE" = agent ]; then
+    case "$TOKEN_MODE" in
+        --token-file)
+            [ -f "$TOKEN_FILE" ] && [ ! -L "$TOKEN_FILE" ] || die "Invalid token file"
+            [ "$(wc -l < "$TOKEN_FILE")" -le 1 ] || die "Expected a single token"
+            TOKEN=$(cat -- "$TOKEN_FILE") ;;
+        --token-stdin) IFS= read -r TOKEN || [ -n "$TOKEN" ] || die "No token supplied" ;;
+        --token-prompt)
+            TTY_STATE=$(stty -g </dev/tty) || die "Use --token-file without a terminal"
+            printf 'Agent token: ' >/dev/tty
+            stty -echo </dev/tty
+            IFS= read -r TOKEN </dev/tty
+            stty "$TTY_STATE" </dev/tty
+            TTY_STATE=''
+            printf '\n' >/dev/tty ;;
+    esac
+    case "$TOKEN" in ''|*[!A-Za-z0-9._~+/=-]*) die "Invalid agent token" ;; esac
+    [ "${#TOKEN}" -lt 256 ] || die "Token too long"
+    printf '%s\n' "$TOKEN" > "$WORK/token"
+    unset TOKEN
+    printf 'CULSE_HUB=%s\n' "$HUB_URL" > "$WORK/env"
 fi
 
-chmod 0755 "${TARGET_BIN}.tmp"
-mv "${TARGET_BIN}.tmp" "$TARGET_BIN"
-
-if [ "$ROLE" = "agent" ]; then
-    umask 077
-    printf '%s\n' "$TOKEN" > /etc/culse/agent.token
-    printf 'CULSE_HUB=%s\n' "$HUB_URL" > /etc/culse/agent.env
-    # Readable by the service through its group, never writable by it: the OpenRC script runs as
-    # root and reads agent.env.
-    chown root:culse /etc/culse/agent.token /etc/culse/agent.env
-    chmod 0640 /etc/culse/agent.token /etc/culse/agent.env
-else
-    # Data directory: the SQLite database (settings, nodes, history) and the GeoIP database
-    mkdir -p /var/lib/culse
-    chown culse:culse /var/lib/culse /etc/culse
-    chmod 0750 /var/lib/culse
-    # culse.ini holds only what the hub needs before it can start; it reads the file and never
-    # writes it. Everything else is set in the back office and stored in the database.
-    if [ ! -f /etc/culse/culse.ini ]; then
-        cat > /etc/culse/culse.ini <<INIEOF
-[hub]
-listen_addr = ${LISTEN_ADDR}
-listen_port = ${LISTEN_PORT}
-sqlite_path = /var/lib/culse/culse.db
-secrets_file = /etc/culse/secrets.ini
-INIEOF
-        chown root:culse /etc/culse/culse.ini
-        chmod 0640 /etc/culse/culse.ini
-        HUB_LISTEN="${LISTEN_ADDR}:${LISTEN_PORT}"
-    else
-        echo "Keeping existing /etc/culse/culse.ini (--listen is not applied to it)."
-        HUB_LISTEN=""
-    fi
-fi
-
-hub_notes() {
-    [ "$ROLE" = "hub" ] || return 0
-    if [ -n "$HUB_LISTEN" ]; then
-        echo "culse-hub listens on http://${HUB_LISTEN}; put a TLS reverse proxy in front of it"
-        echo "(examples: packaging/reverse-proxy/). To change the address, edit /etc/culse/culse.ini."
-    fi
-    echo "First sign-in: user \"admin\"; the generated password is printed once in the service log"
-    echo "(change it in the back office; the log line stays until the log is rotated)"
-    if [ "$INIT_SYS" = "systemd" ]; then
-        echo "  journalctl -u culse-hub | grep 'initial admin login'"
-    else
-        echo "  grep 'initial admin login' /var/log/culse-hub.log"
-    fi
-    echo "Nodes, TCPing targets, alerts and the GeoIP database are set up in the back office."
+safe_file() {
+    if [ -L "$1" ] || { [ -e "$1" ] && [ ! -f "$1" ]; }; then die "Unsafe destination $1"; fi
 }
+# Stage each replacement in the destination directory, on the same filesystem.
+publish() {
+    key=$1 dest=$2 owner=$3 mode=$4
+    safe_file "$dest"
+    if [ -f "$dest" ]; then cp -p "$dest" "$WORK/$key.old"; fi
+    TMP=$(mktemp "$dest.new.XXXXXXXX")
+    cat "$WORK/$key" > "$TMP"
+    chown "$owner" "$TMP"
+    chmod "$mode" "$TMP"
+    printf '%s %s\n' "$key" "$dest" >> "$WORK/changes"
+    mv -f "$TMP" "$dest"
+    TMP=''
+}
+safe_file "$SERVICE"
+safe_file "$TARGET_BIN"
+if [ "$INIT_SYS" = systemd ]; then
+    systemctl is-active --quiet "$BIN_NAME" && WAS_ACTIVE=1
+    systemctl is-enabled --quiet "$BIN_NAME" 2>/dev/null && WAS_ENABLED=1
+else
+    rc-service "$BIN_NAME" status >/dev/null 2>&1 && WAS_ACTIVE=1
+    [ ! -e "/etc/runlevels/default/$BIN_NAME" ] || WAS_ENABLED=1
+fi
 
-if [ "$INIT_SYS" = "systemd" ]; then
-    UNIT="/etc/systemd/system/${BIN_NAME}.service"
-    if [ "$ROLE" = "agent" ]; then
+if [ "$ROLE" = agent ]; then ACCOUNT=culse-agent; else ACCOUNT=culse; fi
+ETC=/etc/$ACCOUNT
+[ ! -L "$ETC" ] && [ ! -L "$INSTALL_DIR" ] || die "Refusing a symlinked directory"
+if ! id "$ACCOUNT" >/dev/null 2>&1; then
+    if command -v useradd >/dev/null 2>&1; then
+        useradd --system --user-group --no-create-home --shell /sbin/nologin "$ACCOUNT"
+    else
+        addgroup -S "$ACCOUNT"
+        adduser -S -D -H -s /sbin/nologin -G "$ACCOUNT" "$ACCOUNT"
+    fi
+fi
+[ "$(id -u "$ACCOUNT")" != 0 ] || die "Service account must be unprivileged"
+if [ ! -d "$INSTALL_DIR" ]; then mkdir -p "$INSTALL_DIR"; chmod 0755 "$INSTALL_DIR"; fi
+mkdir -p "$ETC"
+chown "root:$ACCOUNT" "$ETC"
+chmod 0750 "$ETC"
+if [ "$ROLE" = agent ]; then
+    publish token "$ETC/agent.token" root:culse-agent 0640
+    publish env "$ETC/agent.env" root:culse-agent 0640
+else
+    [ ! -L /var/lib/culse ] && [ ! -L "$ETC/private" ] || die "Refusing a symlinked data directory"
+    mkdir -p /var/lib/culse "$ETC/private"
+    chown culse:culse /var/lib/culse "$ETC/private"
+    chmod 0700 /var/lib/culse "$ETC/private"
+    safe_file "$ETC/culse.ini"
+    if [ ! -f "$ETC/culse.ini" ]; then
+        [ ! -e "$ETC/secrets.ini" ] || die "Restore the existing culse.ini before upgrading"
+        cat > "$WORK/config" <<INIEOF
+[hub]
+listen_addr = $LISTEN_ADDR
+listen_port = $LISTEN_PORT
+sqlite_path = /var/lib/culse/culse.db
+secrets_file = /etc/culse/private/secrets.ini
+INIEOF
+        publish config "$ETC/culse.ini" root:culse 0640
+    else
+        echo "Keeping existing culse.ini and listen address."
+        if grep -Eq '^[[:space:]]*secrets_file[[:space:]]*=[[:space:]]*/etc/culse/secrets\.ini[[:space:]]*$' "$ETC/culse.ini"; then
+            safe_file "$ETC/secrets.ini"
+            [ -f "$ETC/secrets.ini" ] && [ ! -e "$ETC/private/secrets.ini" ] ||
+                die "Check the legacy and private credential files before upgrading"
+            cp "$ETC/secrets.ini" "$WORK/secret"
+            publish secret "$ETC/private/secrets.ini" culse:culse 0600
+            sed 's|^\([[:space:]]*secrets_file[[:space:]]*=[[:space:]]*\)/etc/culse/secrets\.ini[[:space:]]*$|\1/etc/culse/private/secrets.ini|' \
+                "$ETC/culse.ini" > "$WORK/config"
+            publish config "$ETC/culse.ini" root:culse 0640
+            echo "Legacy secrets.ini retained. Securely archive it after verifying the upgrade."
+        elif ! grep -Eq '^[[:space:]]*secrets_file[[:space:]]*=[[:space:]]*/etc/culse/private/secrets\.ini[[:space:]]*$' "$ETC/culse.ini"; then
+            die "Custom secrets_file path. Upgrade the binary and service policy manually."
+        fi
+    fi
+fi
+
+UNIT=$WORK/service
+SVC=$WORK/service
+if [ "$INIT_SYS" = systemd ]; then
+    if [ "$ROLE" = agent ]; then
         cat > "$UNIT" <<'EOF'
 [Unit]
 Description=culse monitoring agent (outbound telemetry only)
@@ -242,11 +282,11 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-User=culse
-Group=culse
-EnvironmentFile=-/etc/culse/agent.env
-ExecStart=/usr/local/bin/culse-agent --hub ${CULSE_HUB} --token-file /etc/culse/agent.token
-Restart=always
+User=culse-agent
+Group=culse-agent
+EnvironmentFile=-/etc/culse-agent/agent.env
+ExecStart=/usr/local/bin/culse-agent --hub ${CULSE_HUB} --token-file /etc/culse-agent/agent.token
+Restart=on-failure
 RestartSec=3s
 
 # Hardening (zero write paths, no inbound ports, LXC-safe)
@@ -254,6 +294,12 @@ NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+MemoryDenyWriteExecute=true
+SystemCallFilter=~@mount @reboot @module @swap @raw-io
 LockPersonality=yes
 RestrictSUIDSGID=yes
 SystemCallArchitectures=native
@@ -285,6 +331,12 @@ NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+MemoryDenyWriteExecute=true
+SystemCallFilter=~@mount @reboot @module @swap @raw-io
 LockPersonality=yes
 RestrictSUIDSGID=yes
 SystemCallArchitectures=native
@@ -292,7 +344,7 @@ UMask=0077
 # No capabilities: a listen port below 1024 needs AmbientCapabilities=CAP_NET_BIND_SERVICE here
 # (and the same in CapabilityBoundingSet), or keep the hub on a high port behind a proxy.
 CapabilityBoundingSet=
-ReadWritePaths=/var/lib/culse /etc/culse
+ReadWritePaths=/var/lib/culse /etc/culse/private
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 MemoryMax=256M
 
@@ -300,33 +352,28 @@ MemoryMax=256M
 WantedBy=multi-user.target
 EOF
     fi
-    systemctl daemon-reload
-    systemctl enable --now "$BIN_NAME"
-    echo "Installed and started ${BIN_NAME} via systemd."
-    hub_notes
-elif [ "$INIT_SYS" = "openrc" ]; then
-    SVC="/etc/init.d/${BIN_NAME}"
-    if [ "$ROLE" = "agent" ]; then
+else
+    if [ "$ROLE" = agent ]; then
         cat > "$SVC" <<'EOF'
 #!/sbin/openrc-run
 
 name="culse-agent"
 description="culse monitoring agent (outbound telemetry only)"
 command="/usr/local/bin/culse-agent"
-command_user="culse:culse"
+command_user="culse-agent:culse-agent"
 pidfile="/run/${RC_SVCNAME}.pid"
 
 # This script runs as root, so agent.env is read as data and never sourced.
-culse_hub="$(sed -n 's/^CULSE_HUB=//p' /etc/culse/agent.env 2>/dev/null | head -n 1)"
+culse_hub="$(sed -n 's/^CULSE_HUB=//p' /etc/culse-agent/agent.env 2>/dev/null | head -n 1)"
 case "$culse_hub" in
     ws://?*|wss://?*) ;;
     *) culse_hub="" ;;
 esac
 case "$culse_hub" in
-    *[!A-Za-z0-9._~:/?@%+=,-]*) culse_hub="" ;;
+    *[!A-Za-z0-9._~:/%+=,\[\]-]*) culse_hub="" ;;
 esac
 
-command_args="--hub ${culse_hub} --token-file /etc/culse/agent.token"
+command_args="--hub ${culse_hub} --token-file /etc/culse-agent/agent.token"
 
 if command -v supervise-daemon >/dev/null 2>&1; then
     supervisor="supervise-daemon"
@@ -342,7 +389,7 @@ depend() {
 
 start_pre() {
     if [ -z "$culse_hub" ]; then
-        eerror "CULSE_HUB in /etc/culse/agent.env is missing or not a plain ws:// or wss:// URL"
+        eerror "CULSE_HUB in /etc/culse-agent/agent.env is missing or not a plain ws:// or wss:// URL"
         return 1
     fi
 }
@@ -380,12 +427,40 @@ start_pre() {
 }
 EOF
     fi
-    chmod 0755 "$SVC"
+fi
+publish bin "$TARGET_BIN" root:root 0755
+if [ "$INIT_SYS" = systemd ]; then
+    publish service "$SERVICE" root:root 0644
+else
+    publish service "$SERVICE" root:root 0755
+    if [ "$ROLE" = hub ] && [ -d /etc/logrotate.d ] && [ ! -e /etc/logrotate.d/culse-hub ]; then
+        cat > "$WORK/rotation" <<'ROTATE'
+/var/log/culse-hub.log {
+    weekly
+    rotate 4
+    compress
+    copytruncate
+    missingok
+    notifempty
+}
+ROTATE
+        publish rotation /etc/logrotate.d/culse-hub root:root 0644
+    fi
+fi
+ACTIVATING=1
+if [ "$INIT_SYS" = systemd ]; then
+    systemctl daemon-reload
+    systemctl enable "$BIN_NAME"
+    systemctl restart "$BIN_NAME"
+    sleep 2
+    systemctl is-active --quiet "$BIN_NAME"
+else
     rc-update add "$BIN_NAME" default
     rc-service "$BIN_NAME" restart
-    echo "Installed and started ${BIN_NAME} via OpenRC."
-    hub_notes
-else
-    echo "Unsupported --init: $INIT_SYS" >&2
-    exit 2
+    sleep 2
+    rc-service "$BIN_NAME" status
+fi
+echo "Installed and restarted $BIN_NAME via $INIT_SYS."
+if [ "$ROLE" = hub ]; then
+    echo "The first sign-in password for admin appears once in the private service log. Change it after sign-in."
 fi

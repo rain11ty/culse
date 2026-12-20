@@ -1,5 +1,8 @@
 import { useEffect, useMemo, useState } from "preact/hooks";
 import type { HubState, NodeState, ThemeId } from "../types";
+import {
+  compareExpiry, compareQuota, EXPIRY_SOON_DAYS, FILTERS, hasLiveMetrics, matchesFilter, type NodeFilter
+} from "../monitor";
 import { EMPTY_RING, HERO_POINTS, NODE_POINTS, PING_POINTS, ringAt, type LiveTrail, type NodeTrail, type RingBuf } from "../live";
 import {
   cyclePct, daysLeft, fmtBytes, fmtDaysLeft, fmtDiskPair, fmtGiB, fmtMemPair, fmtOffline, fmtPrice,
@@ -23,15 +26,14 @@ interface BoardViewProps {
   trail: LiveTrail;
 }
 
-type SortKey = "rank" | "cpu" | "ram" | "traffic" | "uptime";
-const SORT_KEYS: SortKey[] = ["rank", "cpu", "ram", "traffic", "uptime"];
+type SortKey = "rank" | "cpu" | "ram" | "traffic" | "uptime" | "quota" | "expiry";
+const SORT_KEYS: SortKey[] = ["rank", "cpu", "ram", "traffic", "uptime", "quota", "expiry"];
 type ViewKind = "cards" | "table";
 type AtlasState = "closed" | "open" | "closing";
 
 const ATLAS_MS = 260;
 const ATLAS_KEY = "culse.atlas";
 const VIEW_KEY = "culse.view";
-export const EXPIRY_SOON_DAYS = 14;
 const NOOP = () => {};
 /** The phone layout's breakpoint, as in app.css. */
 const narrowScreen = () => typeof matchMedia === "function" && matchMedia("(max-width: 760px)").matches;
@@ -73,6 +75,7 @@ function Summary({ hub, theme, trail, regions, region, setRegion }: {
     allTx += n.total_tx_bytes || 0;
     if (!n.online) continue;
     onlineCount++;
+    if (!hasLiveMetrics(n)) continue;
     rx += n.rx_bps || 0;
     tx += n.tx_bps || 0;
   }
@@ -209,7 +212,7 @@ function PingRows({ n, t, targetMap }: { n: NodeState; t: NodeTrail | undefined;
       {n.pings.map((p) => [
         <span key={`k${p.target_id}`} class="k">{targetMap.get(p.target_id) || `#${p.target_id}`}</span>,
         <PingStrip key={`s${p.target_id}`} hist={t?.ping.get(p.target_id)?.buf} seq={pingSeq} />,
-        !n.online
+        !hasLiveMetrics(n)
           ? <span key={`v${p.target_id}`} class="v i3">{NONE}</span>
           : <span key={`v${p.target_id}`} class={`v${p.ok ? "" : " err"}`}>{p.ok ? `${Math.round(p.rtt_ms)} ms` : common().timeout}</span>
       ])}
@@ -218,9 +221,8 @@ function PingRows({ n, t, targetMap }: { n: NodeState; t: NodeTrail | undefined;
 }
 
 const Billing = memo(
-  function Billing({ price, currency, cycle, expires }: { price?: number; currency?: NodeState["currency"]; cycle: NodeState["bill_cycle"]; expires: string }) {
+  function Billing({ price, currency, cycle, left }: { price?: number; currency?: NodeState["currency"]; cycle: NodeState["bill_cycle"]; left: number | null }) {
     const p = fmtPrice(price, currency, cycle);
-    const left = daysLeft(expires);
     if (!p && left === null) return null;
     const c = common();
     return (
@@ -244,18 +246,20 @@ const NodeCard = memo(function NodeCard({ n, now, warnPct, targetMap, t }: { n: 
   const c = common();
   // An offline node's last report is not its present: load, memory, rates and connections show a
   // dash. Disk and traffic stay; the hub keeps counting the one and the other does not go stale fast.
-  const on = n.online;
+  const on = hasLiveMetrics(n);
+  const stale = n.online && !on;
 
   return (
-    <a class={`nc${on ? "" : " off"}`} href={`/node/${encodeURIComponent(n.id)}`} aria-label={L.openNode(n.name)} onClick={follow}>
+    <a class={`nc${n.online ? "" : " off"}`} href={`/node/${encodeURIComponent(n.id)}`} aria-label={L.openNode(n.name)} onClick={follow}>
       <div class="nc-h">
         {n.region ? <span class="tag">{n.region}</span> : null}
         <h3 class="nc-n" title={n.name}>{n.name}</h3>
       </div>
       <div class="nc-sub">
         <span class="nc-sys" title={sys}>{sys}</span>
-        {on
-          ? <span class="pill"><span class="d" />{fmtUptimeShort(n.uptime)}</span>
+        {stale
+          ? <span class="pill stale"><span class="d" />{n.metric_age_sec === null ? c.awaiting : c.stale}</span>
+          : on ? <span class="pill"><span class="d" />{fmtUptimeShort(n.uptime)}</span>
           : <span class="pill off"><span class="d" />{fmtOffline(n.last_seen, now)}</span>}
       </div>
 
@@ -271,9 +275,9 @@ const NodeCard = memo(function NodeCard({ n, now, warnPct, targetMap, t }: { n: 
           <div class="m-s"><span>{fmtMemPair(on ? n.ram_used_mb : null, n.ram_total_mb)}</span></div>
         </div>
         <div>
-          <div class="m-t"><span class="k">{c.disk}</span><Pct value={n.disk_pct ?? 0} class="v" /></div>
-          <Meter pct={n.disk_pct ?? 0} label={c.disk} />
-          <div class="m-s"><span>{fmtDiskPair(n.disk_used_gb, n.disk_total_gb)}</span></div>
+          <div class="m-t"><span class="k">{c.disk}</span>{stale ? <span class="v i3">{NONE}</span> : <Pct value={n.disk_pct ?? 0} class="v" />}</div>
+          <Meter pct={stale ? 0 : n.disk_pct ?? 0} label={c.disk} />
+          <div class="m-s"><span>{stale ? NONE : fmtDiskPair(n.disk_used_gb, n.disk_total_gb)}</span></div>
         </div>
         <div>
           <div class="m-t">
@@ -298,7 +302,7 @@ const NodeCard = memo(function NodeCard({ n, now, warnPct, targetMap, t }: { n: 
       </div>
 
       <PingRows n={n} t={t} targetMap={targetMap} />
-      <Billing price={n.price} currency={n.currency} cycle={n.bill_cycle} expires={n.expires_at} />
+      <Billing price={n.price} currency={n.currency} cycle={n.bill_cycle} left={daysLeft(n.expires_at)} />
     </a>
   );
 });
@@ -306,7 +310,7 @@ const NodeCard = memo(function NodeCard({ n, now, warnPct, targetMap, t }: { n: 
 /* --------------------------------------------------------------------- list */
 
 function NodeTable({ list, hub }: { list: NodeState[]; hub: HubState }) {
-  const warnPct = hub.site.traffic_warn_pct ?? 85;
+  const warnPct = (hub.site.traffic_warn_pct ?? 85) || Infinity;
   const t = board();
   const c = common();
   return (
@@ -327,23 +331,26 @@ function NodeTable({ list, hub }: { list: NodeState[]; hub: HubState }) {
         <tbody>
           {list.map((n) => {
             const cp = cyclePct(n.cycle_used_bytes, n.cycle_quota_gb);
+            const fresh = hasLiveMetrics(n);
+            const stale = n.online && !fresh;
+            const waiting = n.metric_age_sec === null ? c.awaiting : c.stale;
             // Bar first, figure last: the figure shares its right edge with the column head.
             // An offline node has no load to show, only its disk and the traffic the hub already counted.
             const none = <span class="i3">{NONE}</span>;
             const bar = (v: number, lbl: string) => <span class="mb"><Meter pct={v} label={lbl} /><Pct value={v} class="num" /></span>;
-            const mb = (v: number, lbl: string) => (n.online ? bar(v, lbl) : none);
+            const mb = (v: number, lbl: string) => (fresh ? bar(v, lbl) : none);
             return (
               <tr key={n.id} class="click" onClick={() => navigate({ kind: "detail", nodeId: n.id })}>
                 <td>
                   <div class="nm">
-                    <span class={`sd${n.online ? "" : " off"}`} role="img" aria-label={n.online ? c.online : c.offline} />
+                    <span class={`sd${stale ? " stale" : n.online ? "" : " off"}`} role="img" title={stale ? waiting : undefined} aria-label={stale ? waiting : n.online ? c.online : c.offline} />
                     {n.region ? <span class="tag">{n.region}</span> : null}
                     <a class="nm-n" href={`/node/${encodeURIComponent(n.id)}`} onClick={(e) => { e.stopPropagation(); follow(e); }}>{n.name}</a>
                   </div>
                 </td>
                 <td class="r">{mb(n.cpu ?? 0, "CPU")}</td>
                 <td class="r">{mb(n.ram_pct ?? 0, "RAM")}</td>
-                <td class="r c-d">{bar(n.disk_pct ?? 0, c.disk)}</td>
+                <td class="r c-d">{stale ? none : bar(n.disk_pct ?? 0, c.disk)}</td>
                 <td class="r c-x">
                   {n.cycle_quota_gb ? (
                     <span class="mb">
@@ -352,9 +359,9 @@ function NodeTable({ list, hub }: { list: NodeState[]; hub: HubState }) {
                     </span>
                   ) : <span class="i3">{t.unlimited}</span>}
                 </td>
-                <td class="r c-x">{n.online ? <Rate bps={n.tx_bps} /> : none}</td>
-                <td class="r c-x">{n.online ? <Rate bps={n.rx_bps} /> : none}</td>
-                <td class="r c-x num i2">{n.online ? fmtUptimeShort(n.uptime) : <span class="err off-t">{fmtOffline(n.last_seen, hub.server_ts)}</span>}</td>
+                <td class="r c-x">{fresh ? <Rate bps={n.tx_bps} /> : none}</td>
+                <td class="r c-x">{fresh ? <Rate bps={n.rx_bps} /> : none}</td>
+                <td class="r c-x num i2">{stale ? <span class="warn">{waiting}</span> : fresh ? fmtUptimeShort(n.uptime) : <span class="err off-t">{fmtOffline(n.last_seen, hub.server_ts)}</span>}</td>
               </tr>
             );
           })}
@@ -370,6 +377,7 @@ export function BoardView({ hub, theme, trail }: BoardViewProps) {
   const [region, setRegion] = useState<string | null>(null);
   const [search, setSearch] = useState("");
   const [sortBy, setSortBy] = useState<SortKey>("rank");
+  const [filter, setFilter] = useState<NodeFilter>("all");
   const [view, setView] = useState<ViewKind>(() =>
     storageGet(VIEW_KEY) === "table" ? "table" : "cards"
   );
@@ -382,7 +390,7 @@ export function BoardView({ hub, theme, trail }: BoardViewProps) {
     for (const p of hub.ping_targets) m.set(p.id, p.name);
     return m;
   }, [targetKey]);
-  const warnPct = hub.site.traffic_warn_pct ?? 85;
+  const warnPct = (hub.site.traffic_warn_pct ?? 85) || Infinity;
 
   // Clear stale region filter if that region disappears from the board.
   useEffect(() => {
@@ -391,23 +399,30 @@ export function BoardView({ hub, theme, trail }: BoardViewProps) {
     }
   }, [region, regions]);
 
-  const list = useMemo(() => {
+  const candidates = useMemo(() => {
     const q = search.trim().toLowerCase();
     return hub.nodes
       .filter((n) => {
         if (region !== null && n.region !== region) return false;
         if (q && ![n.name, n.id, n.region, n.region_name || "", regionName(n.region, n.region_name)].some((s) => s.toLowerCase().includes(q))) return false;
         return true;
-      })
+      });
+  }, [hub.nodes, region, search, curLang]);
+
+  const list = useMemo(() => {
+    return candidates.filter((n) => matchesFilter(n, filter, warnPct))
       .sort((a, b) => {
         if (sortBy === "rank") return byRank(a, b);
+        if (sortBy === "quota") return compareQuota(a, b) || byRank(a, b);
+        if (sortBy === "expiry") return compareExpiry(a, b) || byRank(a, b);
         if (a.online !== b.online) return a.online ? -1 : 1;
+        if (sortBy !== "traffic" && hasLiveMetrics(a) !== hasLiveMetrics(b)) return hasLiveMetrics(a) ? -1 : 1;
         if (sortBy === "cpu") return (b.cpu ?? 0) - (a.cpu ?? 0) || byRank(a, b);
         if (sortBy === "ram") return (b.ram_pct ?? 0) - (a.ram_pct ?? 0) || byRank(a, b);
         if (sortBy === "traffic") return b.cycle_used_bytes - a.cycle_used_bytes || byRank(a, b);
         return (b.uptime ?? 0) - (a.uptime ?? 0) || byRank(a, b);
       });
-  }, [hub.nodes, region, search, sortBy, curLang]);
+  }, [candidates, filter, warnPct, sortBy]);
 
   const pickView = (v: ViewKind) => { setView(v); storageSet(VIEW_KEY, v); };
   const t = board();
@@ -432,6 +447,14 @@ export function BoardView({ hub, theme, trail }: BoardViewProps) {
           />
           {search ? null : <kbd>/</kbd>}
         </label>
+        <div class="node-filters" role="group" aria-label={t.filterLabel}>
+          {FILTERS.map((key) => (
+            <button key={key} type="button" aria-pressed={filter === key}
+              data-filter={key} onClick={() => setFilter(key)}>
+              {t.filter[key]}<span class="num">{candidates.filter((n) => matchesFilter(n, key, warnPct)).length}</span>
+            </button>
+          ))}
+        </div>
         <div class="r">
           <Select label={t.sortLabel} value={sortBy} options={sorts} onChange={setSortBy} />
           <Seg label={t.viewLabel} value={view} onChange={pickView} options={viewOpts()} />

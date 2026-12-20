@@ -18,6 +18,13 @@
 #define CULSE_CONN_RX_CAP     (CULSE_MAX_FRAME_BYTES + 2048U)
 #define CULSE_CONN_TX_CAP     (CULSE_MAX_LIVE_FRAME_BYTES + 4096U)
 #define CULSE_STREAM_CHUNK    (64U * 1024U)
+#define CULSE_TOTAL_TX_CAP    (32U * 1024U * 1024U)
+#define CULSE_TX_RESERVE      (8U * 1024U * 1024U)
+#define CULSE_LIVE_RX_CAP     512U
+#define CONN_TX_DEADLINE_MS   15000ULL
+#define CONN_BACKUP_WAIT_MS   120000ULL
+#define CONN_WS_BATCH         32U
+#define CULSE_HOURLY_RESERVE  (24U * CULSE_MAX_NODES)
 
 /*
  * Connection budget: CULSE_MAX_CONNS (hub.h) slots in all, shared by browsers, scripts and agents.
@@ -71,6 +78,13 @@ typedef struct {
     hub_conn_state_t state;
     uint32_t         epoll_mask;
     bool             is_admin;
+    bool             hello_received;
+    bool             warned_missing_boot;
+    bool             ws_pending;
+    char             admin_sid[CULSE_SID_HEX_LEN + 1U];
+    uint64_t         tx_since_ms;
+    uint64_t         frame_window_ms;
+    unsigned         frame_count;
     char             peer_ip[64];
     char             node_id[32];
     uint64_t         last_activity_ms;
@@ -103,6 +117,7 @@ typedef struct {
     uint64_t load1_sum;
     uint64_t rx_sum;
     uint64_t tx_sum;
+    uint64_t rx_delta, tx_delta;
     uint64_t tcp_sum;
     uint64_t udp_sum;
 } metric_acc_t;
@@ -119,6 +134,27 @@ typedef struct {
     char    *json;
 } hist_cache_t;
 
+typedef struct {
+    char             key[56];
+    int64_t          target;
+    uint64_t         retry_at_ms;
+    culse_receipt_t *receipt;
+} report_delivery_t;
+
+/* One cooldown per node limit or calendar report, independently for each channel. */
+typedef struct {
+    char key[56];
+    uint64_t until_ms;
+} report_cooldown_t;
+
+typedef struct {
+    culse_receipt_t *receipt;
+    int64_t ids[2];
+    bool settled[2];
+    char offline_node[32];
+    bool report;
+} alert_delivery_t;
+
 struct culse_hub {
     culse_config_t   cfg;                /* [hub] keys from culse.ini + everything loaded from SQLite */
     culse_auth_t     auth;
@@ -132,7 +168,10 @@ struct culse_hub {
 
     metric_acc_t           flush_acc[CULSE_FLUSH_METRICS_CAP];
     size_t                 flush_acc_cnt;
-    culse_metric_row_t     flush_rows[CULSE_FLUSH_METRICS_CAP];
+    culse_metric_row_t     flush_rows[CULSE_FLUSH_METRICS_CAP + CULSE_HOURLY_RESERVE];
+    size_t                 hourly_count;
+    uint64_t               skipped_metrics;
+    uint64_t               skipped_pings;
     culse_ping_row_t       flush_pings[CULSE_FLUSH_PINGS_CAP];
     size_t                 flush_ping_cnt;
     culse_traffic_ledger_t flush_ledgers[CULSE_MAX_NODES];
@@ -141,6 +180,8 @@ struct culse_hub {
     size_t                 flush_seen_idx[CULSE_MAX_NODES];
 
     int              listen_fd;
+    uint64_t         accept_retry_ms;
+    size_t           tx_allocated;
     uint16_t         bound_port;
     int              epfd;
     hub_conn_t       conns[CULSE_MAX_CONNS];
@@ -157,6 +198,13 @@ struct culse_hub {
     int64_t          last_rollup_utc;
     uint64_t         last_renew_ms;
     uint64_t         last_sweep_ms;
+    report_delivery_t deliveries[CULSE_ALERT_QUEUE_CAP];
+    size_t            delivery_count;
+    report_cooldown_t cooldowns[2U * (CULSE_MAX_NODES + 3U)];
+    size_t            cooldown_count;
+    alert_delivery_t  events[CULSE_ALERT_QUEUE_CAP];
+    size_t            event_count;
+    bool              outage_work;
 
     uint64_t         loop_tick;      /* event-loop iterations */
     uint64_t         kdf_used_tick;  /* the tick that last ran an Argon2 verification */
@@ -181,6 +229,15 @@ typedef struct {
     size_t                  body_len;
     bool                    is_admin; /* false until the route table reaches the routes that ask */
 } hub_http_ctx_t;
+
+/* notifications.c */
+bool hub_coalesce_metric_sample(culse_hub_t *hub, const char *node_id, int64_t now_utc,
+                                const culse_msg_metrics_t *m, uint64_t rx_delta, uint64_t tx_delta);
+void hub_check_resources(culse_hub_t *hub, culse_node_live_t *lv, const culse_node_cfg_t *nc,
+                         uint64_t now_ms);
+void hub_check_reports(culse_hub_t *hub, int64_t now_utc);
+void hub_poll_deliveries(culse_hub_t *hub);
+void hub_drop_deliveries(culse_hub_t *hub, const char *node_id);
 
 /* server.c */
 void hub_send_http(culse_hub_t *hub, hub_conn_t *c,
@@ -208,6 +265,7 @@ void hub_hist_cache_put(culse_hub_t *hub, const char *node_id, const char *range
 void hub_forget_node(culse_hub_t *hub, const char *node_id);
 void hub_forget_unknown_ping_samples(culse_hub_t *hub);
 void hub_push_ping_config_all(culse_hub_t *hub);
+culse_alert_cfg_t hub_saved_channels(const culse_hub_t *hub);
 culse_alert_cfg_t hub_build_alert_cfg(const culse_hub_t *hub);
 void hub_poll_mmdb_download(culse_hub_t *hub);
 bool hub_peer_is_loopback(const char *ip);
@@ -232,6 +290,20 @@ void hub_admin_node_delete(culse_hub_t *hub, hub_conn_t *c, const hub_http_ctx_t
 void hub_admin_settings(culse_hub_t *hub, hub_conn_t *c, const hub_http_ctx_t *x);
 void hub_admin_geoip_download(culse_hub_t *hub, hub_conn_t *c, const hub_http_ctx_t *x);
 void hub_admin_pings(culse_hub_t *hub, hub_conn_t *c, const hub_http_ctx_t *x);
+void hub_admin_alert_history(culse_hub_t *hub, hub_conn_t *c, const hub_http_ctx_t *x);
+
+/* events.c: only the hub loop mutates history and active outages */
+bool hub_notify(culse_hub_t *hub, const culse_alert_cfg_t *cfg, const char *kind,
+                const char *node, const char *detail, const char *message);
+void hub_record_report(culse_hub_t *hub, const culse_alert_cfg_t *cfg, const char *kind,
+                       const char *node, culse_receipt_t *receipt);
+void hub_record_test(culse_hub_t *hub, const culse_alert_test_status_t *test);
+bool hub_notify_offline(culse_hub_t *hub, culse_node_live_t *lv, uint64_t now_ms, int64_t now);
+void hub_note_recovery(culse_hub_t *hub, culse_node_live_t *lv, int64_t now);
+void hub_poll_events(culse_hub_t *hub);
+void hub_release_events(culse_hub_t *hub);
+bool hub_load_events(culse_hub_t *hub);
+
 void hub_admin_alert_test(culse_hub_t *hub, hub_conn_t *c, const hub_http_ctx_t *x);
 void hub_admin_backup(culse_hub_t *hub, hub_conn_t *c, const hub_http_ctx_t *x);
 void hub_poll_backup(culse_hub_t *hub);

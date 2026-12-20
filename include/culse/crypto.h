@@ -6,6 +6,7 @@
 
 /* Encoded password hash format: "argon2id$m=<kib>,t=<iter>,p=1$<salt_hex>$<hash_hex>" */
 #define CULSE_PWHASH_MAX_LEN 192U
+#define CULSE_PASSWORD_MAX_BYTES 1024U
 
 /* Hash an arbitrary token/secret with BLAKE2b-256 */
 void culse_token_hash(const uint8_t *token, size_t token_len, uint8_t out_hash[CULSE_HASH_BYTES]);
@@ -13,7 +14,7 @@ void culse_token_hash(const uint8_t *token, size_t token_len, uint8_t out_hash[C
 /* Constant-time equality for 32-byte digests */
 bool culse_consttime_eq32(const uint8_t a[CULSE_HASH_BYTES], const uint8_t b[CULSE_HASH_BYTES]);
 
-/* Argon2id password hashing (default 32 MiB, 3 passes, 1 lane; tunable for tests) */
+/* Argon2id password hashing (default 16 MiB, 3 passes, 1 lane; tunable for tests) */
 culse_err_t culse_password_hash(const char *password, size_t password_len,
                                 uint32_t mem_kib, uint32_t passes,
                                 char *out_encoded, size_t out_cap);

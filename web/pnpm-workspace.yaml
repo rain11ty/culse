@@ -1,2 +1,1 @@
-minimumReleaseAgeExclude:
-  - preact@11.3.0
+minimumReleaseAge: 1440

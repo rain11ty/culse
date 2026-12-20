@@ -123,6 +123,8 @@ function buildNodes(tick, scale, includeHist, isAdmin, now = Math.floor(Date.now
         disk_pct: 41 + (idx % 30),
         disk_used_gb: 18.4,
         disk_total_gb: 40.0,
+        // One older agent sends no disk rates or process count. An idle disk reports a real zero.
+        ...(id === "de-02" ? {} : { disk_read_bps: 0, disk_write_bps: 2048, processes: 123 }),
         rx_bps: rx,
         tx_bps: tx,
         load1: 0.42 + (idx % 5) * 0.15,
@@ -206,13 +208,21 @@ function buildHistory(nodeId, range) {
 /** The admin password of the mock hub: what a settings change must present as `current_password`. */
 export const MOCK_PASSWORD = "secret";
 
+const ALERT_DEFAULTS = {
+  offline_grace_sec: 90, expiry_warn_days: 7,
+  daily_warn_gib: 0,
+  cpu_warn_pct: 0, ram_warn_pct: 0, disk_warn_pct: 0,
+  rx_warn_mbps: 0, tx_warn_mbps: 0, resource_hold_sec: 300,
+  report_daily: false, report_weekly: false, report_monthly: false,
+  report_hour: 9, report_utc_offset: 8
+};
+
 const initialSite = () => ({
   title: "culse",
   theme: "light",
   globe_open: true,
   traffic_warn_pct: 85,
-  offline_grace_sec: 90,
-  expiry_warn_days: 7,
+  ...ALERT_DEFAULTS,
   telegram_chat_id: "",
   webhook_url: "",
   mmdb_url: "https://example.com/GeoLite2-City.mmdb"
@@ -255,11 +265,13 @@ export async function startMockHub() {
   let secrets = { telegramToken: "", webhookSecret: "", username: "admin", password: MOCK_PASSWORD };
   let alertTest = { state: "idle", error: "" };
   let alertTestDelay = 250;
+  let alertTestPoll;
   let edits = new Map();
   let created = [];
   let removed = new Set();
   let tokenSeq = 0;
   let faults = [];
+  let events = [];
   const requests = [];
 
   const reset = () => {
@@ -267,11 +279,13 @@ export async function startMockHub() {
     secrets = { telegramToken: "", webhookSecret: "", username: "admin", password: MOCK_PASSWORD };
     alertTest = { state: "idle", error: "" };
     alertTestDelay = 250;
+    alertTestPoll = undefined;
     edits = new Map();
     created = [];
     removed = new Set();
     tokenSeq = 0;
     faults = [];
+    events = [];
     requests.length = 0;
     pingTargets = makePingTargets();
   };
@@ -299,8 +313,7 @@ export async function startMockHub() {
             mmdb_active: true,
             mmdb_url: site.mmdb_url,
             mmdb_dl: { state: "idle", received: 0, total: 0, error: "" },
-            offline_grace_sec: site.offline_grace_sec,
-            expiry_warn_days: site.expiry_warn_days,
+            ...Object.fromEntries(Object.keys(ALERT_DEFAULTS).map((k) => [k, site[k]])),
             telegram_chat_id: site.telegram_chat_id,
             telegram_token_set: secrets.telegramToken !== "",
             webhook_url: site.webhook_url,
@@ -322,7 +335,7 @@ export async function startMockHub() {
 
   /** C6: the channels after merging the request over the saved values; the first failure is the error. */
   const runAlertTest = (body) => {
-    const pick = (given, saved) => (typeof given === "string" && given !== "" ? given : saved);
+    const pick = (given, saved) => (typeof given === "string" ? given : saved);
     const token = pick(body.telegram_bot_token, secrets.telegramToken);
     const chat = pick(body.telegram_chat_id, site.telegram_chat_id);
     const url = pick(body.webhook_url, site.webhook_url);
@@ -354,7 +367,12 @@ export async function startMockHub() {
     const url = new URL(req.url || "/", "http://127.0.0.1");
     if (url.pathname === "/api/state") {
       res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
-      res.end(JSON.stringify(makeState(true)));
+      const state = makeState(true);
+      if (alertTestPoll && alertTest.state !== "idle") {
+        state.is_admin = alertTestPoll.is_admin;
+        state.site.alert_test = alertTestPoll.alert_test;
+      }
+      res.end(JSON.stringify(state));
       return;
     }
     const histMatch = url.pathname.match(/^\/api\/nodes\/([^/]+)\/history$/);
@@ -375,6 +393,11 @@ export async function startMockHub() {
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end('{"ok":true}');
       return;
+    }
+    if (url.pathname === "/api/admin/alerts/history" && req.method === "GET") {
+      if (!isAdmin) return send(res, 401, { error: "unauthorized" });
+      const fault = takeFault(req.method, url.pathname);
+      return fault ? send(res, fault.status, { error: fault.code }) : send(res, 200, events);
     }
     if (url.pathname.startsWith("/api/admin/") && req.method !== "GET") {
       void (async () => {
@@ -422,7 +445,8 @@ export async function startMockHub() {
         }
         if (url.pathname === "/api/admin/pings" && req.method === "POST") {
           if (!Array.isArray(body.targets)) { send(res, 400, { error: "missing_targets" }); return; }
-          pingTargets = body.targets.map((t) => ({ ...t }));
+          let next = Math.max(0, ...pingTargets.map((p) => p.id));
+          pingTargets = body.targets.map((t) => ({ ...t, id: t.id ?? ++next }));
           send(res, 200, { ok: true });
           pushState();
           return;
@@ -436,7 +460,10 @@ export async function startMockHub() {
           if (typeof body.site_title === "string" && body.site_title) site.title = body.site_title;
           if (typeof body.theme === "string") site.theme = body.theme;
           if (typeof body.globe_open === "boolean") site.globe_open = body.globe_open;
-          for (const k of ["offline_grace_sec", "traffic_warn_pct", "expiry_warn_days"]) if (Number.isInteger(body[k])) site[k] = body[k];
+          if (Number.isInteger(body.traffic_warn_pct)) site.traffic_warn_pct = body.traffic_warn_pct;
+          for (const [k, initial] of Object.entries(ALERT_DEFAULTS)) {
+            if (typeof initial === "boolean" ? typeof body[k] === "boolean" : Number.isInteger(body[k])) site[k] = body[k];
+          }
           for (const k of ["telegram_chat_id", "webhook_url"]) if (typeof body[k] === "string") site[k] = body[k];
           if (typeof body.telegram_bot_token === "string") secrets.telegramToken = body.telegram_bot_token;
           if (typeof body.webhook_secret === "string") secrets.webhookSecret = body.webhook_secret;
@@ -515,6 +542,10 @@ export async function startMockHub() {
     requests,
     /** Answers the next request whose method and path match with `status` and { error: code }. */
     fault: (method, path, status, code) => { faults.push({ method, path, status, code }); },
-    setAlertTestDelay: (ms) => { alertTestDelay = ms; }
+    setEvents: (rows) => { events = rows; },
+    setNode: (id, fields) => { edits.set(id, fields); },
+    setAlertTestDelay: (ms) => { alertTestDelay = ms; },
+    /** Simulate a lost result or an expired session while polling after an accepted test. */
+    setAlertTestPoll: (reply) => { alertTestPoll = reply; }
   };
 }

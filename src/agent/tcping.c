@@ -1,4 +1,6 @@
 #include "culse/tcping.h"
+#include "culse/net.h"
+#include <limits.h>
 
 #include <errno.h>
 #include <fcntl.h>
@@ -64,22 +66,12 @@ bool culse_tcping_probe(const char *host, uint16_t port, uint32_t timeout_ms, ui
     if (host == NULL || host[0] == '\0' || port == 0U) return false;
     if (timeout_ms == 0U) timeout_ms = 3000U;
 
-    char port_str[16];
-    (void)snprintf(port_str, sizeof(port_str), "%u", port);
-
-    struct addrinfo hints;
-    memset(&hints, 0, sizeof(hints));
-    hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = SOCK_STREAM;
-
-    struct addrinfo *res = NULL;
-    if (getaddrinfo(host, port_str, &hints, &res) != 0 || res == NULL) {
-        return false;
-    }
-
     bool ok = false;
     uint64_t deadline_ms = culse_now_mono_ms() + (uint64_t)timeout_ms;
+    struct addrinfo *res = culse_resolve_tcp(host, port, AF_UNSPEC, deadline_ms);
+    if (!res) return false;
     for (struct addrinfo *ai = res; ai != NULL; ai = ai->ai_next) {
+        if (!culse_ping_address(ai)) continue;
         uint64_t now_ms = culse_now_mono_ms();
         if (now_ms >= deadline_ms) break;
         uint32_t rem_ms = (uint32_t)(deadline_ms - now_ms);
@@ -99,7 +91,7 @@ bool culse_tcping_probe(const char *host, uint16_t port, uint32_t timeout_ms, ui
         }
         if (rc < 0 && errno == EINPROGRESS) {
             struct pollfd pfd = { .fd = fd, .events = POLLOUT, .revents = 0 };
-            int pr = poll(&pfd, 1, (int)rem_ms);
+            int pr = poll(&pfd, 1, rem_ms > INT_MAX ? INT_MAX : (int)rem_ms);
             if (pr > 0 && (pfd.revents & POLLOUT) != 0 &&
                 (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) == 0) {
                 int so_err = 0;
@@ -252,8 +244,8 @@ bool culse_tcping_worker_start(culse_tcping_worker_t *w) {
         pthread_mutex_destroy(&w->mu);
         return false;
     }
-    (void)pthread_condattr_setclock(&cattr, CLOCK_MONOTONIC);
-    int crc = pthread_cond_init(&w->cv, &cattr);
+    int crc = pthread_condattr_setclock(&cattr, CLOCK_MONOTONIC);
+    if (!crc) crc = pthread_cond_init(&w->cv, &cattr);
     pthread_condattr_destroy(&cattr);
     if (crc != 0) {
         pthread_mutex_destroy(&w->mu);

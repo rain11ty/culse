@@ -192,7 +192,7 @@ culse_err_t culse_ws_encode_frame_ex(uint8_t opcode, bool fin, bool mask,
     if (mask) {
         hdr_len += 4U;
     }
-    if (hdr_len + payload_len > out_cap) {
+    if (hdr_len > out_cap || payload_len > out_cap - hdr_len) {
         return CULSE_ERR_LIMIT;
     }
 

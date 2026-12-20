@@ -82,9 +82,23 @@ char *culse_proj_state_json_ex(culse_hub_t *hub, bool is_admin, bool include_pin
         yyjson_mut_obj_add_uint(doc, site, "sqlite_bytes", culse_hub_sqlite_bytes(hub));
         yyjson_mut_obj_add_uint(doc, site, "offline_grace_sec", cfg->offline_grace_sec);
         yyjson_mut_obj_add_uint(doc, site, "expiry_warn_days", cfg->expiry_warn_days);
+        yyjson_mut_obj_add_uint(doc, site, "cpu_warn_pct", cfg->rules.cpu_warn_pct);
+        yyjson_mut_obj_add_uint(doc, site, "ram_warn_pct", cfg->rules.ram_warn_pct);
+        yyjson_mut_obj_add_uint(doc, site, "disk_warn_pct", cfg->rules.disk_warn_pct);
+        yyjson_mut_obj_add_uint(doc, site, "rx_warn_mbps", cfg->rules.rx_warn_mbps);
+        yyjson_mut_obj_add_uint(doc, site, "tx_warn_mbps", cfg->rules.tx_warn_mbps);
+        yyjson_mut_obj_add_uint(doc, site, "daily_warn_gib", cfg->rules.daily_warn_gib);
+        yyjson_mut_obj_add_uint(doc, site, "resource_hold_sec", cfg->rules.resource_hold_sec);
+        yyjson_mut_obj_add_bool(doc, site, "report_daily", cfg->rules.report_daily);
+        yyjson_mut_obj_add_bool(doc, site, "report_weekly", cfg->rules.report_weekly);
+        yyjson_mut_obj_add_bool(doc, site, "report_monthly", cfg->rules.report_monthly);
+        yyjson_mut_obj_add_uint(doc, site, "report_hour", cfg->rules.report_hour);
+        yyjson_mut_obj_add_int(doc, site, "report_utc_offset", cfg->rules.report_utc_offset);
         add_text(doc, site, "telegram_chat_id", cfg->telegram_chat_id);
         yyjson_mut_obj_add_bool(doc, site, "telegram_token_set", culse_hub_auth(hub)->telegram_bot_token[0] != '\0');
         add_text(doc, site, "webhook_url", cfg->webhook_url);
+        if (cfg->webhook_url[0] && !culse_webhook_allowed(cfg->webhook_url))
+            yyjson_mut_obj_add_bool(doc, site, "webhook_disabled", true);
         yyjson_mut_obj_add_bool(doc, site, "webhook_secret_set", culse_hub_auth(hub)->webhook_secret[0] != '\0');
         culse_alert_test_status_t ats;
         culse_hub_alert_test_status(hub, &ats);
@@ -143,6 +157,13 @@ char *culse_proj_state_json_ex(culse_hub_t *hub, bool is_admin, bool include_pin
         }
         bool online = culse_node_is_online(lv);
         yyjson_mut_obj_add_bool(doc, no, "online", online);
+        if (online) {
+            uint64_t tick = culse_now_mono_ms();
+            if (lv->has_metrics && lv->last_metric_ms && tick >= lv->last_metric_ms)
+                yyjson_mut_obj_add_uint(doc, no, "metric_age_sec", (tick - lv->last_metric_ms) / 1000ULL);
+            else
+                yyjson_mut_obj_add_null(doc, no, "metric_age_sec");
+        }
         /* When an offline node last reported, if the hub has ever heard from it */
         if (!online && lv != NULL && lv->last_seen_utc > 0) {
             yyjson_mut_obj_add_int(doc, no, "last_seen", lv->last_seen_utc);
@@ -199,6 +220,11 @@ char *culse_proj_state_json_ex(culse_hub_t *hub, bool is_admin, bool include_pin
             yyjson_mut_obj_add_uint(doc, no, "disk_pct", culse_pct_u64(m->disk_used_bytes, m->disk_total_bytes));
             yyjson_mut_obj_add_uint(doc, no, "disk_used_gb", m->disk_used_bytes / (1024ULL * 1024ULL * 1024ULL));
             yyjson_mut_obj_add_uint(doc, no, "disk_total_gb", m->disk_total_bytes / (1024ULL * 1024ULL * 1024ULL));
+            if (online && m->has_disk_io) {
+                yyjson_mut_obj_add_uint(doc, no, "disk_read_bps", m->disk_read_bps);
+                yyjson_mut_obj_add_uint(doc, no, "disk_write_bps", m->disk_write_bps);
+            }
+            if (online && m->has_processes) yyjson_mut_obj_add_uint(doc, no, "processes", m->procs);
             yyjson_mut_obj_add_uint(doc, no, "rx_bps", online ? m->net_rx_bps : 0ULL);
             yyjson_mut_obj_add_uint(doc, no, "tx_bps", online ? m->net_tx_bps : 0ULL);
             yyjson_mut_obj_add_real(doc, no, "load1", (double)m->load1_x100 / 100.0);
@@ -293,9 +319,12 @@ char *culse_proj_history_json(culse_hub_t *hub, const char *node_id,
     }
 
     size_t mcnt = 0, pcnt = 0;
-    if (db != NULL) {
-        (void)culse_storage_query_metrics(db, node_id, range, now, mpts, 360U, &mcnt);
-        (void)culse_storage_query_ping(db, node_id, range, now, ppts, 1024U, &pcnt);
+    if (db && (culse_storage_query_metrics(db, node_id, range, now, mpts, 360U, &mcnt) != CULSE_OK ||
+               culse_storage_query_ping(db, node_id, range, now, ppts, 1024U, &pcnt) != CULSE_OK)) {
+        free(mpts);
+        free(ppts);
+        if (out_err) *out_err = CULSE_ERR_IO;
+        return NULL;
     }
 
     yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);

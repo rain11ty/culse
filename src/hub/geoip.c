@@ -2,6 +2,7 @@
 #include "culse/version.h"
 
 #include <ctype.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -61,11 +62,11 @@ static const geo_entry_t k_countries[] = {
 
 static void normalize_iso(const char *in, char out[8]) {
     size_t i = 0;
-    if (in != NULL) {
-        while (in[i] != '\0' && i < 2U) {
-            out[i] = (char)toupper((unsigned char)in[i]);
-            i++;
-        }
+    if (in && in[0] && in[1] && !in[2] &&
+        isalpha((unsigned char)in[0]) && isalpha((unsigned char)in[1])) {
+        out[0] = (char)toupper((unsigned char)in[0]);
+        out[1] = (char)toupper((unsigned char)in[1]);
+        i = 2U;
     }
     out[i] = '\0';
 }
@@ -100,7 +101,8 @@ culse_geoip_t *culse_geoip_open(const char *mmdb_path) {
     if (g == NULL) return NULL;
 
     struct stat sb;
-    if (mmdb_path == NULL || mmdb_path[0] == '\0' || stat(mmdb_path, &sb) != 0) {
+    if (mmdb_path == NULL || mmdb_path[0] == '\0' || lstat(mmdb_path, &sb) != 0 ||
+        !S_ISREG(sb.st_mode) || sb.st_size <= 0) {
         return g;
     }
 
@@ -158,7 +160,7 @@ bool culse_geoip_lookup_ip(const culse_geoip_t *g, const char *ip, culse_geo_res
 
     MMDB_entry_data_s ed;
     if (MMDB_get_value(&res.entry, &ed, "country", "iso_code", NULL) != MMDB_SUCCESS ||
-        !ed.has_data || ed.type != MMDB_DATA_TYPE_UTF8_STRING || ed.data_size < 2U) {
+        !ed.has_data || ed.type != MMDB_DATA_TYPE_UTF8_STRING || ed.data_size != 2U) {
         return false;
     }
     char iso[4] = { ed.utf8_string[0], ed.utf8_string[1], '\0', '\0' };
@@ -170,7 +172,9 @@ bool culse_geoip_lookup_ip(const culse_geoip_t *g, const char *ip, culse_geo_res
     if (MMDB_get_value(&res.entry, &dlat, "location", "latitude", NULL) == MMDB_SUCCESS &&
         MMDB_get_value(&res.entry, &dlon, "location", "longitude", NULL) == MMDB_SUCCESS &&
         dlat.has_data && dlon.has_data &&
-        dlat.type == MMDB_DATA_TYPE_DOUBLE && dlon.type == MMDB_DATA_TYPE_DOUBLE) {
+        dlat.type == MMDB_DATA_TYPE_DOUBLE && dlon.type == MMDB_DATA_TYPE_DOUBLE &&
+        isfinite(dlat.double_value) && dlat.double_value >= -90.0 && dlat.double_value <= 90.0 &&
+        isfinite(dlon.double_value) && dlon.double_value >= -180.0 && dlon.double_value <= 180.0) {
         out->lat = dlat.double_value;
         out->lon = dlon.double_value;
         out->has_coords = true;

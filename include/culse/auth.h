@@ -43,6 +43,10 @@ typedef struct {
     char                admin_pw_hash[CULSE_PWHASH_MAX_LEN];
     char                telegram_bot_token[128];
     char                webhook_secret[128];
+    /* Bind each secret to its exact recipient, even across interrupted settings changes. */
+    char                telegram_recipient[64];
+    char                webhook_recipient[256];
+    bool                recipients_bound;
     /*
      * The verification table for agents. Its home is the nodes table (one row holds a node and
      * the hash of its token); this copy is filled from there at start and kept in step with it.

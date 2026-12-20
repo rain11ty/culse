@@ -1,3 +1,4 @@
+import { hasLiveMetrics } from "./monitor";
 import type { HubState } from "./types";
 
 /**
@@ -109,7 +110,7 @@ function seedPingHist(pt: PingTrail, hist: number[], liveVal: number, ts: number
   ringClear(pt.buf);
   const start = hist.length > pt.buf.cap ? hist.length - pt.buf.cap : 0;
   for (let i = start; i < hist.length; i++) {
-    ringPush(pt.buf, hist[i]);
+    ringPush(pt.buf, Number.isFinite(hist[i]) ? hist[i] : -1);
   }
   pt.lastVal = Number.isFinite(liveVal) ? liveVal : hist[hist.length - 1];
   pt.lastPushTs = ts;
@@ -119,7 +120,7 @@ function seedPingHist(pt: PingTrail, hist: number[], liveVal: number, ts: number
 export function recordState(trail: LiveTrail, hub: HubState): void {
   const ts = hub.server_ts || Math.floor(Date.now() / 1000);
   const curMin = Math.floor(ts / 60);
-  const sameTs = trail.lastTs !== null && hub.server_ts === trail.lastTs;
+  const sameTs = trail.lastTs !== null && ts === trail.lastTs;
 
   const targetIv = new Map<number, number>();
   for (const p of hub.ping_targets || []) {
@@ -144,7 +145,7 @@ export function recordState(trail: LiveTrail, hub: HubState): void {
           pt = { buf: ringCreate(PING_POINTS), lastVal: NaN, lastPushTs: 0, lastMin: -1 };
           t.ping.set(p.target_id, pt);
         }
-        seedPingHist(pt, p.hist, p.ok ? p.rtt_ms : -1, ts, curMin);
+        seedPingHist(pt, p.hist, p.ok && Number.isFinite(p.rtt_ms) && p.rtt_ms >= 0 ? p.rtt_ms : -1, ts, curMin);
         t.pingSeq++;
         hydrated = true;
       }
@@ -153,7 +154,7 @@ export function recordState(trail: LiveTrail, hub: HubState): void {
     return;
   }
 
-  trail.lastTs = hub.server_ts;
+  trail.lastTs = ts;
 
   let rx = 0;
   let tx = 0;
@@ -173,18 +174,18 @@ export function recordState(trail: LiveTrail, hub: HubState): void {
     // Seed periodic 1-minute history from HTTP /api/state even when a node is offline or just booted.
     for (const p of n.pings || []) {
       const hasHist = Array.isArray(p.hist) && p.hist.length > 0;
-      if (!hasHist && !n.online) continue;
+      if (!hasHist && !hasLiveMetrics(n)) continue;
       let pt = t.ping.get(p.target_id);
       if (!pt) {
         pt = { buf: ringCreate(PING_POINTS), lastVal: NaN, lastPushTs: 0, lastMin: -1 };
         t.ping.set(p.target_id, pt);
       }
       if (hasHist) {
-        seedPingHist(pt, p.hist!, p.ok ? p.rtt_ms : -1, ts, curMin);
+        seedPingHist(pt, p.hist!, p.ok && Number.isFinite(p.rtt_ms) && p.rtt_ms >= 0 ? p.rtt_ms : -1, ts, curMin);
         t.pingSeq++;
         continue;
       }
-      const v = p.ok ? p.rtt_ms : -1;
+      const v = p.ok && Number.isFinite(p.rtt_ms) && p.rtt_ms >= 0 ? p.rtt_ms : -1;
       const iv = targetIv.get(p.target_id) ?? 30;
       const stepSec = Math.max(60, iv);
       // Keep live WS updates aligned with 1-minute buckets: update the active minute's bar in place,
@@ -208,7 +209,7 @@ export function recordState(trail: LiveTrail, hub: HubState): void {
       }
     }
 
-    if (!n.online) continue;
+    if (!hasLiveMetrics(n)) continue;
     const nRx = n.rx_bps || 0;
     const nTx = n.tx_bps || 0;
     rx += nRx;

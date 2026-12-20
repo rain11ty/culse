@@ -1,0 +1,52 @@
+import type { NodeState } from "./types";
+import { daysLeft } from "./format";
+
+export const EXPIRY_SOON_DAYS = 14;
+export const FILTERS = ["all", "offline", "warning", "expiring"] as const;
+export type NodeFilter = typeof FILTERS[number];
+
+const GiB = 1024 ** 3;
+const DAY = 86400;
+
+// Older hubs omit the age. null means this session has yet to send a metric.
+export function hasLiveMetrics(n: NodeState): boolean {
+  return n.online && (n.metric_age_sec === undefined ||
+    (n.metric_age_sec !== null && n.metric_age_sec >= 0 && n.metric_age_sec < 10));
+}
+
+function fraction(n: NodeState): number {
+  return n.cycle_quota_gb > 0 ? n.cycle_used_bytes / (n.cycle_quota_gb * GiB) : -1;
+}
+
+export function compareQuota(a: NodeState, b: NodeState): number {
+  return fraction(b) - fraction(a);
+}
+
+export function compareExpiry(a: NodeState, b: NodeState): number {
+  const left = daysLeft(a.expires_at), right = daysLeft(b.expires_at);
+  if (left === null || right === null) return Number(left === null) - Number(right === null);
+  return left - right;
+}
+
+export function matchesFilter(n: NodeState, filter: NodeFilter, warnPct: number): boolean {
+  if (filter === "offline") return !n.online;
+  if (filter === "warning") return warnPct > 0 && fraction(n) >= warnPct / 100;
+  if (filter === "expiring") {
+    const days = daysLeft(n.expires_at);
+    return days !== null && days <= EXPIRY_SOON_DAYS;
+  }
+  return true;
+}
+
+/** Match the UTC monthly boundary used by the hub, independently of the report timezone. */
+export function trafficBudget(n: NodeState, now: number) {
+  if (!(n.cycle_quota_gb > 0) || !Number.isFinite(now) || !Number.isFinite(n.cycle_used_bytes)) return null;
+  const day = Number.isInteger(n.reset_day) && n.reset_day >= 1 && n.reset_day <= 28 ? n.reset_day : 1;
+  const date = new Date(now * 1000);
+  const month = date.getUTCMonth() + Number(date.getUTCDate() >= day);
+  const reset = Date.UTC(date.getUTCFullYear(), month, day) / 1000;
+  const seconds = reset - now;
+  const remaining = Math.max(0, n.cycle_quota_gb * GiB - n.cycle_used_bytes);
+  const daily = seconds >= DAY ? remaining / (seconds / DAY) : null;
+  return { remaining, daily, seconds, reset };
+}

@@ -1,5 +1,5 @@
 /** Pure helpers of the back-office forms: byte limits, number parsing, change detection. No DOM, no JSX. */
-import type { BillCycle, BillingMode, Currency, NodeState } from "./types";
+import type { BillCycle, BillingMode, Currency, NodeState, SiteState } from "./types";
 
 /** The hub keeps text in fixed buffers of bytes (UTF-8): each limit is its buffer's size minus the terminating NUL. */
 export const LIMITS = {
@@ -57,6 +57,34 @@ export function limited(set: (v: string) => void, max: number) {
   };
 }
 
+/** A single POSIX shell argument, including literal single quotes. */
+export const shellQuote = (value: string) => "'" + value.replaceAll("'", "'\"'\"'") + "'";
+
+/** The remote agent cannot use an SSH tunnel on the operator's computer. */
+export function installHost(raw: string): string {
+  const host = raw.trim();
+  if (!/^(?:[a-z0-9.-]+|\[[a-f0-9:]+\])(?::[0-9]{1,5})?$/i.test(host)) return "";
+  try {
+    const url = new URL("https://" + host);
+    const name = url.hostname;
+    if (name.length > LIMITS.host || url.port === "0") return "";
+    if (name.startsWith("[")) {
+      if (name === "[::1]" || name === "[::]" || name.startsWith("[::ffff:")) return "";
+    } else {
+      if (/(^|\.)localhost$|^(127|0)\./.test(name)) return "";
+      if (name.split(".").some(part => !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(part))) return "";
+    }
+    return url.host;
+  } catch { return ""; }
+}
+
+export const validNodeId = (id: string) => /^[A-Za-z0-9_.-]{1,31}$/.test(id) && id !== "." && id !== "..";
+
+export function parsePrice(raw: string): number | null {
+  const value = parseOptNonNeg(raw);
+  return value !== null && value <= 1_000_000_000 ? value : null;
+}
+
 /** Parses an optional non-negative decimal string; empty yields 0, invalid yields null. */
 export function parseOptNonNeg(raw: string): number | null {
   const s = raw.trim();
@@ -73,6 +101,42 @@ export function parseIntRange(raw: string, min: number, max: number): number | n
   return Number.isInteger(n) && n >= min && n <= max ? n : null;
 }
 
+/** Admin-only fields absent on older hubs keep new alerts off. */
+export function alertNumbersOf(site: SiteState) {
+  return {
+    offline_grace_sec: String(site.offline_grace_sec ?? 90),
+    traffic_warn_pct: String(site.traffic_warn_pct ?? 85),
+    daily_warn_gib: String(site.daily_warn_gib ?? 0),
+    expiry_warn_days: String(site.expiry_warn_days ?? 7),
+    cpu_warn_pct: String(site.cpu_warn_pct ?? 0),
+    ram_warn_pct: String(site.ram_warn_pct ?? 0),
+    disk_warn_pct: String(site.disk_warn_pct ?? 0),
+    rx_warn_mbps: String(site.rx_warn_mbps ?? 0),
+    tx_warn_mbps: String(site.tx_warn_mbps ?? 0),
+    resource_hold_sec: String(site.resource_hold_sec ?? 300),
+    report_hour: String(site.report_hour ?? 9),
+    report_utc_offset: String(site.report_utc_offset ?? 8)
+  };
+}
+
+/** Share validation, dirty checks and the numeric part of the settings payload. */
+export function parseAlertNumbers(f: ReturnType<typeof alertNumbersOf>) {
+  return {
+    offline_grace_sec: parseIntRange(f.offline_grace_sec, 0, 86400),
+    traffic_warn_pct: parseIntRange(f.traffic_warn_pct, 0, 100),
+    daily_warn_gib: parseIntRange(f.daily_warn_gib, 0, 1_000_000),
+    expiry_warn_days: parseIntRange(f.expiry_warn_days, 0, 365),
+    cpu_warn_pct: parseIntRange(f.cpu_warn_pct, 0, 100),
+    ram_warn_pct: parseIntRange(f.ram_warn_pct, 0, 100),
+    disk_warn_pct: parseIntRange(f.disk_warn_pct, 0, 100),
+    rx_warn_mbps: parseIntRange(f.rx_warn_mbps, 0, 1_000_000),
+    tx_warn_mbps: parseIntRange(f.tx_warn_mbps, 0, 1_000_000),
+    resource_hold_sec: parseIntRange(f.resource_hold_sec, 1, 86400),
+    report_hour: parseIntRange(f.report_hour, 0, 23),
+    report_utc_offset: parseIntRange(f.report_utc_offset, -12, 14)
+  };
+}
+
 /** A quota typed in `unit`, as whole GiB; null when it is not a number of 0 or more or exceeds what the hub takes. */
 export function quotaGib(raw: string, unit: "GiB" | "TiB"): number | null {
   const n = parseOptNonNeg(raw);
@@ -85,7 +149,7 @@ export function quotaGib(raw: string, unit: "GiB" | "TiB"): number | null {
 export function sameValues(a: Record<string, unknown>, b: Record<string, unknown>): boolean {
   const ka = Object.keys(a);
   if (ka.length !== Object.keys(b).length) return false;
-  return ka.every((k) => k in b && Object.is(a[k], b[k]));
+  return ka.every((k) => Object.hasOwn(b, k) && Object.is(a[k], b[k]));
 }
 
 /** A number written the way the form shows it, so "4.50" and "4.5" count as one value; anything else stays as typed. */

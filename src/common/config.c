@@ -178,6 +178,48 @@ void culse_config_init_defaults(culse_config_t *cfg) {
     cfg->offline_grace_sec = 90U;
     cfg->traffic_warn_pct = 85U;
     cfg->expiry_warn_days = 7U;
+    cfg->rules.resource_hold_sec = 300U;
+    cfg->rules.report_hour = 9U;
+    cfg->rules.report_utc_offset = 8;
+}
+
+bool culse_notify_rule_set(culse_notify_rules_t *rules, const char *key, int64_t value) {
+    if (rules == NULL || key == NULL) return false;
+    if (strcmp(key, "resource_hold_sec") == 0) {
+        if (value < 1 || value > 86400) return false;
+        rules->resource_hold_sec = (uint32_t)value;
+    } else if (strcmp(key, "report_hour") == 0) {
+        if (value < 0 || value > 23) return false;
+        rules->report_hour = (uint8_t)value;
+    } else if (strcmp(key, "report_utc_offset") == 0) {
+        if (value < -12 || value > 14) return false;
+        rules->report_utc_offset = (int8_t)value;
+    } else if (strcmp(key, "cpu_warn_pct") == 0) {
+        if (value < 0 || value > 100) return false;
+        rules->cpu_warn_pct = (uint8_t)value;
+    } else if (strcmp(key, "ram_warn_pct") == 0) {
+        if (value < 0 || value > 100) return false;
+        rules->ram_warn_pct = (uint8_t)value;
+    } else if (strcmp(key, "disk_warn_pct") == 0) {
+        if (value < 0 || value > 100) return false;
+        rules->disk_warn_pct = (uint8_t)value;
+    } else if (strcmp(key, "rx_warn_mbps") == 0) {
+        if (value < 0 || value > 1000000) return false;
+        rules->rx_warn_mbps = (uint32_t)value;
+    } else if (strcmp(key, "tx_warn_mbps") == 0) {
+        if (value < 0 || value > 1000000) return false;
+        rules->tx_warn_mbps = (uint32_t)value;
+    } else if (strcmp(key, "daily_warn_gib") == 0) {
+        if (value < 0 || value > 1000000) return false;
+        rules->daily_warn_gib = (uint32_t)value;
+    } else {
+        if (value != 0 && value != 1) return false;
+        if (strcmp(key, "report_daily") == 0) rules->report_daily = value != 0;
+        else if (strcmp(key, "report_weekly") == 0) rules->report_weekly = value != 0;
+        else if (strcmp(key, "report_monthly") == 0) rules->report_monthly = value != 0;
+        else return false;
+    }
+    return true;
 }
 
 void culse_node_cfg_init(culse_node_cfg_t *node, const char *id) {
@@ -204,48 +246,81 @@ static culse_err_t ini_walk(const char *path, ini_kv_fn fn, void *ctx) {
 
     char section[96] = "";
     char line[2048];
-    while (fgets(line, sizeof(line), fp) != NULL) {
+    for (;;) {
+        size_t used = 0;
+        int ch;
+        while ((ch = fgetc(fp)) != EOF && ch != '\n') {
+            if (ch == 0 || used + 1U >= sizeof(line)) goto malformed;
+            line[used++] = (char)ch;
+        }
+        if (ch == EOF && ferror(fp)) { fclose(fp); return CULSE_ERR_IO; }
+        if (ch == EOF && used == 0U) break;
+        line[used] = '\0';
         char *s = culse_trim_inplace(line);
         if (*s == '\0' || *s == '#' || *s == ';') continue;
 
         if (*s == '[') {
             char *rb = strchr(s, ']');
-            if (rb == NULL) { fclose(fp); return CULSE_ERR_PROTO; }
+            if (!rb || rb[1] != '\0') goto malformed;
             *rb = '\0';
-            culse_strlcpy_clean(section, sizeof(section), culse_trim_inplace(s + 1));
+            char *name = culse_trim_inplace(s + 1);
+            if (!*name || strlen(name) >= sizeof(section)) goto malformed;
+            culse_strlcpy(section, sizeof(section), name);
             continue;
         }
 
         char *eq = strchr(s, '=');
-        if (eq == NULL) continue;
+        if (!eq || eq == s) goto malformed;
         *eq = '\0';
         fn(ctx, section, culse_trim_inplace(s), culse_trim_inplace(eq + 1));
     }
+    return fclose(fp) == 0 ? CULSE_OK : CULSE_ERR_IO;
+malformed:
     fclose(fp);
-    return CULSE_OK;
+    return CULSE_ERR_PROTO;
 }
 
 typedef struct {
     culse_config_t *cfg;
     size_t          ignored;
+    unsigned        seen;
+    bool            invalid;
 } install_ctx_t;
 
 static void install_kv(void *ctx, const char *section, const char *k, const char *v) {
     install_ctx_t *ic = ctx;
     culse_config_t *cfg = ic->cfg;
+    unsigned bit;
+    char *dst = NULL;
+    size_t cap = 0U;
     if (strcmp(section, "hub") != 0) {
         ic->ignored++;
-    } else if (strcmp(k, "listen_addr") == 0) {
-        culse_strlcpy_clean(cfg->listen_addr, sizeof(cfg->listen_addr), v);
+        return;
+    }
+    if (strcmp(k, "listen_addr") == 0) {
+        bit = 1U; dst = cfg->listen_addr; cap = sizeof(cfg->listen_addr);
     } else if (strcmp(k, "listen_port") == 0) {
-        unsigned long pv = strtoul(v, NULL, 10);
-        if (pv > 0UL && pv <= 65535UL) cfg->listen_port = (uint16_t)pv;
+        bit = 2U;
     } else if (strcmp(k, "sqlite_path") == 0) {
-        culse_strlcpy_clean(cfg->sqlite_path, sizeof(cfg->sqlite_path), v);
+        bit = 4U; dst = cfg->sqlite_path; cap = sizeof(cfg->sqlite_path);
     } else if (strcmp(k, "secrets_file") == 0) {
-        culse_strlcpy_clean(cfg->secrets_file, sizeof(cfg->secrets_file), v);
+        bit = 8U; dst = cfg->secrets_file; cap = sizeof(cfg->secrets_file);
     } else {
         ic->ignored++;
+        return;
+    }
+    if ((ic->seen & bit) || !*v) { ic->invalid = true; return; }
+    for (const unsigned char *p = (const unsigned char *)v; *p; p++) {
+        if (*p < 0x20U || *p == 0x7fU) { ic->invalid = true; return; }
+    }
+    ic->seen |= bit;
+    if (dst != NULL) {
+        if (strlen(v) >= cap) ic->invalid = true;
+        else culse_strlcpy(dst, cap, v);
+    } else {
+        unsigned long pv = strtoul(v, NULL, 10);
+        if (strlen(v) > 5U || v[strspn(v, "0123456789")] || pv == 0UL || pv > 65535UL) ic->invalid = true;
+        else cfg->listen_port = (uint16_t)pv;
     }
 }
 
@@ -255,6 +330,8 @@ culse_err_t culse_config_load(const char *path, culse_config_t *cfg, size_t *out
     culse_config_init_defaults(cfg);
     install_ctx_t ic = { .cfg = cfg, .ignored = 0U };
     culse_err_t err = ini_walk(path, install_kv, &ic);
+    if (ic.invalid && err == CULSE_OK) err = CULSE_ERR_PROTO;
+    if (err != CULSE_OK) culse_config_init_defaults(cfg);
     if (out_ignored != NULL) *out_ignored = ic.ignored;
     return err;
 }

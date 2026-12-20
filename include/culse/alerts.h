@@ -10,6 +10,9 @@ typedef struct {
     char webhook_secret[128];
 } culse_alert_cfg_t;
 
+/* Static URL policy. Actual resolved addresses are checked again when connecting. */
+bool culse_webhook_allowed(const char *url);
+
 /* A channel counts as configured with a bot token and a chat id (Telegram), or a URL (webhook) */
 bool culse_alert_cfg_has_channel(const culse_alert_cfg_t *cfg);
 
@@ -21,10 +24,11 @@ culse_err_t culse_alert_send_sync(const culse_alert_cfg_t *cfg,
 
 /* Alerts waiting for delivery, the one being delivered included */
 #define CULSE_ALERT_QUEUE_CAP 64U
+#define CULSE_ALERT_MESSAGE_CAP 4096U
 
 /*
  * Queues an alert for the delivery thread, so the epoll loop never waits on the network. A channel
- * that fails is retried (three attempts in all, after 5 s and 30 s). Returns false when the alert
+ * with a transient failure is retried after 5 and 30 s. Returns false when the alert
  * was not taken (queue full): the caller keeps its "not yet alerted" state and offers it again later.
  * With no channel configured there is nothing to deliver and it returns true.
  */
@@ -32,6 +36,20 @@ bool culse_alert_dispatch_async(const culse_alert_cfg_t *cfg,
                                 const char *event_type,
                                 const char *node_id,
                                 const char *message);
+
+/* Shared receipt. A worker never borrows the hub or its SQLite connection. */
+typedef struct culse_receipt culse_receipt_t;
+typedef enum {
+    CULSE_DELIVERY_WAITING, CULSE_DELIVERY_OK, CULSE_DELIVERY_RETRY, CULSE_DELIVERY_REJECTED
+} culse_delivery_t;
+culse_receipt_t *culse_alert_track(const culse_alert_cfg_t *cfg, const char *event,
+                                    const char *node, const char *message);
+culse_delivery_t culse_receipt_status(const culse_receipt_t *receipt);
+void culse_receipt_retain(culse_receipt_t *receipt);
+/* A completed channel is observable even while the other one is retrying.
+ * An unaddressed channel stays WAITING. */
+culse_delivery_t culse_receipt_result(const culse_receipt_t *receipt, int channel, int *http_code);
+void culse_receipt_release(culse_receipt_t *receipt);
 
 /*
  * A test message sent through every configured channel on a worker thread, with its outcome kept
@@ -49,6 +67,7 @@ typedef enum {
 
 typedef struct {
     culse_alert_test_state_t state;
+    int                      http_code[2]; /* -1: not attempted, 0: no response */
     char                     error[32]; /* empty unless state is ERROR */
 } culse_alert_test_status_t;
 

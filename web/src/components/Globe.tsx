@@ -1,3 +1,4 @@
+import { hasLiveMetrics } from "../monitor";
 import { useEffect, useRef } from "preact/hooks";
 import type { NodeState, ThemeId } from "../types";
 import { getCanvasPalette, syncCanvasSize } from "../canvas";
@@ -28,6 +29,7 @@ export function summariseRegions(nodes: NodeState[]): RegionSummary[] {
     }
     r.nodes.push(n);
     if (n.online) r.online++;
+    if (!hasLiveMetrics(n)) continue;
     r.rx += n.rx_bps || 0;
     r.tx += n.tx_bps || 0;
   }

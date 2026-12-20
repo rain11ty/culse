@@ -606,13 +606,80 @@ for (const LANG of LANGS) describe(`culse E2E UI/UX & Performance Invariants [${
     await setInput("form.pane.sheet .field:nth-child(2) input", "Tokyo Test");
     await page.click(".sheet-f .btn.primary");
     await page.waitFor(`(document.querySelector(".ph h1")?.textContent || "").includes("Tokyo Test")`);
-    await page.click(".sheet-f a.btn.primary"); // done: leaves through the router, so no unload prompt
+    await page.click(".sheet-f a.btn.primary");
+    await page.waitFor("document.querySelector('.sheet-f .discard')");
+    assert.ok(await page.eval("return !!document.querySelector('.install-token');"));
+    await page.click(".sheet-f .discard");
     await page.waitFor("document.querySelector('.tbl.stack')");
     // Preact runs an unmounted component's effect cleanups after the next paint: until then the
     // install step's leave-page guard is still registered, and a navigation would raise its prompt.
     await page.eval(`await new Promise((r) => requestAnimationFrame(() => setTimeout(r, 60)));`);
     hub.setAdmin(false);
     hub.reset(); // the mock keeps what was added
+  });
+
+  test("node filters combine with search, and quota and expiry order include offline nodes", async () => {
+    hub.reset();
+    const GiB = 1024 ** 3;
+    hub.setNode("au-01", { online: false, cycle_quota_gb: 1, cycle_used_bytes: 4 * GiB, expires_at: "2001-01-02" });
+    hub.setNode("de-01", { metric_age_sec: 10, cycle_quota_gb: 100, cycle_used_bytes: 85 * GiB, expires_at: "2001-01-01" });
+    await openBoardIn(LANG);
+    const de = '.nc[href="/node/de-01"]';
+    const au = '.nc[href="/node/au-01"]';
+    const present = (selector) => page.eval(`return !!document.querySelector(${JSON.stringify(selector)});`);
+    const search = (value) => page.eval(`
+      const field = document.querySelector("#culse-search");
+      field.value = ${JSON.stringify(value)};
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+    `);
+    assert.ok(await present(de + " .pill.stale"));
+    assert.equal(await page.eval(`return document.querySelector('${de} .mx .m-t .v').textContent.trim();`), "—");
+    await page.click('[data-filter="offline"]');
+    assert.ok(await present(au));
+    assert.ok(!await present(de));
+    await search("de-01");
+    await page.waitFor("document.querySelector('.empty')");
+    await page.click('[data-filter="warning"]');
+    assert.ok(await present(de));
+    assert.ok(!await present(au));
+    await search("");
+    await page.click('[data-filter="expiring"]');
+    assert.ok(await present(au));
+    assert.ok(await present(de));
+    await page.click('[data-filter="all"]');
+    await page.click(".bar-h .seg button:nth-of-type(2)");
+    for (const [option, first] of [[6, "au-01"], [7, "de-01"]]) {
+      await page.click(".bar-h .sel-b");
+      await page.click(`.bar-h .sel-m [role="option"]:nth-child(${option})`);
+      await page.waitFor(`document.querySelector('.nm-n')?.getAttribute('href') === '/node/${first}'`);
+    }
+    await page.click(".bar-h .seg button:nth-of-type(1)");
+    await page.setViewport(375, 812, 2);
+    assert.ok(await page.eval("return document.documentElement.scrollWidth <= innerWidth;"));
+    hub.reset();
+  });
+
+  test("traffic budget is shown for metered nodes only, including on a phone", async () => {
+    hub.reset();
+    const date = new Date();
+    const reset = date.getUTCDate() < 15 ? 21 : 7;
+    hub.setNode("de-01", { reset_day: reset, cycle_quota_gb: 500, cycle_used_bytes: 250 * 1024 ** 3 });
+    await openBoardIn(LANG);
+    await page.setViewport(375, 812, 2);
+    const network = async (id) => {
+      await page.goto(`${hub.url}/node/${id}`);
+      await page.waitFor("document.querySelector('.d-net + .d-tr + .kv')");
+      return page.eval("return document.querySelector('.d-net + .d-tr + .kv').textContent;");
+    };
+    const metered = await network("de-01");
+    assert.match(metered, LANG === "en" ? /Remaining/ : /剩余流量/);
+    assert.match(metered, /250/);
+    assert.match(metered, LANG === "en" ? /Daily budget/ : /每日可用/);
+    assert.match(metered, /00:00 UTC/);
+    assert.ok(await page.eval("return document.documentElement.scrollWidth <= innerWidth;"));
+    hub.setNode("de-01", { cycle_quota_gb: 0 });
+    assert.doesNotMatch(await network("de-01"), /Remaining|剩余流量|00:00 UTC/);
+    hub.reset();
   });
 
   test("E2E-UI-08: An offline node shows dashes for its live figures, how long it has been away, and keeps its layout", async () => {

@@ -328,7 +328,8 @@ const DONE_MS = 2000;
 /** An error code or a thrown error, in the page language. */
 export function errText(e: unknown): string {
   const raw = e instanceof Error ? e.message : String(e);
-  return common().errors[raw] ?? admin().alerts.testError(raw) ?? raw;
+  const errors = common().errors;
+  return Object.hasOwn(errors, raw) ? errors[raw] : admin().alerts.testError(raw) ?? raw;
 }
 
 /**

@@ -114,7 +114,7 @@ for (const LANG of LANGS) describe(`culse back office [${LANG}]`, () => {
   test("E2E-AD-03: the TCPing targets live on the Settings page, the Alerts page keeps channels and thresholds", async () => {
     await open("/admin/alerts", LANG);
     assert.equal(await page.eval(`return document.querySelectorAll(".tg").length;`), 0, "no targets list on Alerts");
-    assert.equal(await page.eval(`return document.querySelectorAll("form.sheet section.sec, .pane.sheet section.sec").length;`), 2, "Alerts: channels and thresholds");
+    assert.equal(await page.eval(`return document.querySelectorAll("form.sheet section.sec, .pane.sheet section.sec").length;`), 4, "Alerts: channels, thresholds, resources, traffic reports");
 
     await open("/admin/settings", LANG);
     assert.equal(await page.eval(`return document.querySelectorAll(".tg > .tg-r:not(.tg-h):not(.tg-new)").length;`), 4);
@@ -125,11 +125,116 @@ for (const LANG of LANGS) describe(`culse back office [${LANG}]`, () => {
     await page.click(".tg-new button[type=submit]");
     await page.waitFor("document.querySelectorAll('.tg > .tg-r:not(.tg-h):not(.tg-new)').length === 5");
     assert.equal(hub.requests.at(-1).body.targets.length, 5);
+    assert.equal(Object.hasOwn(hub.requests.at(-1).body.targets[4], "id"), false);
     assert.equal(hub.requests.at(-1).body.targets[4].host, "9.9.9.9");
+    await page.waitFor("document.querySelectorAll('.tg > .tg-r:not(.tg-h):not(.tg-new)')[4]?.querySelector('.arm:enabled')");
     await page.eval(`document.querySelectorAll(".tg > .tg-r:not(.tg-h):not(.tg-new)")[4].querySelector(".arm").click();`);
     await sleep(400);
+    await page.waitFor("document.querySelectorAll('.tg > .tg-r:not(.tg-h):not(.tg-new)')[4]?.querySelector('.arm.armed')");
     await page.eval(`document.querySelectorAll(".tg > .tg-r:not(.tg-h):not(.tg-new)")[4].querySelector(".arm").click();`);
     await page.waitFor("document.querySelectorAll('.tg > .tg-r:not(.tg-h):not(.tg-new)').length === 4");
+  });
+
+  test("E2E-AD-03b: resource thresholds and report schedules validate before save and survive a reload", async () => {
+    hub.reset();
+    await open("/admin/alerts", LANG);
+    const input = (key) => `input[name="${key}"]`;
+    const switches = () => page.eval(`return [...document.querySelectorAll(".reports .sw")].map((el) => el.getAttribute("aria-checked") === "true");`);
+    assert.deepEqual(await switches(), [false, false, false]);
+    assert.equal(await value(input("daily_warn_gib")), "0");
+    const before = hub.requests.length;
+    await setInput(input("cpu_warn_pct"), "101");
+    await page.click(SAVE);
+    await page.waitFor("document.querySelector('.sheet-f .note.err')");
+    assert.equal(hub.requests.length, before);
+    await setInput(input("cpu_warn_pct"), "80");
+    await setInput(input("tx_warn_mbps"), "1000001");
+    await page.click(SAVE);
+    await page.waitFor("document.querySelector('.sheet-f .note.err')?.textContent.includes('1000000')");
+    assert.equal(hub.requests.length, before);
+    await setInput(input("tx_warn_mbps"), "200");
+    await setInput(input("daily_warn_gib"), "50.5");
+    await page.click(SAVE);
+    await page.waitFor("document.querySelector('.sheet-f .note.err')?.textContent.includes('GiB')");
+    assert.equal(hub.requests.length, before);
+    const values = {
+      daily_warn_gib: 50,
+      cpu_warn_pct: 80, ram_warn_pct: 90, disk_warn_pct: 95, rx_warn_mbps: 1000, tx_warn_mbps: 200,
+      resource_hold_sec: 180, report_hour: 0, report_utc_offset: -7
+    };
+    for (const [key, n] of Object.entries(values)) await setInput(input(key), String(n));
+    await page.click(".reports .field:first-child .sw");
+    await page.click(".reports .field:nth-child(3) .sw");
+    await page.click(SAVE);
+    await page.waitFor("document.querySelector('.sheet-f .btn.primary.is-done')");
+    const { path, body } = hub.requests.at(-1);
+    assert.equal(path, "/api/admin/settings");
+    for (const [key, v] of Object.entries({ ...values, report_daily: true, report_weekly: false, report_monthly: true })) assert.equal(body[key], v, key);
+    await open("/admin/alerts", LANG);
+    assert.deepEqual(await switches(), [true, false, true]);
+    for (const [key, n] of Object.entries(values)) assert.equal(await value(input(key)), String(n), key);
+  });
+
+  test("alert history paginates per-channel results and handles refresh errors on mobile", async () => {
+    hub.reset();
+    const url = "/api/admin/alerts/history";
+    hub.setAdmin(false);
+    assert.equal((await fetch(hub.url + url)).status, 401);
+    hub.setEvents(Array.from({ length: 11 }, (_, i) => ({
+      id: 11 - i, ts: 1772600000 - i, node: "de-01", kind: i ? "node_recovered" : "resource_high",
+      channel: i ? "telegram" : "webhook", state: i ? "sent" : "failed", code: i ? 200 : 403,
+      duration: i ? 128 : 0, detail: i ? "" : "CPU"
+    })));
+    await open("/admin/alerts", LANG, 375, ".events .event-result");
+    assert.equal(await text("#event-title"), LANG === "en" ? "Alert history" : "告警事件历史");
+    assert.equal(await page.eval("return document.querySelectorAll('.event-result').length;"), 10);
+    assert.match(await text(".event-result.err"), /403/);
+    assert.match(await text(".event-kind"), /CPU/);
+    assert.equal(await page.eval("return document.documentElement.scrollWidth <= innerWidth;"), true);
+    await page.click(".events-pages button:last-child");
+    await page.waitFor("document.querySelectorAll('.event-result').length === 1");
+    assert.match(await text(".event-kind"), LANG === "en" ? /Back online · 2m 8s/ : /恢复上线 · 2 分 8 秒/);
+    hub.fault("GET", new RegExp(`^${url}$`), 500, "unavailable");
+    await page.click(".events-h .btn");
+    await page.waitFor("document.querySelector('.events [role=alert]')");
+    hub.setEvents([]);
+    await page.click(".events-h .btn");
+    await page.waitFor("document.querySelector('.events-empty') && !document.querySelector('.events-h button').disabled");
+    assert.equal(await text(".events-empty"), LANG === "en" ? "No alert events yet" : "暂无告警事件");
+    assert.equal(hub.requests.length, 0);
+    hub.reset();
+  });
+
+  test("resuming a suspended admin tab refreshes state once without losing the draft", async () => {
+    hub.reset();
+    await open("/admin/alerts", LANG);
+    const sel = `${SEC(1)} .field:nth-child(2) input`;
+    await setInput(sel, "123456");
+    await page.eval(`
+      const original = window.fetch;
+      window.stateRefreshes = 0;
+      window.fetch = (...args) => {
+        if (args[0] === "/api/state") window.stateRefreshes++;
+        return original(...args);
+      };
+      const now = performance.now();
+      Object.defineProperty(document, "hidden", { configurable: true, value: true });
+      document.dispatchEvent(new Event("visibilitychange"));
+      Object.defineProperty(performance, "now", { configurable: true, value: () => now + 310000 });
+      delete document.hidden;
+      document.dispatchEvent(new Event("visibilitychange"));
+      delete performance.now;
+      window.fetch = original;
+    `);
+    hub.pushTick();
+    await page.waitFor("document.querySelector('.last-update')");
+    assert.equal(await page.eval("return window.stateRefreshes;"), 1);
+    assert.equal(await value(sel), "123456");
+    assert.equal(hub.requests.length, 0);
+    // Clear the draft to avoid the normal leave-page guard.
+    await setInput(sel, "");
+    await sleep(100);
+    hub.reset();
   });
 
   test("E2E-AD-04: the test notification sends the form's values, waits for the hub's verdict and answers in place", async () => {
@@ -146,13 +251,16 @@ for (const LANG of LANGS) describe(`culse back office [${LANG}]`, () => {
       const box = (el) => { const r = el.getBoundingClientRect(); return [r.left, r.top, r.width, r.height].map((v) => Math.round(v * 10) / 10); };
       return { f: box(document.querySelector(".sheet-f")), test: box(document.querySelector(${JSON.stringify(TEST_BTN)})), save: box(document.querySelector(${JSON.stringify(SAVE)})) };
     `);
+    // The history section below the form leaves room to scroll. Match click()'s
+    // scroll position before comparing the footer across the three states.
+    await page.eval(`document.querySelector(${JSON.stringify(TEST_BTN)}).scrollIntoView({ block: "center" });`);
     const idle = await foot();
 
     // No channel anywhere: the hub says so, in the row
     await page.click(TEST_BTN);
     await page.waitFor("document.querySelector('.sheet-f .note.err')");
     assert.match(await text(".sheet-f .note.err"), words.none);
-    assert.deepEqual(hub.requests.at(-1).body, {}, "an empty form sends nothing, the saved values apply");
+    assert.deepEqual(hub.requests.at(-1).body, { telegram_chat_id: "", webhook_url: "" }, "explicitly blank destinations disable both channels");
 
     // A bad token: busy while the hub works, then the Telegram verdict at the button; nothing was saved
     await setInput(fields.tgToken, "bad");
@@ -163,7 +271,7 @@ for (const LANG of LANGS) describe(`culse back office [${LANG}]`, () => {
     const busy = await foot();
     await page.waitFor("document.querySelector('.sheet-f .note.err')");
     assert.match(await text(".sheet-f .note.err"), words.token);
-    assert.deepEqual(hub.requests.at(-1).body, { telegram_bot_token: "bad", telegram_chat_id: "12345" }, "unsaved values are what is tested");
+    assert.deepEqual(hub.requests.at(-1).body, { telegram_bot_token: "bad", telegram_chat_id: "12345", webhook_url: "" }, "unsaved values are what is tested");
     assert.equal(hub.requests.filter((r) => r.path === "/api/admin/settings").length, writes, "a test saves nothing");
     const failed = await foot();
     for (const k of ["f", "test", "save"]) {
@@ -197,6 +305,29 @@ for (const LANG of LANGS) describe(`culse back office [${LANG}]`, () => {
     await open("/admin/alerts", LANG);
     await page.waitFor(`document.querySelector(${JSON.stringify(TEST_BTN)}).getAttribute("aria-busy") === "true"`);
     await page.waitFor(`/${words.notFound.source}/.test(document.querySelector('.sheet-f .note.err')?.textContent || "")`);
+    hub.reset();
+  });
+
+  test("E2E-AD-04b: only an explicit admin test success can confirm delivery", async () => {
+    const expired = LANG === "en" ? /Session expired/ : /登录已过期/;
+    const missing = LANG === "en" ? /No test result/ : /未收到测试结果/;
+    hub.reset();
+    hub.setAlertTestDelay(0);
+    const saved = await fetch(`${hub.url}/api/admin/settings`, { method: "POST", body: JSON.stringify({ webhook_url: "https://hooks.example/ok" }) });
+    assert.equal(saved.status, 200);
+    await open("/admin/alerts", LANG);
+    for (const [reply, message] of [
+      [{ is_admin: false }, expired],
+      [{ is_admin: true, alert_test: { state: "idle" } }, missing],
+      [{ is_admin: false, alert_test: { state: "ok" } }, expired],
+      [{ is_admin: true }, missing]
+    ]) {
+      hub.setAlertTestPoll(reply);
+      await page.click(".sheet-f .btn.lead");
+      await page.waitFor(`/${message.source}/.test(document.querySelector('.sheet-f .note.err')?.textContent || "")`);
+      assert.equal(await page.eval(`return !!document.querySelector(".sheet-f .btn.lead.is-done");`), false);
+      hub.setAlertTestPoll(undefined);
+    }
     hub.reset();
   });
 
@@ -243,14 +374,28 @@ for (const LANG of LANGS) describe(`culse back office [${LANG}]`, () => {
     await page.click(reissueBtn);
     await sleep(400);
     await page.click(reissueBtn);
-    await page.waitFor("document.querySelector('.codebox')");
-    assert.match(await text(".codebox"), /--token reissued-de-01-1/);
+    await page.waitFor("document.querySelector('.install-token')");
+    assert.equal(await text(".install-token"), "reissued-de-01-1");
+    await setInput('input[name="install-host"]', "127.0.0.1:28080");
+    await page.waitFor("!document.querySelector('.codebox:not(.install-token)')");
+    await setInput('input[name="install-host"]', "probe.example.com:8443");
+    await page.waitFor("document.querySelector('.codebox:not(.install-token)')");
+    assert.doesNotMatch(await text(".codebox"), /reissued-de-01-1|master/);
+    assert.match(await text(".codebox"), /--token-prompt/);
+    assert.match(await text(".codebox"), /install-[0-9a-f]{64}\.txt/);
+    assert.match(await text(".codebox"), /--binary \.\/culse-agent/);
+    assert.match(await text(".codebox"), /probe\.example\.com:8443/);
+    await page.click(".sec:nth-of-type(2) [role=radio]:last-child");
+    await page.waitFor("!document.querySelector('.codebox').textContent.includes('--binary')");
+    assert.doesNotMatch(await text(".codebox"), /reissued-de-01-1|127\.0\.0\.1/);
     assert.equal(hub.requests.at(-1).path, "/api/admin/nodes/de-01/token");
-    assert.match(await text(".codebox"), /--hub ws:\/\/127\.0\.0\.1:\d+\/ws\/agent/);
+    assert.match(await text(".codebox"), /--hub 'wss:\/\/[^']+\/ws\/agent'/);
     assert.ok(await page.eval(`return document.querySelector(".pane.sheet .copy, .sheet-f .btn.swap") !== null;`), "a copy button is there");
 
     // Done returns to the editor with the edit still in it
     await page.eval(`[...document.querySelectorAll(".sheet-f button.btn.primary")].at(-1).click();`);
+    await page.waitFor("document.querySelector('.sheet-f .discard')");
+    await page.click(".sheet-f .discard");
     await page.waitFor("!document.querySelector('.codebox')");
     assert.equal(await value(`${SEC(1)} .field:nth-child(2) input`), keep, "unsaved edits survive the install step");
     hub.reset();
@@ -547,6 +692,19 @@ for (const LANG of LANGS) describe(`culse back office [${LANG}]`, () => {
     assert.equal(head.h, 36);
     assert.ok(head.over <= 0, `no overflow: ${JSON.stringify(head)}`);
     assert.ok(head.search >= 110, `the search stays usable: ${head.search}`);
+  });
+
+  test("E2E-AD-08b: node details distinguish an idle disk from missing or stale live metrics", async () => {
+    hub.reset();
+    const labels = LANG === "en" ? ["Processes", "Disk read", "Disk write"] : ["进程数", "磁盘读取", "磁盘写入"];
+    const metrics = async (id) => {
+      await open(`/node/${id}`, LANG, 390, ".detail .kv");
+      const rows = await page.eval(`return Object.fromEntries([...document.querySelectorAll(".detail .kv dt")].map((dt) => [dt.textContent, dt.nextElementSibling.textContent.trim()]));`);
+      return labels.map((key) => rows[key]);
+    };
+    assert.deepEqual(await metrics("de-01"), ["123", "0B/s", "2.00KiB/s"]);
+    assert.deepEqual(await metrics("de-02"), ["—", "—", "—"], "old agent");
+    assert.deepEqual(await metrics("au-01"), ["—", "—", "—"], "offline node");
   });
 
   test("E2E-AD-09: the calendar is one tab stop and moves by day, week and month from the keyboard", async () => {

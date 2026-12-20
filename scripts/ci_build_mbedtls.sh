@@ -12,7 +12,7 @@ URL="https://github.com/Mbed-TLS/mbedtls/releases/download/mbedtls-${VERSION}/mb
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT INT TERM
 
-curl -fsSL --retry 3 -o "$WORK/mbedtls.tar.bz2" "$URL"
+curl --proto "=https" --proto-redir "=https" --tlsv1.2 -fsSL --retry 3 -o "$WORK/mbedtls.tar.bz2" "$URL"
 echo "${SHA256}  $WORK/mbedtls.tar.bz2" | sha256sum -c -
 tar -xjf "$WORK/mbedtls.tar.bz2" -C "$WORK"
 

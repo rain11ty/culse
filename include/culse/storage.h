@@ -5,6 +5,12 @@
 #include "culse/config.h"
 #include "culse/wire.h"
 
+/* Samples report bytes/s. This guard is well above current physical links. */
+#define CULSE_RATE_CEILING (1ULL << 44)
+static inline uint64_t culse_limit_rate(uint64_t n) {
+    return n > CULSE_RATE_CEILING ? CULSE_RATE_CEILING : n;
+}
+
 typedef struct culse_storage culse_storage_t;
 
 typedef struct {
@@ -20,6 +26,8 @@ typedef struct {
     uint64_t rx_bps;
     uint64_t tx_bps;
     uint32_t samples;    /* agent samples the means above cover; 0 counts as 1 */
+    uint64_t rx_delta, tx_delta; /* actual interface increments, not averaged rates */
+    bool     traffic_only; /* reserve row when minute history is full */
 } culse_metric_row_t;
 
 typedef struct {
@@ -63,7 +71,47 @@ typedef struct {
 } culse_traffic_ledger_t;
 
 /* The schema this build writes, kept in the file as PRAGMA user_version */
-#define CULSE_STORAGE_SCHEMA_VERSION 5
+#define CULSE_STORAGE_SCHEMA_VERSION 7
+
+/* Notification history holds only structured, non-secret metadata. */
+#define CULSE_EVENT_LIMIT 500U
+#define CULSE_EVENT_RETENTION (30LL * 86400LL)
+typedef enum {
+    CULSE_EVENT_QUEUED, CULSE_EVENT_SENT, CULSE_EVENT_FAILED, CULSE_EVENT_REJECTED,
+    CULSE_EVENT_INTERRUPTED, CULSE_EVENT_UNCONFIGURED, CULSE_EVENT_RETRYING
+} culse_event_state_t;
+enum { CULSE_EVENT_TG, CULSE_EVENT_WH, CULSE_EVENT_NONE };
+typedef struct {
+    int64_t id, ts, duration;
+    char node[32], kind[32], detail[16];
+    int channel, state, http_code;
+} culse_event_t;
+
+typedef bool (*culse_event_fn)(const culse_event_t *event, void *ud);
+bool culse_storage_events_start(culse_storage_t *db, int64_t now);
+bool culse_storage_events_prune(culse_storage_t *db, int64_t now);
+int64_t culse_storage_event_add(culse_storage_t *db, const culse_event_t *event);
+bool culse_storage_event_finish(culse_storage_t *db, int64_t id, int state, int code);
+bool culse_storage_events_each(culse_storage_t *db, int64_t now, culse_event_fn fn, void *ud);
+
+/* An acknowledged outage may outlive its history entry. Never store its address or credentials. */
+typedef void (*culse_outage_fn)(const char *node, int channel, int64_t since,
+                                const uint8_t *target, void *ud);
+bool culse_storage_outages_each(culse_storage_t *db, culse_outage_fn fn, void *ud);
+bool culse_storage_outage_set(culse_storage_t *db, const char *node, int channel,
+                              int64_t since, const uint8_t *target);
+
+
+typedef struct {
+    uint64_t rx, tx;
+    uint32_t hours;
+} culse_period_bytes_t;
+
+/* UTC hour boundaries, start inclusive and end exclusive. */
+bool culse_storage_period_bytes(culse_storage_t *db, const char *node_id, int64_t start,
+                                int64_t end, culse_period_bytes_t *out);
+/* One persistent cursor per report type; a missing key reads as zero. */
+bool culse_storage_report_cursor(culse_storage_t *db, const char *key, int64_t *cursor, bool write);
 
 /*
  * A database file the hub creates gets mode 0600: it holds private remarks and webhook URLs. An
@@ -94,6 +142,9 @@ culse_err_t culse_storage_pings_save(culse_storage_t *db, const culse_config_t *
  */
 culse_err_t culse_storage_node_save(culse_storage_t *db, const culse_node_cfg_t *node,
                                     const uint8_t *token_hash);
+/* Save a changed reset day and re-label the active cycle atomically. NULL db means memory only. */
+culse_err_t culse_storage_reschedule_node(culse_storage_t *db, const culse_node_cfg_t *node,
+                                          uint8_t old_day, int64_t now_utc, culse_traffic_ledger_t *ledger);
 /* Calls fn for every node that has a token hash, in creation order. */
 typedef void (*culse_node_token_fn)(const char *node_id, const uint8_t *token_hash, void *ud);
 culse_err_t culse_storage_node_tokens_each(culse_storage_t *db, culse_node_token_fn fn, void *ud);
@@ -123,10 +174,18 @@ culse_err_t culse_storage_rollup_and_prune(culse_storage_t *db, int64_t now_utc)
 int64_t culse_storage_last_rollup_utc(const culse_storage_t *db);
 
 /* Load existing traffic ledger row for a node (returns false if none) */
-bool culse_storage_load_ledger(culse_storage_t *db, const char *node_id, culse_traffic_ledger_t *out);
+/* An absent row is a valid zero baseline. A failed read must never replace one. */
+culse_err_t culse_storage_read_ledger(culse_storage_t *db, const char *node_id,
+                                      culse_traffic_ledger_t *out, bool *found);
+static inline bool culse_storage_load_ledger(culse_storage_t *db, const char *node_id,
+                                             culse_traffic_ledger_t *out) {
+    bool found = false;
+    return culse_storage_read_ledger(db, node_id, out, &found) == CULSE_OK && found;
+}
 
 /* Update in-memory ledger safely across cycle resets, reboots, and interface changes */
-void culse_ledger_apply_sample(culse_traffic_ledger_t *ledger,
+typedef struct { uint64_t rx, tx; } culse_delta_t;
+culse_delta_t culse_ledger_apply_sample(culse_traffic_ledger_t *ledger,
                                int64_t now_utc, uint8_t reset_day,
                                const char *boot_id, uint64_t iface_hash,
                                uint64_t raw_rx, uint64_t raw_tx);

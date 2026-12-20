@@ -8,7 +8,7 @@
 #define CULSE_WS_ACCEPT_B64_LEN 28U
 #define CULSE_WS_MAX_HDR_BYTES  14U
 /* Outbound server->browser /ws/live state snapshots may exceed the 64 KiB inbound cap for large fleets */
-#define CULSE_MAX_LIVE_FRAME_BYTES (512U * 1024U)
+#define CULSE_MAX_LIVE_FRAME_BYTES (4U * 1024U * 1024U)
 
 typedef enum {
     CULSE_WS_OP_CONT   = 0x0,

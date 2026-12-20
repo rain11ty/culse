@@ -1,15 +1,16 @@
 /*
- * culse — Executable Security & Storage Contract Tests (TEST-C-01 .. TEST-C-05)
+ * culse — Executable Security & Storage Contract Tests (TEST-C-01 .. TEST-C-06)
  *
  * Mechanically verifies:
  *   TEST-C-01: Strict JSON key-set allowlist on Guest HTTP /api/state AND Guest WS /ws/live,
- *              hidden-node omission + 404 history parity, and 401 on all 9 /api/admin/ routes.
+ *              hidden-node omission + 404 history parity, and 401 on all 10 /api/admin/ routes.
  *   TEST-C-02: Zero plaintext node tokens, admin password, Telegram bot token, or webhook secret
  *              anywhere in culse.db, culse.db-wal, or streamed GET /api/admin/backup bytes.
  *   TEST-C-03: Agent URL query-param token rejection (/ws/agent?token=... and /api/agent/ip?token=...).
  *   TEST-C-04: API-supplied region/lat/lon ignored on POST /api/admin/nodes (region is MMDB-only).
  *   TEST-C-05: TCPing target cap (CULSE_MAX_PING_TARGETS), deletion cascade (SQLite + live pings),
  *              and zero ID reuse for targets added in the same save that drops an ID.
+ *   TEST-C-06: Admin-only resource and traffic report rules, validation, rollback and persistence.
  */
 
 #include "culse/agent_client.h"
@@ -23,6 +24,10 @@
 #include "culse/ws.h"
 
 #include "yyjson.h"
+
+#if CULSE_HAVE_SQLITE3
+#include <sqlite3.h>
+#endif
 
 #include <assert.h>
 #include <pthread.h>
@@ -257,14 +262,14 @@ static void assert_strict_guest_projection(const char *transport, const char *js
     };
     static const char *const node_allow[] = {
         "id", "name", "priority", "region", "region_name", "lat", "lon",
-        "online", "public_remark", "price", "currency", "bill_cycle", "expires_at",
+        "online", "metric_age_sec", "public_remark", "price", "currency", "bill_cycle", "expires_at",
         "cycle_mode", "cycle_quota_gb", "reset_day", "cycle_used_bytes",
         "cycle_rx_bytes", "cycle_tx_bytes",
         "total_rx_bytes", "total_tx_bytes", "os_family", "os_full", "arch", "virt",
         "cores", "cpu", "ram_pct", "ram_used_mb", "ram_total_mb",
         "swap_pct", "swap_used_mb", "swap_total_mb",
         "zram_pct", "zram_orig_mb", "zram_compr_mb", "zram_orig_bytes", "zram_compr_bytes", "zram_total_mb",
-        "disk_pct", "disk_used_gb", "disk_total_gb",
+        "disk_pct", "disk_used_gb", "disk_total_gb", "disk_read_bps", "disk_write_bps", "processes",
         "rx_bps", "tx_bps", "load1", "load5", "load15", "tcp", "udp", "uptime", "pings", "last_seen"
     };
     static const char *const ping_allow_http[] = {
@@ -371,12 +376,101 @@ static void extract_token(const char *resp, char *out, size_t cap) {
     assert(strncmp(out, "culse_tk_", 9U) == 0);
 }
 
+static void test_notify_rules(uint16_t port, const char *sid, const char *db_path, uint8_t *resp) {
+    size_t len = 0;
+    static const char settings[] = "/api/admin/settings";
+    /* Remove the test channels before enabling reports, independent of the local time. */
+    assert(http_call_ex(port, "POST", settings, sid, NULL,
+                        "{\"telegram_chat_id\":\"\",\"webhook_url\":\"\","
+                        "\"cpu_warn_pct\":100,\"ram_warn_pct\":85,\"disk_warn_pct\":90,"
+                        "\"rx_warn_mbps\":1000000,\"tx_warn_mbps\":50,\"daily_warn_gib\":50,"
+                        "\"resource_hold_sec\":86400,\"report_daily\":true,\"report_weekly\":true,"
+                        "\"report_monthly\":true,\"report_hour\":23,\"report_utc_offset\":14}",
+                        resp, 262144U, &len, NULL, 0U) == 200);
+    assert(http_call_ex(port, "POST", settings, sid, NULL,
+                        "{\"report_hour\":0,\"report_utc_offset\":-12}",
+                        resp, 262144U, &len, NULL, 0U) == 200);
+    static const char *const invalid[] = {
+        "{\"cpu_warn_pct\":101}", "{\"ram_warn_pct\":-1}", "{\"disk_warn_pct\":99.5}",
+        "{\"rx_warn_mbps\":1000001}", "{\"tx_warn_mbps\":-1}",
+        "{\"rx_warn_mbps\":2.5}", "{\"tx_warn_mbps\":1000001}",
+        "{\"daily_warn_gib\":-1}", "{\"daily_warn_gib\":1000001}",
+        "{\"daily_warn_gib\":2.5}", "{\"daily_warn_gib\":\"50\"}", "{\"daily_warn_gib\":true}",
+        "{\"resource_hold_sec\":0}", "{\"resource_hold_sec\":86401}",
+        "{\"report_hour\":24}", "{\"report_hour\":\"8\"}", "{\"report_utc_offset\":15}",
+        "{\"report_utc_offset\":-13}", "{\"report_utc_offset\":18446744073709551615}",
+        "{\"report_daily\":null}", "{\"report_weekly\":1}",
+        "{\"site_title\":\"wrong\",\"cpu_warn_pct\":0,\"report_monthly\":\"true\"}"
+    };
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
+        assert(http_call_ex(port, "POST", settings, sid, NULL, invalid[i],
+                            resp, 262144U, &len, NULL, 0U) == 400);
+    }
+#if CULSE_HAVE_SQLITE3
+    /* Force a failure after earlier keys have been written within the same transaction. */
+    sqlite3 *raw = NULL;
+    assert(sqlite3_open(db_path, &raw) == SQLITE_OK);
+    assert(sqlite3_busy_timeout(raw, 3000) == SQLITE_OK);
+    assert(sqlite3_exec(raw, "CREATE TRIGGER fail_report BEFORE INSERT ON settings "
+                            "WHEN NEW.key='report_hour' BEGIN SELECT RAISE(ABORT,'test'); END;",
+                        NULL, NULL, NULL) == SQLITE_OK);
+    assert(http_call_ex(port, "POST", settings, sid, NULL,
+                        "{\"cpu_warn_pct\":0,\"rx_warn_mbps\":0,\"tx_warn_mbps\":0,"
+                        "\"daily_warn_gib\":0,\"report_daily\":false,\"report_hour\":1}",
+                        resp, 262144U, &len, NULL, 0U) == 500);
+    assert(sqlite3_exec(raw, "DROP TRIGGER fail_report;", NULL, NULL, NULL) == SQLITE_OK);
+    assert(sqlite3_close(raw) == SQLITE_OK);
+
+    culse_storage_t *db = NULL;
+    culse_config_t *saved = malloc(sizeof(*saved));
+    assert(saved != NULL);
+    culse_config_init_defaults(saved);
+    assert(culse_storage_open(db_path, &db) == CULSE_OK);
+    assert(culse_storage_config_load(db, saved) == CULSE_OK);
+    culse_storage_close(db);
+    const culse_notify_rules_t *rules = &saved->rules;
+    assert(rules->cpu_warn_pct == 100 && rules->ram_warn_pct == 85 && rules->disk_warn_pct == 90);
+    assert(rules->rx_warn_mbps == 1000000 && rules->tx_warn_mbps == 50);
+    assert(rules->daily_warn_gib == 50);
+    assert(rules->resource_hold_sec == 86400);
+    assert(rules->report_daily && rules->report_weekly && rules->report_monthly);
+    assert(rules->report_hour == 0 && rules->report_utc_offset == -12);
+    free(saved);
+#else
+    (void)db_path;
+#endif
+    assert(http_call_ex(port, "GET", "/api/state", sid, NULL, NULL,
+                        resp, 262144U, &len, NULL, 0U) == 200);
+    yyjson_doc *doc = yyjson_read((const char *)resp, len, 0);
+    assert(doc != NULL);
+    yyjson_val *site = yyjson_obj_get(yyjson_doc_get_root(doc), "site");
+    assert(yyjson_equals_str(yyjson_obj_get(site, "title"), "Contract Hub"));
+    assert(yyjson_get_uint(yyjson_obj_get(site, "cpu_warn_pct")) == 100);
+    assert(yyjson_get_uint(yyjson_obj_get(site, "ram_warn_pct")) == 85);
+    assert(yyjson_get_uint(yyjson_obj_get(site, "disk_warn_pct")) == 90);
+    assert(yyjson_get_uint(yyjson_obj_get(site, "rx_warn_mbps")) == 1000000);
+    assert(yyjson_get_uint(yyjson_obj_get(site, "tx_warn_mbps")) == 50);
+    assert(yyjson_get_uint(yyjson_obj_get(site, "daily_warn_gib")) == 50);
+    assert(yyjson_get_uint(yyjson_obj_get(site, "resource_hold_sec")) == 86400);
+    assert(yyjson_is_true(yyjson_obj_get(site, "report_daily")));
+    assert(yyjson_is_true(yyjson_obj_get(site, "report_weekly")));
+    assert(yyjson_is_true(yyjson_obj_get(site, "report_monthly")));
+    yyjson_val *hour = yyjson_obj_get(site, "report_hour");
+    assert(yyjson_is_uint(hour) && yyjson_get_uint(hour) == 0);
+    assert(yyjson_get_sint(yyjson_obj_get(site, "report_utc_offset")) == -12);
+    yyjson_doc_free(doc);
+    assert(http_call_ex(port, "GET", "/api/state", NULL, NULL, NULL,
+                        resp, 262144U, &len, NULL, 0U) == 200);
+    assert_strict_guest_projection("HTTP /api/state (notification rules enabled)", (const char *)resp, true);
+    fprintf(stderr, "PASS TEST-C-06: notification settings validated, persisted and private\n");
+}
+
 static void run_contract_suite(void) {
     long pid = (long)getpid();
     char ini_path[128], sec_path[128], db_path[128];
-    (void)snprintf(ini_path, sizeof(ini_path), "/tmp/culse_ctr_%ld.ini", pid);
-    (void)snprintf(sec_path, sizeof(sec_path), "/tmp/culse_ctr_sec_%ld.ini", pid);
-    (void)snprintf(db_path,  sizeof(db_path),  "/tmp/culse_ctr_%ld.db", pid);
+    (void)snprintf(ini_path, sizeof(ini_path), "./culse_ctr_%ld.ini", pid);
+    (void)snprintf(sec_path, sizeof(sec_path), "./culse_ctr_sec_%ld.ini", pid);
+    (void)snprintf(db_path,  sizeof(db_path),  "./culse_ctr_%ld.db", pid);
     (void)unlink(ini_path);
     (void)unlink(sec_path);
     unlink_db(db_path);
@@ -390,6 +484,13 @@ static void run_contract_suite(void) {
     assert(setenv("CULSE_ADMIN_PASSWORD", admin_pw, 1) == 0);
     culse_hub_t *hub = NULL;
     assert(culse_hub_create(ini_path, &hub) == CULSE_OK);
+    const culse_notify_rules_t *defaults = &culse_hub_config(hub)->rules;
+    assert(!defaults->cpu_warn_pct && !defaults->ram_warn_pct && !defaults->disk_warn_pct);
+    assert(!defaults->rx_warn_mbps && !defaults->tx_warn_mbps);
+    assert(!defaults->daily_warn_gib);
+    assert(defaults->resource_hold_sec == 300);
+    assert(!defaults->report_daily && !defaults->report_weekly && !defaults->report_monthly);
+    assert(defaults->report_hour == 9 && defaults->report_utc_offset == 8);
     culse_hub_auth(hub)->argon2_mem_kib = 1024U;
     culse_hub_auth(hub)->argon2_passes = 2U;
     assert(culse_auth_set_password(culse_hub_auth(hub), admin_pw) == CULSE_OK);
@@ -439,11 +540,25 @@ static void run_contract_suite(void) {
                         resp, 262144U, &rlen, NULL, 0U) == 200);
     extract_token((const char *)resp, priv_tok, sizeof(priv_tok));
 
+    /* Invalid endpoints and out-of-range intervals must not silently replace the list. */
+    assert(http_call_ex(port, "POST", "/api/admin/pings", sid, NULL,
+                        "{\"targets\":[{\"host\":\"10.0.0.1\",\"port\":80}]}",
+                        resp, 262144U, &rlen, NULL, 0U) == 400);
+    assert(http_call_ex(port, "POST", "/api/admin/pings", sid, NULL,
+                        "{\"targets\":[{\"host\":\"example.org\",\"port\":80,\"interval_sec\":3601}]}",
+                        resp, 262144U, &rlen, NULL, 0U) == 400);
+    assert(http_call_ex(port, "POST", "/api/admin/nodes", sid, NULL,
+                        "{\"id\":\"pub-1\",\"price\":1000000001}",
+                        resp, 262144U, &rlen, NULL, 0U) == 400);
+    assert(http_call_ex(port, "POST", "/api/admin/nodes", sid, NULL,
+                        "{\"id\":\"pub-1\",\"expires_at\":\"2025-02-29\"}",
+                        resp, 262144U, &rlen, NULL, 0U) == 400);
+
     /* Configure an enabled TCPing target so ping_targets & node.pings are populated */
     char ping_body[256];
     (void)snprintf(ping_body, sizeof(ping_body),
                    "{\"targets\":[{\"id\":1,\"name\":\"LocalProbe\",\"host\":\"127.0.0.1\","
-                   "\"port\":%u,\"interval_sec\":1,\"enabled\":true}]}",
+                   "\"port\":%u,\"interval_sec\":5,\"enabled\":true}]}",
                    port);
     assert(http_call_ex(port, "POST", "/api/admin/pings", sid, NULL, ping_body,
                         resp, 262144U, &rlen, NULL, 0U) == 200);
@@ -499,7 +614,7 @@ static void run_contract_suite(void) {
                         resp, 262144U, &rlen, NULL, 0U) == 404);
     assert(strcmp((const char *)resp, "{\"error\":\"not_found\"}") == 0);
 
-    /* All 9 /api/admin/ endpoints must reject unauthenticated guests with 401 */
+    /* All 10 /api/admin/ endpoints must reject unauthenticated guests with 401 */
     static const struct {
         const char *method;
         const char *path;
@@ -513,6 +628,7 @@ static void run_contract_suite(void) {
         { "POST",   "/api/admin/geoip/download",      "{\"url\":\"https://example.invalid/g.mmdb\"}" },
         { "POST",   "/api/admin/pings",               "{\"targets\":[]}" },
         { "POST",   "/api/admin/alerts/test",         "{}" },
+        { "GET",    "/api/admin/alerts/history",      NULL },
         { "GET",    "/api/admin/backup",              NULL }
     };
     for (size_t i = 0; i < sizeof(admin_routes) / sizeof(admin_routes[0]); i++) {
@@ -525,7 +641,11 @@ static void run_contract_suite(void) {
             assert(0);
         }
     }
-    fprintf(stderr, "PASS TEST-C-01: strict Guest JSON allowlist (HTTP + WS) & 401 on all 9 admin routes\n");
+    fprintf(stderr, "PASS TEST-C-01: strict Guest JSON allowlist (HTTP + WS) & 401 on all 10 admin routes\n");
+
+    assert(http_call_ex(port, "GET", "/api/admin/alerts/history", sid, NULL, NULL,
+                        resp, 262144U, &rlen, NULL, 0U) == 200);
+    assert(resp[0] == '[' && !strstr((const char *)resp, "webhook_url") && !strstr((const char *)resp, "tg_bot_token"));
 
     /* === TEST-C-02: Zero plaintext tokens/secrets in SQLite DB, WAL, and streamed hot backup === */
     const char *secrets[5] = { pub_tok, priv_tok, admin_pw, tg_tok, wh_sec };
@@ -703,6 +823,7 @@ static void run_contract_suite(void) {
         yyjson_doc_free(odoc);
     }
 
+    test_notify_rules(port, sid, db_path, resp);
     hctx.stop = 1;
     (void)pthread_join(hth, NULL);
     culse_hub_destroy(hub);
@@ -713,8 +834,11 @@ static void run_contract_suite(void) {
     unlink_db(db_path);
 }
 
+#include "test_tmp.h"
+
 int main(void) {
+    test_root_enter();
     run_contract_suite();
-    fprintf(stderr, "PASS test_contracts: all 5 contract suites passed.\n");
+    fprintf(stderr, "PASS test_contracts: all 6 contract suites passed.\n");
     return 0;
 }

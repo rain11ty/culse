@@ -1,6 +1,15 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { LIMITS, QUOTA_MAX_GIB, calendarKey, clipBytes, fieldsOf, nodeMatches, normNum, parseIntRange, parseOptNonNeg, quotaGib, sameValues, snapshotOf, utf8Len } from "../../src/form.ts";
+import { installHost, validNodeId, parsePrice, shellQuote, LIMITS, QUOTA_MAX_GIB, alertNumbersOf, calendarKey, clipBytes, fieldsOf, nodeMatches, normNum, parseAlertNumbers, parseIntRange, parseOptNonNeg, quotaGib, sameValues, snapshotOf, utf8Len } from "../../src/form.ts";
+
+test("installer accepts a remote authority and never uses the operator's loopback", () => {
+  assert.equal(installHost(" Probe.Example.com:8443 "), "probe.example.com:8443");
+  assert.equal(installHost("probe.example.com:443"), "probe.example.com");
+  assert.equal(installHost("[2001:db8::1]:8443"), "[2001:db8::1]:8443");
+  for (const host of ["", "127.0.0.1:28080", "127.1", "[::1]", "localhost", "dev.localhost",
+                      "host:0", "host:65536", "https://foo", "user@host", "example.com/path", "a b", "-bad"])
+    assert.equal(installHost(host), "");
+});
 
 test("clipBytes leaves text that fits and cuts ASCII at the byte limit", () => {
   assert.equal(clipBytes("hello", 63), "hello");
@@ -54,6 +63,33 @@ test("parseOptNonNeg and parseIntRange", () => {
   assert.equal(parseIntRange("29", 1, 28), null);
   assert.equal(parseIntRange("1.5", 1, 28), null);
   assert.equal(parseIntRange("", 1, 28), null);
+});
+
+test("alert settings keep new thresholds disabled on older hubs and round-trip midnight and UTC", () => {
+  const defaults = {
+    offline_grace_sec: 90, traffic_warn_pct: 85, daily_warn_gib: 0, expiry_warn_days: 7,
+    cpu_warn_pct: 0, ram_warn_pct: 0, disk_warn_pct: 0,
+    rx_warn_mbps: 0, tx_warn_mbps: 0, resource_hold_sec: 300,
+    report_hour: 9, report_utc_offset: 8
+  };
+  assert.deepEqual(parseAlertNumbers(alertNumbersOf({})), defaults);
+  const saved = { ...defaults, daily_warn_gib: 50, cpu_warn_pct: 85, ram_warn_pct: 90, disk_warn_pct: 95, rx_warn_mbps: 500, tx_warn_mbps: 100, report_hour: 0, report_utc_offset: 0 };
+  assert.deepEqual(parseAlertNumbers(alertNumbersOf(saved)), saved);
+});
+
+test("numeric alert controls allow whole values at both ends and never save invalid input as zero", () => {
+  const f = alertNumbersOf({});
+  for (const [key, lo, hi] of [
+    ["daily_warn_gib", 0, 1_000_000],
+    ["cpu_warn_pct", 0, 100], ["ram_warn_pct", 0, 100], ["disk_warn_pct", 0, 100],
+    ["rx_warn_mbps", 0, 1_000_000], ["tx_warn_mbps", 0, 1_000_000],
+    ["resource_hold_sec", 1, 86400], ["report_hour", 0, 23], ["report_utc_offset", -12, 14]
+  ]) {
+    const parse = (raw) => parseAlertNumbers({ ...f, [key]: String(raw) })[key];
+    assert.equal(parse(lo), lo);
+    assert.equal(parse(hi), hi);
+    for (const bad of ["", "abc", 1.5, lo - 1, hi + 1]) assert.equal(parse(bad), null, key);
+  }
 });
 
 test("sameValues compares flat records key by key", () => {
@@ -137,4 +173,14 @@ test("calendar keys cross month and year ends and clamp the day on a month jump"
   assert.deepEqual(calendarKey(ymd(2026, 0, 15), "PageUp"), ymd(2025, 11, 15));
   assert.deepEqual(calendarKey(ymd(2026, 2, 1), "Home"), ymd(2026, 1, 23), "week start before the 1st");
   assert.deepEqual(calendarKey(ymd(2026, 2, 30), "End"), ymd(2026, 3, 5), "Sunday after month end");
+});
+
+test("node fields and quoted shell arguments match the administration contract", () => {
+  for (const id of ["a_b.c-0", "x".repeat(31)]) assert.equal(validNodeId(id), true);
+  for (const id of ["", ".", "..", "a/b", "x".repeat(32)]) assert.equal(validNodeId(id), false);
+  assert.equal(parsePrice("1000000000"), 1e9);
+  assert.equal(parsePrice("1000000001"), null);
+  assert.equal(parsePrice("-0.1"), null);
+  assert.equal(shellQuote("a'b"), "'a'\"'\"'b'");
+  assert.equal(sameValues({ constructor: Object }, { x: 1 }), false);
 });

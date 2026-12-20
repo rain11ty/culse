@@ -5,6 +5,7 @@
 
 #define CULSE_HTTP_MAX_HEAD_BYTES 8192U
 #define CULSE_HTTP_MAX_HEADERS    32U
+#define CULSE_HTTP_MAX_RESPONSE_HEADERS 128U
 
 typedef struct {
     const char *name;
@@ -32,7 +33,7 @@ typedef struct {
     int              status_code;
     size_t           head_len;
     size_t           num_headers;
-    culse_http_hdr_t headers[CULSE_HTTP_MAX_HEADERS];
+    culse_http_hdr_t headers[CULSE_HTTP_MAX_RESPONSE_HEADERS];
 } culse_http_resp_t;
 
 typedef struct {
@@ -51,6 +52,8 @@ culse_http_parse_status_t culse_http_parse_request(const char *buf, size_t len, 
 
 /* Parse HTTP/1.x response head. Returns CULSE_HTTP_OK, CULSE_HTTP_NEED_MORE, or CULSE_HTTP_ERR. */
 culse_http_parse_status_t culse_http_parse_response(const char *buf, size_t len, culse_http_resp_t *out);
+/* Connection is a list field and can span several header lines. */
+bool culse_http_connection_upgrade(const culse_http_hdr_t *headers, size_t count);
 
 /* Find offset immediately past "\r\n\r\n" in buf[0..len), or 0 if not present. */
 size_t culse_http_find_head_end(const char *buf, size_t len);

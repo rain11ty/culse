@@ -51,6 +51,8 @@ export function findChromium() {
 /**
  * Zero-dependency headless Chromium CDP client built on Node 26 native WebSocket.
  */
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
 export async function launchBrowser() {
   const bin = findChromium();
   const userDir = fs.mkdtempSync(path.join(os.tmpdir(), "culse-e2e-"));
@@ -72,34 +74,54 @@ export async function launchBrowser() {
     { stdio: ["ignore", "pipe", "pipe"] }
   );
 
-  const wsUrl = await new Promise((resolve, reject) => {
-    let stderr = "";
-    const timer = setTimeout(() => reject(new Error(`Chromium launch timeout:\n${stderr}`)), 15000);
-    const onData = (chunk) => {
-      stderr += chunk.toString("utf8");
-      const m = stderr.match(/DevTools listening on (ws:\/\/[^\s]+)/);
-      if (m) {
+  // Chromium can start before the first tab is registered. A failed setup must
+  // not keep the test runner alive through an orphaned browser and its pipes.
+  const cleanup = async () => {
+    if (proc.exitCode === null) proc.kill();
+    await sleep(250);
+    fs.rmSync(userDir, { recursive: true, force: true, maxRetries: 3 });
+  };
+  let ws;
+  try {
+    const wsUrl = await new Promise((resolve, reject) => {
+      let stderr = "";
+      const timer = setTimeout(() => reject(new Error(`Chromium launch timeout:\n${stderr}`)), 30000);
+      const onData = (chunk) => {
+        stderr += chunk.toString("utf8");
+        const m = stderr.match(/DevTools listening on (ws:\/\/[^\s]+)/);
+        if (m) {
+          clearTimeout(timer);
+          resolve(m[1]);
+        }
+      };
+      proc.stderr.on("data", onData);
+      proc.on("exit", (code) => {
         clearTimeout(timer);
-        resolve(m[1]);
-      }
-    };
-    proc.stderr.on("data", onData);
-    proc.on("exit", (code) => {
-      clearTimeout(timer);
-      reject(new Error(`Chromium exited (${code}) before DevTools ready:\n${stderr}`));
+        reject(new Error(`Chromium exited (${code}) before DevTools ready:\n${stderr}`));
+      });
     });
-  });
 
-  const browserPort = new URL(wsUrl).port;
-  const targets = await fetch(`http://127.0.0.1:${browserPort}/json/list`).then((r) => r.json());
-  const pageTarget = targets.find((t) => t.type === "page") || targets[0];
-  if (!pageTarget?.webSocketDebuggerUrl) throw new Error("No page target exposed by Chromium");
+    const browserPort = new URL(wsUrl).port;
+    let pageTarget;
+    for (let attempt = 0; attempt < 60; attempt++) {
+      const targets = await fetch('http://127.0.0.1:' + browserPort + '/json/list', { signal: AbortSignal.timeout(5000) }).then((r) => r.json());
+      pageTarget = targets.find((t) => t.type === "page" && t.webSocketDebuggerUrl);
+      if (pageTarget) break;
+      await sleep(100);
+    }
+    if (!pageTarget) throw new Error("No page target exposed by Chromium");
 
-  const ws = new WebSocket(pageTarget.webSocketDebuggerUrl);
-  await new Promise((resolve, reject) => {
-    ws.addEventListener("open", resolve, { once: true });
-    ws.addEventListener("error", (e) => reject(new Error(`CDP WS error: ${e.message || e}`)), { once: true });
-  });
+    ws = new WebSocket(pageTarget.webSocketDebuggerUrl);
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("CDP connection timeout")), 10000);
+      ws.addEventListener("open", () => { clearTimeout(timer); resolve(); }, { once: true });
+      ws.addEventListener("error", () => { clearTimeout(timer); reject(new Error("CDP connection failed")); }, { once: true });
+    });
+  } catch (error) {
+    ws?.close();
+    await cleanup().catch(() => {});
+    throw error;
+  }
 
   let nextId = 1;
   const pending = new Map();
@@ -202,9 +224,7 @@ export async function launchBrowser() {
 
   const close = async () => {
     try { ws.close(); } catch { /* ignore */ }
-    try { proc.kill(); } catch { /* ignore */ }
-    await new Promise((r) => setTimeout(r, 120));
-    try { fs.rmSync(userDir, { recursive: true, force: true }); } catch { /* ignore */ }
+    await cleanup().catch(() => {});
   };
 
   return { send, eval: evalJs, setViewport, goto, waitFor, mouseMove, clickAt, click, errors, close };

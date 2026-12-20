@@ -342,6 +342,8 @@ export function Spark({ a, b, cap, tick, hero = false }: SparkProps) {
     };
     instRef.current = inst;
     allSparks.add(inst);
+    const restore = () => { inst.dirty = true; wakeSpark(inst); };
+    cv.addEventListener("contextrestored", restore);
     elToSpark.set(cv, inst);
     syncCanvasSize(cv, inst);
     sharedIo?.observe(cv);
@@ -351,6 +353,7 @@ export function Spark({ a, b, cap, tick, hero = false }: SparkProps) {
     return () => {
       sharedIo?.unobserve(cv);
       sharedRo?.unobserve(cv);
+      cv.removeEventListener("contextrestored", restore);
       allSparks.delete(inst);
       activeSparks.delete(inst);
       instRef.current = null;
@@ -363,6 +366,11 @@ export function Spark({ a, b, cap, tick, hero = false }: SparkProps) {
 
   const inst = instRef.current;
   if (inst) {
+    if (a !== inst.a || b !== inst.b || cap !== inst.cap || hero !== inst.hero) {
+      inst.dirty = true;
+      inst.hasCursor = false;
+      wakeSpark(inst);
+    }
     inst.a = a;
     inst.b = b;
     inst.cap = cap;

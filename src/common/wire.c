@@ -2,6 +2,9 @@
 
 #include <string.h>
 
+#define METRICS_PID_COUNT 0x0001U /* procs counts PIDs, legacy frames counted threads */
+#define METRICS_DISK_IO   0x0002U /* two extra big-endian u64 byte rates */
+
 typedef struct {
     uint8_t *buf;
     size_t   cap;
@@ -71,12 +74,12 @@ static culse_err_t w_str(wire_writer_t *w, const char *s, size_t max_field) {
     return CULSE_OK;
 }
 
-static culse_err_t w_hdr(wire_writer_t *w, culse_msg_type_t type, uint32_t seq) {
+static culse_err_t w_hdr(wire_writer_t *w, culse_msg_type_t type, uint16_t flags, uint32_t seq) {
     culse_err_t err = w_u8(w, (uint8_t)CULSE_WIRE_VERSION);
     if (err != CULSE_OK) return err;
     err = w_u8(w, (uint8_t)type);
     if (err != CULSE_OK) return err;
-    err = w_u16(w, 0U);
+    err = w_u16(w, flags);
     if (err != CULSE_OK) return err;
     return w_u32(w, seq);
 }
@@ -143,7 +146,8 @@ culse_err_t culse_wire_peek_header(const uint8_t *buf, size_t len, culse_wire_hd
         r_u32(&r, &out_hdr->seq) != CULSE_OK) {
         return CULSE_ERR_PROTO;
     }
-    if (out_hdr->version != CULSE_WIRE_VERSION || out_hdr->flags != 0U) {
+    unsigned allowed = out_hdr->type == CULSE_MSG_METRICS ? METRICS_PID_COUNT | METRICS_DISK_IO : 0U;
+    if (out_hdr->version != CULSE_WIRE_VERSION || (out_hdr->flags & ~allowed) != 0U) {
         return CULSE_ERR_PROTO;
     }
     return CULSE_OK;
@@ -166,7 +170,7 @@ culse_err_t culse_wire_encode_hello(uint32_t seq, const culse_msg_hello_t *msg,
                                     uint8_t *out, size_t cap, size_t *out_len) {
     if (msg == NULL || out == NULL || out_len == NULL) return CULSE_ERR_INVAL;
     wire_writer_t w = { .buf = out, .cap = cap > CULSE_MAX_FRAME_BYTES ? CULSE_MAX_FRAME_BYTES : cap, .pos = 0 };
-    culse_err_t err = w_hdr(&w, CULSE_MSG_HELLO, seq);
+    culse_err_t err = w_hdr(&w, CULSE_MSG_HELLO, 0U, seq);
     if (err == CULSE_OK) err = w_str(&w, msg->agent_ver, sizeof(msg->agent_ver));
     if (err == CULSE_OK) err = w_str(&w, msg->os_family, sizeof(msg->os_family));
     if (err == CULSE_OK) err = w_str(&w, msg->os_full, sizeof(msg->os_full));
@@ -216,7 +220,8 @@ culse_err_t culse_wire_encode_metrics(uint32_t seq, const culse_msg_metrics_t *m
     if (msg == NULL || out == NULL || out_len == NULL) return CULSE_ERR_INVAL;
     if (msg->cpu_permille > 1000U) return CULSE_ERR_INVAL;
     wire_writer_t w = { .buf = out, .cap = cap > CULSE_MAX_FRAME_BYTES ? CULSE_MAX_FRAME_BYTES : cap, .pos = 0 };
-    culse_err_t err = w_hdr(&w, CULSE_MSG_METRICS, seq);
+    uint16_t flags = (msg->has_processes ? METRICS_PID_COUNT : 0U) | (msg->has_disk_io ? METRICS_DISK_IO : 0U);
+    culse_err_t err = w_hdr(&w, CULSE_MSG_METRICS, flags, seq);
     if (err == CULSE_OK) err = w_u64(&w, msg->ts_mono_ms);
     if (err == CULSE_OK) err = w_u64(&w, msg->uptime_sec);
     if (err == CULSE_OK) err = w_u16(&w, msg->cpu_permille);
@@ -241,6 +246,8 @@ culse_err_t culse_wire_encode_metrics(uint32_t seq, const culse_msg_metrics_t *m
     if (err == CULSE_OK) err = w_u32(&w, msg->tcp_conns);
     if (err == CULSE_OK) err = w_u32(&w, msg->udp_conns);
     if (err == CULSE_OK) err = w_u32(&w, msg->procs);
+    if (err == CULSE_OK && msg->has_disk_io) err = w_u64(&w, msg->disk_read_bps);
+    if (err == CULSE_OK && msg->has_disk_io) err = w_u64(&w, msg->disk_write_bps);
     if (err == CULSE_OK) *out_len = w.pos;
     return err;
 }
@@ -250,7 +257,12 @@ culse_err_t culse_wire_decode_metrics(const uint8_t *buf, size_t len,
     if (out_msg == NULL) return CULSE_ERR_INVAL;
     memset(out_msg, 0, sizeof(*out_msg));
     wire_reader_t r;
-    culse_err_t err = begin_decode(buf, len, CULSE_MSG_METRICS, out_hdr, &r);
+    culse_wire_hdr_t hdr;
+    culse_err_t err = begin_decode(buf, len, CULSE_MSG_METRICS, &hdr, &r);
+    if (err != CULSE_OK) return err;
+    if (out_hdr != NULL) *out_hdr = hdr;
+    out_msg->has_processes = (hdr.flags & METRICS_PID_COUNT) != 0U;
+    out_msg->has_disk_io = (hdr.flags & METRICS_DISK_IO) != 0U;
     if (err == CULSE_OK) err = r_u64(&r, &out_msg->ts_mono_ms);
     if (err == CULSE_OK) err = r_u64(&r, &out_msg->uptime_sec);
     if (err == CULSE_OK) err = r_u16(&r, &out_msg->cpu_permille);
@@ -275,6 +287,8 @@ culse_err_t culse_wire_decode_metrics(const uint8_t *buf, size_t len,
     if (err == CULSE_OK) err = r_u32(&r, &out_msg->tcp_conns);
     if (err == CULSE_OK) err = r_u32(&r, &out_msg->udp_conns);
     if (err == CULSE_OK) err = r_u32(&r, &out_msg->procs);
+    if (err == CULSE_OK && out_msg->has_disk_io) err = r_u64(&r, &out_msg->disk_read_bps);
+    if (err == CULSE_OK && out_msg->has_disk_io) err = r_u64(&r, &out_msg->disk_write_bps);
     if (err == CULSE_OK && (r.pos != r.len || out_msg->cpu_permille > 1000U)) {
         return CULSE_ERR_PROTO;
     }
@@ -286,7 +300,7 @@ culse_err_t culse_wire_encode_ping_result(uint32_t seq, const culse_msg_ping_res
     if (msg == NULL || out == NULL || out_len == NULL) return CULSE_ERR_INVAL;
     if (msg->count > CULSE_MAX_PING_TARGETS) return CULSE_ERR_LIMIT;
     wire_writer_t w = { .buf = out, .cap = cap > CULSE_MAX_FRAME_BYTES ? CULSE_MAX_FRAME_BYTES : cap, .pos = 0 };
-    culse_err_t err = w_hdr(&w, CULSE_MSG_PING_RESULT, seq);
+    culse_err_t err = w_hdr(&w, CULSE_MSG_PING_RESULT, 0U, seq);
     if (err == CULSE_OK) err = w_u8(&w, msg->count);
     for (uint8_t i = 0; err == CULSE_OK && i < msg->count; i++) {
         err = w_u16(&w, msg->items[i].target_id);
@@ -319,7 +333,7 @@ culse_err_t culse_wire_encode_ack(uint32_t seq, const culse_msg_ack_t *msg,
                                   uint8_t *out, size_t cap, size_t *out_len) {
     if (msg == NULL || out == NULL || out_len == NULL) return CULSE_ERR_INVAL;
     wire_writer_t w = { .buf = out, .cap = cap > CULSE_MAX_FRAME_BYTES ? CULSE_MAX_FRAME_BYTES : cap, .pos = 0 };
-    culse_err_t err = w_hdr(&w, CULSE_MSG_ACK, seq);
+    culse_err_t err = w_hdr(&w, CULSE_MSG_ACK, 0U, seq);
     if (err == CULSE_OK) err = w_u8(&w, msg->status);
     if (err == CULSE_OK) err = w_u32(&w, msg->report_interval_ms);
     if (err == CULSE_OK) err = w_u32(&w, msg->ping_keepalive_ms);
@@ -349,10 +363,10 @@ culse_err_t culse_wire_encode_ping_config(uint32_t seq, const culse_msg_ping_con
     if (msg == NULL || out == NULL || out_len == NULL) return CULSE_ERR_INVAL;
     if (msg->count > CULSE_MAX_PING_TARGETS) return CULSE_ERR_LIMIT;
     wire_writer_t w = { .buf = out, .cap = cap > CULSE_MAX_FRAME_BYTES ? CULSE_MAX_FRAME_BYTES : cap, .pos = 0 };
-    culse_err_t err = w_hdr(&w, CULSE_MSG_PING_CONFIG, seq);
+    culse_err_t err = w_hdr(&w, CULSE_MSG_PING_CONFIG, 0U, seq);
     if (err == CULSE_OK) err = w_u8(&w, msg->count);
     for (uint8_t i = 0; err == CULSE_OK && i < msg->count; i++) {
-        if (msg->items[i].port == 0U || msg->items[i].interval_sec == 0U) return CULSE_ERR_INVAL;
+        if (!msg->items[i].host[0] || msg->items[i].port == 0U || msg->items[i].interval_sec == 0U) return CULSE_ERR_INVAL;
         err = w_u16(&w, msg->items[i].target_id);
         if (err == CULSE_OK) err = w_u16(&w, msg->items[i].port);
         if (err == CULSE_OK) err = w_u16(&w, msg->items[i].interval_sec);

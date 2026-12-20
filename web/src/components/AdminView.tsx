@@ -2,9 +2,11 @@ import { useEffect, useRef, useState } from "preact/hooks";
 import type { AlertChannels, BillCycle, BillingMode, Currency, HubState, NodeState, PingTarget, SiteTheme } from "../types";
 import type { Route } from "../router";
 import { follow, navigate } from "../router";
-import { ApiError, api } from "../api";
+import { holdLeave } from "../guard";
+import { ApiError, api, downloadBackup } from "../api";
 import { fmtBytes } from "../format";
-import { LIMITS, clipBytes, fieldsOf, limited, nodeMatches, normNum, parseIntRange, parseOptNonNeg, quotaGib, sameValues, snapshotOf, type NodeFields } from "../form";
+import { LIMITS, alertNumbersOf, clipBytes, fieldsOf, installHost, limited, nodeMatches, parseAlertNumbers, parseIntRange, parseOptNonNeg, parsePrice, shellQuote, validNodeId, quotaGib, sameValues, snapshotOf, type NodeFields } from "../form";
+import { AlertHistory } from "./AlertHistory";
 import { byRank } from "./BoardView";
 import { Icon } from "./Icon";
 import { ActionButton, PasswordInput, Seg, Select, useAction, type Action } from "./ui";
@@ -17,6 +19,7 @@ interface AdminViewProps {
   hub: HubState;
   route: Route;
   wsLive: boolean;
+  onPasswordChange: () => void;
   onRefresh: () => Promise<unknown>;
 }
 
@@ -25,7 +28,7 @@ const val = (set: (v: string) => void) => (e: InputEv) => set(e.currentTarget.va
 
 /** How often the hub is asked for the outcome of a test, and how long a test may take (the hub gives up on a channel sooner). */
 const TEST_POLL_MS = 500;
-const TEST_WAIT_MS = 45_000;
+const TEST_WAIT_MS = 80_000;
 
 const GIB = 1024 ** 3;
 const gib = (bytes = 0) => (bytes / GIB).toFixed(3);
@@ -52,7 +55,7 @@ function NodeEditor({ node, onRefresh, onIssued, suspended }: {
   suspended?: boolean;
 }) {
   const isNew = node === null;
-  const init = fieldsOf(node);
+  const [init, setBase] = useState(() => fieldsOf(node));
 
   const [id, setId] = useState(init.id);
   const [name, setName] = useState(init.name);
@@ -87,10 +90,10 @@ function NodeEditor({ node, onRefresh, onIssued, suspended }: {
 
   const nid = id.trim();
   // A new node may leave its ID blank: the hub then makes one up. An ID it refused as taken stays marked until edited.
-  const idOk = nid === "" ? isNew : /^[A-Za-z0-9-]{1,31}$/.test(nid);
+  const idOk = nid === "" ? isNew : validNodeId(nid);
   const [takenId, setTakenId] = useState<string | null>(null);
   const dayNum = parseIntRange(resetDay, 1, 28);
-  const priceNum = parseOptNonNeg(price);
+  const priceNum = parsePrice(price);
   const quotaNum = quotaGib(quota, quotaUnit);
   const rankNum = priority.trim() === "" ? 0 : parseIntRange(priority, -9999, 9999);
   const rankTypingSign = priority.trim() === "-";
@@ -99,7 +102,7 @@ function NodeEditor({ node, onRefresh, onIssued, suspended }: {
   // Unsaved changes: what the form would save now against what the saved node would fill in. A new node
   // is measured against the blank form, and its button is never quiet: adding needs nothing typed.
   const cur: NodeFields = { id, name, priority, hidden, pubRemark, privRemark, price, currency, cycle, expires, autoRenew, quota, quotaUnit, resetDay, mode };
-  const base = fieldsOf(node);
+  const base = init;
   const dirty = !sameValues(snapshotOf(cur), snapshotOf(base)) || (isNew && id.trim() !== "");
   const guard = useLeaveGuard(dirty && !suspended);
 
@@ -134,15 +137,17 @@ function NodeEditor({ node, onRefresh, onIssued, suspended }: {
         if (err instanceof ApiError && err.code === "id_taken") setTakenId(nid);
         throw err;
       });
-      await onRefresh();
       if (isNew && res.token) onIssued(res.token, name.trim() || res.id);
+      else setBase(cur);
+      await onRefresh();
     });
   };
 
   const submit = (e: Event) => {
     e.preventDefault();
     if (!isNew && !dirty) return;
-    void guard.saveThenLeave(doSave);
+    if (isNew) void doSave(); // A newly issued token must be acknowledged before leaving.
+    else void guard.saveThenLeave(doSave);
   };
 
   const writeTraffic = () => {
@@ -336,6 +341,8 @@ type AddStep =
   | { kind: "form" }
   | { kind: "issued"; label: string; token: string; copied: boolean };
 
+declare const __INSTALL_SHA256__: string;
+
 function Install({ label, token, copied, onCopy, onDone }: {
   label: string;
   token: string;
@@ -346,21 +353,21 @@ function Install({ label, token, copied, onCopy, onDone }: {
 }) {
   const [init, setInit] = useState<"systemd" | "openrc">("systemd");
   const pre = useRef<HTMLPreElement>(null);
-  const hubUrl = `${location.protocol === "https:" ? "wss:" : "ws:"}//${location.host}/ws/agent`;
+  const tokenEl = useRef<HTMLPreElement>(null);
+  const guard = useLeaveGuard(!copied);
+  const [endpoint, setEndpoint] = useState(() =>
+    import.meta.env.VITE_PUBLIC_HUB || (location.protocol === "https:" ? installHost(location.host) : ""));
+  const [source, setSource] = useState<"local" | "upstream">("local");
+  const host = installHost(endpoint);
+  const hubUrl = "wss://" + host + "/ws/agent";
+  const installer = "https://" + host + "/assets/install-" + __INSTALL_SHA256__ + ".txt";
   const lines = [
-    "curl -fsSL https://raw.githubusercontent.com/DejavuMoe/culse/master/packaging/install.sh | sh -s --",
-    `--hub ${hubUrl}`,
-    `--token ${token}`,
-    `--init ${init}`
+    "(set -eu; f=$(mktemp); trap 'rm -f \"$f\"' EXIT;",
+    "curl --proto '=https' --proto-redir '=https' --tlsv1.2 --compressed -fsSL " + shellQuote(installer) + " -o \"$f\";",
+    "printf '%s  %s\\n' " + shellQuote(__INSTALL_SHA256__) + " \"$f\" | sha256sum -c -;",
+    'sh "$f" --role agent ' + (source === "local" ? "--binary ./culse-agent " : "") +
+      "--token-prompt --hub " + shellQuote(hubUrl) + " --init " + shellQuote(init) + ")"
   ];
-
-  // Guard against accidental tab refresh before copying the one-time token.
-  useEffect(() => {
-    if (copied) return;
-    const onUnload = (e: BeforeUnloadEvent) => { e.preventDefault(); };
-    window.addEventListener("beforeunload", onUnload);
-    return () => window.removeEventListener("beforeunload", onUnload);
-  }, [copied]);
 
   const t = admin().install;
 
@@ -376,15 +383,29 @@ function Install({ label, token, copied, onCopy, onDone }: {
             options={[{ value: "systemd", label: "Debian · systemd" }, { value: "openrc", label: "Alpine · OpenRC" }]}
           />
         </Sec>
+        <Sec title={t.source} list>
+          <Seg label={t.source} value={source} onChange={setSource}
+            options={[{ value: "local", label: t.local }, { value: "upstream", label: t.upstream }]} />
+          <p class="once">{source === "local" ? t.localNote : t.upstreamNote}</p>
+        </Sec>
         <Sec title={t.command} list>
-          <pre ref={pre} class="codebox">{lines.join(" \\\n  ")}</pre>
+          <Field label={t.endpoint} error={endpoint.trim() && !host ? t.invalid : ""}>
+            <input name="install-host" class="input mono" spellcheck={false} autoCapitalize="none"
+              placeholder="probe.example.com" value={endpoint} onInput={val(setEndpoint)} />
+          </Field>
+          {host ? <>
+            <pre ref={pre} class="codebox">{lines.join(" \\\n  ")}</pre>
+            <CopyButton text={lines.join(" ")} target={pre} />
+          </> : <p class="once">{t.needHost}</p>}
+          <pre ref={tokenEl} class="codebox install-token">{token}</pre>
           <p class="once">{t.once}</p>
         </Sec>
         <div class="sheet-f">
-          <span class="note" aria-hidden="true" />
-          <CopyButton text={lines.join(" ")} target={pre} onCopy={onCopy} />
+          <span class="note" role="status">{guard.held ? t.leave : ""}</span>
+          {guard.held && <button type="button" class="btn discard" onClick={guard.discard}>{admin().discard}</button>}
+          <CopyButton text={token} target={tokenEl} onCopy={onCopy} />
           {onDone
-            ? <button type="button" class="btn primary" onClick={onDone}>{t.done}</button>
+            ? <button type="button" class="btn primary" onClick={() => { if (!holdLeave(onDone)) onDone(); }}>{t.done}</button>
             : <a class="btn primary" href="/admin/nodes" onClick={follow}>{t.done}</a>}
         </div>
       </div>
@@ -567,7 +588,7 @@ function PingTargets({ hub, onRefresh }: { hub: HubState; onRefresh: () => Promi
   const parseTargetInput = (hRaw: string, pRaw: string, ivRaw: string, act: Action) => {
     const host = hRaw.trim();
     const port = parseIntRange(pRaw, 1, 65535);
-    const iv = parseIntRange(ivRaw, 5, 86400);
+    const iv = parseIntRange(ivRaw, 5, 3600);
     if (!host) { act.fail(() => admin().targets.errHost); return null; }
     if (port === null) { act.fail(() => admin().targets.errPort); return null; }
     if (iv === null) { act.fail(() => admin().targets.errInterval); return null; }
@@ -599,15 +620,14 @@ function PingTargets({ hub, onRefresh }: { hub: HubState; onRefresh: () => Promi
     rm.reset();
     const parsed = parseTargetInput(pHost, pPort, pIv, add);
     if (!parsed) return;
-    const maxId = hub.ping_targets.reduce((m, x) => Math.max(m, x.id), 0);
-    void add.run(() => putTargets([...hub.ping_targets, { id: maxId + 1, name: pName.trim() || clipBytes(parsed.host, LIMITS.targetName), host: parsed.host, port: parsed.port, interval_sec: parsed.iv, enabled: true }]))
+    void add.run(() => putTargets([...hub.ping_targets, { name: pName.trim() || clipBytes(parsed.host, LIMITS.targetName), host: parsed.host, port: parsed.port, interval_sec: parsed.iv, enabled: true }]))
       .then((ok) => { if (ok) { setPName(""); setPHost(""); } });
   };
 
   const listFailure = firstFailure(add, edit, rm);
   const editFailed = edit.phase === "failed";
   const ePortOk = parseIntRange(ePort, 1, 65535) !== null;
-  const eIvOk = parseIntRange(eIv, 5, 86400) !== null;
+  const eIvOk = parseIntRange(eIv, 5, 3600) !== null;
   const A = admin();
   const T = A.targets;
 
@@ -684,95 +704,114 @@ function PingTargets({ hub, onRefresh }: { hub: HubState; onRefresh: () => Promi
 
 /* ------------------------------------------------------------------- alerts */
 
+const REPORTS = ["report_daily", "report_weekly", "report_monthly"] as const;
+
 function AlertsAdmin({ hub, onRefresh }: { hub: HubState; onRefresh: () => Promise<unknown> }) {
   const [tgToken, setTgToken] = useState("");
   const [tgChat, setTgChat] = useState(hub.site.telegram_chat_id || "");
   const [whUrl, setWhUrl] = useState(hub.site.webhook_url || "");
   const [whSecret, setWhSecret] = useState("");
-  const [offline, setOffline] = useState(String(hub.site.offline_grace_sec ?? 90));
-  const [trafficPct, setTrafficPct] = useState(String(hub.site.traffic_warn_pct ?? 85));
-  const [expiryDays, setExpiryDays] = useState(String(hub.site.expiry_warn_days ?? 7));
+  const [numbers, setNumbers] = useState(() => alertNumbersOf(hub.site));
+  const [reports, setReports] = useState({
+    report_daily: hub.site.report_daily ?? false,
+    report_weekly: hub.site.report_weekly ?? false,
+    report_monthly: hub.site.report_monthly ?? false
+  });
 
   const save = useAction();
   const test = useAction();
-  const alive = useRef(true);
-  useEffect(() => {
-    alive.current = true;
-    return () => { alive.current = false; };
-  }, []);
+  const poll = useRef<AbortController | null>(null);
+  const [baseline, setBaseline] = useState(hub.site);
 
-  /** Waits until the hub has finished the test it runs; throws the code it failed with. */
-  const settled = async () => {
-    const end = Date.now() + TEST_WAIT_MS;
-    while (alive.current) {
-      const res = (await api.getState()).site.alert_test;
-      if (!res || res.state === "ok" || res.state === "idle") break;
-      if (res.state === "error") { void onRefresh(); throw new Error(res.error || "telegram_failed"); }
-      if (Date.now() > end) throw new Error("test_timeout");
-      await new Promise((r) => setTimeout(r, TEST_POLL_MS));
-    }
-    void onRefresh();
-  };
-
-  // A test already running when the page opens (or started from another tab) is followed to its end
-  useEffect(() => {
-    if (hub.site.alert_test?.state === "running") void test.run(settled);
-  }, []);
-
-  /** Sends a test with what the form holds now, saved or not; nothing is saved by it. */
-  const sendTest = () => {
-    if (test.phase === "busy") return;
-    save.reset();
-    const channels: AlertChannels = {};
-    const put = (k: keyof AlertChannels, v: string) => { if (v.trim()) channels[k] = v.trim(); };
-    put("telegram_bot_token", tgToken);
-    put("telegram_chat_id", tgChat);
-    put("webhook_url", whUrl);
-    put("webhook_secret", whSecret);
-    void test.run(async () => {
-      try {
-        await api.testAlert(channels);
-      } catch (e) {
-        // Another test is already running: wait for that one
-        if (!(e instanceof ApiError && e.code === "test_running")) throw e;
+  const runTest = async (channels?: AlertChannels) => {
+    const controller = new AbortController();
+    const { signal } = controller;
+    poll.current = controller;
+    const timeout = window.setTimeout(() => controller.abort(new Error("test_timeout")), TEST_WAIT_MS);
+    try {
+      if (channels) await api.testAlert(channels, signal);
+      for (;;) {
+        const state = await api.getState(signal);
+        if (!state.is_admin) throw new Error("auth_required");
+        const res = state.site.alert_test;
+        if (res?.state === "ok") { void onRefresh(); return; }
+        if (res?.state === "error") throw new Error(res.error || "test_no_result");
+        if (res?.state !== "running") throw new Error("test_no_result");
+        await new Promise<void>((resolve, reject) => {
+          const abort = () => { clearTimeout(timer); reject(signal.reason); };
+          const timer = window.setTimeout(() => {
+            signal.removeEventListener("abort", abort);
+            resolve();
+          }, TEST_POLL_MS);
+          signal.addEventListener("abort", abort, { once: true });
+        });
       }
-      await settled();
-    });
+    } finally {
+      clearTimeout(timeout);
+      poll.current = null;
+    }
   };
 
-  const offlineNum = parseIntRange(offline, 0, 86400);
-  const trafficNum = parseIntRange(trafficPct, 0, 100);
-  const expiryNum = parseIntRange(expiryDays, 0, 365);
+  useEffect(() => {
+    if (hub.site.alert_test?.state === "running") void test.run(() => runTest());
+    return () => poll.current?.abort();
+  }, []);
 
-  const site = hub.site;
+  const channelValues = (): AlertChannels => ({
+    telegram_chat_id: tgChat.trim(),
+    webhook_url: whUrl.trim(),
+    ...(tgToken.trim() && { telegram_bot_token: tgToken.trim() }),
+    ...(whSecret.trim() && { webhook_secret: whSecret.trim() })
+  });
+
+  const sendTest = () => {
+    if (test.phase === "busy" || save.phase === "busy") return;
+    save.reset();
+    void test.run(() => runTest(channelValues()));
+  };
+
+  const parsed = parseAlertNumbers(numbers);
+  const site = baseline;
   const dirty = tgToken.trim() !== "" || whSecret.trim() !== ""
     || tgChat.trim() !== (site.telegram_chat_id || "") || whUrl.trim() !== (site.webhook_url || "")
-    || normNum(offline) !== (site.offline_grace_sec ?? 90) || normNum(trafficPct) !== (site.traffic_warn_pct ?? 85)
-    || normNum(expiryDays) !== (site.expiry_warn_days ?? 7);
+    || !sameValues(parsed, parseAlertNumbers(alertNumbersOf(site)))
+    || REPORTS.some((k) => reports[k] !== (site[k] ?? false));
   const guard = useLeaveGuard(dirty);
 
   const saveAll = (): Promise<boolean> => {
     if (save.phase === "busy") return Promise.resolve(false);
     test.reset();
     const bad = (m: () => string) => { save.fail(m); return Promise.resolve(false); };
-    if (offlineNum === null) return bad(() => admin().alerts.errOffline);
-    if (trafficNum === null) return bad(() => admin().alerts.errTraffic);
-    if (expiryNum === null) return bad(() => admin().alerts.errExpiry);
-    const body: Record<string, unknown> = {
-      telegram_chat_id: tgChat.trim(),
-      webhook_url: whUrl.trim(),
-      offline_grace_sec: offlineNum,
-      traffic_warn_pct: trafficNum,
-      expiry_warn_days: expiryNum
-    };
-    if (tgToken.trim()) body.telegram_bot_token = tgToken.trim();
-    if (whSecret.trim()) body.webhook_secret = whSecret.trim();
-    return save.run(async () => { await api.saveSettings(body); await onRefresh(); })
-      .then((ok) => { if (ok) { setTgToken(""); setWhSecret(""); } return ok; });
+    if (parsed.offline_grace_sec === null) return bad(() => admin().alerts.errOffline);
+    if (parsed.traffic_warn_pct === null) return bad(() => admin().alerts.errTraffic);
+    if (parsed.daily_warn_gib === null) return bad(() => admin().alerts.errDailyTraffic);
+    if (parsed.expiry_warn_days === null) return bad(() => admin().alerts.errExpiry);
+    if (parsed.cpu_warn_pct === null || parsed.ram_warn_pct === null || parsed.disk_warn_pct === null) return bad(() => admin().alerts.errResource);
+    if (parsed.rx_warn_mbps === null || parsed.tx_warn_mbps === null) return bad(() => admin().alerts.errBandwidth);
+    if (parsed.resource_hold_sec === null) return bad(() => admin().alerts.errHold);
+    if (parsed.report_hour === null) return bad(() => admin().alerts.errHour);
+    if (parsed.report_utc_offset === null) return bad(() => admin().alerts.errOffset);
+    const body = { ...channelValues(), ...parsed, ...reports };
+    return save.run(async () => {
+      await api.saveSettings(body);
+      setBaseline({ ...site, ...parsed as Record<string, number>, ...reports, telegram_chat_id: tgChat.trim(), webhook_url: whUrl.trim() });
+      setTgToken("");
+      setWhSecret("");
+      await onRefresh();
+    });
   };
 
   const A = admin();
   const L = A.alerts;
+  const numberCell = (key: keyof typeof numbers, label: string, unit: string) => (
+    <Cell label={label}>
+      <div class="combo">
+        <input class="input mono" name={key} aria-label={label} inputMode={key === "report_utc_offset" ? "text" : "numeric"}
+          aria-invalid={parsed[key] === null} value={numbers[key]} onInput={val((v) => setNumbers((f) => ({ ...f, [key]: v })))} />
+        <span class="unit">{unit}</span>
+      </div>
+    </Cell>
+  );
 
   return (
     <>
@@ -785,38 +824,56 @@ function AlertsAdmin({ hub, onRefresh }: { hub: HubState; onRefresh: () => Promi
             <Field label="Webhook" w={2}><input class="input mono" spellcheck={false} value={whUrl} {...limited(setWhUrl, LIMITS.webhookUrl)} placeholder="https://" /></Field>
             <Field label="Webhook Secret" w={2}><PasswordInput class="input mono" autoComplete="off" value={whSecret} {...limited(setWhSecret, LIMITS.secret)} placeholder={hub.site.webhook_secret_set ? L.unchanged : L.optional} /></Field>
           </div>
+          {hub.site.webhook_disabled && whUrl.trim() === hub.site.webhook_url &&
+            <p class="sec-help err" role="status">{L.webhookDisabled}</p>}
+          <p class="sec-help">{L.channelHint}</p>
         </Sec>
 
         <Sec title={L.thresholds}>
-          <div class="fg n3">
-            <Cell label={L.offlineAfter}>
-              <div class="combo">
-                <input class="input mono" aria-label={L.offlineAfter} inputMode="numeric" aria-invalid={offlineNum === null} value={offline} onInput={val(setOffline)} />
-                <span class="unit">{L.sec}</span>
-              </div>
-            </Cell>
-            <Cell label={L.trafficAlert}>
-              <div class="combo">
-                <input class="input mono" aria-label={L.trafficAlert} inputMode="numeric" aria-invalid={trafficNum === null} value={trafficPct} onInput={val(setTrafficPct)} />
-                <span class="unit">%</span>
-              </div>
-            </Cell>
-            <Cell label={L.expiryAlert}>
-              <div class="combo">
-                <input class="input mono" aria-label={L.expiryAlert} inputMode="numeric" aria-invalid={expiryNum === null} value={expiryDays} onInput={val(setExpiryDays)} />
-                <span class="unit">{L.days}</span>
-              </div>
-            </Cell>
+          <div class="fg">
+            {numberCell("offline_grace_sec", L.offlineAfter, L.sec)}
+            {numberCell("traffic_warn_pct", L.trafficAlert, "%")}
+            {numberCell("daily_warn_gib", L.dailyTraffic, "GiB")}
+            {numberCell("expiry_warn_days", L.expiryAlert, L.days)}
           </div>
+          <p class="sec-help">{L.dailyTrafficHint}</p>
+        </Sec>
+
+        <Sec title={L.resources}>
+          <div class="fg resources">
+            {numberCell("cpu_warn_pct", L.cpu, "%")}
+            {numberCell("ram_warn_pct", L.ram, "%")}
+            {numberCell("disk_warn_pct", L.disk, "%")}
+            {numberCell("rx_warn_mbps", L.download, "Mbps")}
+            {numberCell("tx_warn_mbps", L.upload, "Mbps")}
+            {numberCell("resource_hold_sec", L.hold, L.sec)}
+          </div>
+          <p class="sec-help">{L.resourcesHint}</p>
+        </Sec>
+
+        <Sec title={L.reports}>
+          <div class="fg reports">
+            {REPORTS.map((k) => (
+              <Cell key={k} label={L[k]}>
+                <div class="ctl">
+                  <Switch label={L[k]} checked={reports[k]} onChange={(v) => setReports((r) => ({ ...r, [k]: v }))} />
+                </div>
+              </Cell>
+            ))}
+            {numberCell("report_hour", L.hour, ":00")}
+            {numberCell("report_utc_offset", L.offset, L.hours)}
+          </div>
+          <p class="sec-help">{L.reportsHint}</p>
         </Sec>
 
         <div class="sheet-f">
-          <ActionButton action={test} class="btn lead" done={L.sent} onClick={sendTest}>{L.sendTest}</ActionButton>
+          <ActionButton action={test} disabled={save.phase === "busy"} class="btn lead" done={L.sent} onClick={sendTest}>{L.sendTest}</ActionButton>
           <SheetNote failure={firstFailure(save, test)} held={guard.held} />
           {guard.held ? <button type="button" class="btn discard" onClick={guard.discard}>{A.discard}</button> : null}
-          <ActionButton action={save} class="btn primary" quiet={!dirty} done={A.saved} onClick={() => { void guard.saveThenLeave(saveAll); }}>{A.save}</ActionButton>
+          <ActionButton action={save} disabled={test.phase === "busy"} class="btn primary" quiet={!dirty} done={A.saved} onClick={() => { void guard.saveThenLeave(saveAll); }}>{A.save}</ActionButton>
         </div>
       </div>
+      <AlertHistory nodes={hub.nodes} testPhase={test.phase} />
     </>
   );
 }
@@ -827,7 +884,7 @@ const THEME_KEYS: SiteTheme[] = ["auto", "light", "dark"];
 
 const dlError = (code: string): string => {
   const t = admin().settings;
-  return t.dlErrors[code] ?? (/^http_\d+$/.test(code) ? `HTTP ${code.slice(5)}` : code || t.unknownReason);
+  return Object.hasOwn(t.dlErrors, code) ? t.dlErrors[code] : (/^http_\d+$/.test(code) ? `HTTP ${code.slice(5)}` : code || t.unknownReason);
 };
 
 type MmdbViewState =
@@ -867,7 +924,7 @@ function MmdbStatus({ hub, dlAction }: { hub: HubState; dlAction: Action }) {
 const CUR_PW_ID = "culse-cur-pw";
 const focusCurrent = () => document.getElementById(CUR_PW_ID)?.focus();
 
-function SettingsAdmin({ hub, wsLive, onRefresh }: { hub: HubState; wsLive: boolean; onRefresh: () => Promise<unknown> }) {
+function SettingsAdmin({ hub, wsLive, onRefresh, onPasswordChange }: Omit<AdminViewProps, "route">) {
   const site = hub.site;
   const [title, setTitle] = useState(site.title);
   const [theme, setTheme] = useState<SiteTheme>(site.theme || "auto");
@@ -880,6 +937,8 @@ function SettingsAdmin({ hub, wsLive, onRefresh }: { hub: HubState; wsLive: bool
 
   const save = useAction();
   const dl = useAction();
+  const backup = useAction();
+  const [base, setBase] = useState(site);
   const downloading = site.mmdb_dl?.state === "running";
 
   // Fallback poll while downloading an MMDB if the live WebSocket is interrupted.
@@ -889,8 +948,8 @@ function SettingsAdmin({ hub, wsLive, onRefresh }: { hub: HubState; wsLive: bool
     return () => clearInterval(t);
   }, [downloading, wsLive]);
 
-  const dirty = title.trim() !== site.title || theme !== (site.theme || "auto") || globe !== site.globe_open
-    || user.trim() !== (site.admin_username || "admin") || newPw !== "";
+  const dirty = title.trim() !== base.title || theme !== (base.theme || "auto") || globe !== base.globe_open
+    || user.trim() !== (base.admin_username || "admin") || newPw !== "";
   const guard = useLeaveGuard(dirty);
 
   const saveAll = (): Promise<boolean> => {
@@ -902,7 +961,7 @@ function SettingsAdmin({ hub, wsLive, onRefresh }: { hub: HubState; wsLive: bool
       theme,
       globe_open: globe
     };
-    if (name !== (site.admin_username || "admin")) payload.admin_username = name;
+    if (name !== (base.admin_username || "admin")) payload.admin_username = name;
     if (newPw) payload.new_password = newPw;
     // Changing the sign-in needs the current password; nothing is sent without it.
     const credential = "admin_username" in payload || "new_password" in payload;
@@ -911,6 +970,9 @@ function SettingsAdmin({ hub, wsLive, onRefresh }: { hub: HubState; wsLive: bool
     let wrong = false;
     return save.run(async () => {
       try { await api.saveSettings(payload); } catch (e) { wrong = e instanceof ApiError && e.code === "invalid_current_password"; throw e; }
+      setBase({ ...base, title: title.trim() || "culse", theme, globe_open: globe, admin_username: name });
+      setTitle(title.trim() || "culse");
+      if (newPw) onPasswordChange();
       await onRefresh();
     }).then((ok) => {
       if (ok) { setNewPw(""); setCurPw(""); setCpErr(""); }
@@ -922,7 +984,7 @@ function SettingsAdmin({ hub, wsLive, onRefresh }: { hub: HubState; wsLive: bool
   const download = () => {
     if (downloading || dl.phase === "busy") return;
     const url = mmdbUrl.trim();
-    if (!/^https?:\/\/\S+$/i.test(url)) { dl.fail(() => admin().settings.errUrl); return; }
+    if (!/^https:\/\/\S+$/i.test(url)) { dl.fail(() => admin().settings.errUrl); return; }
     void dl.run(async () => { await api.downloadMmdb(url); await onRefresh(); });
   };
 
@@ -986,7 +1048,8 @@ function SettingsAdmin({ hub, wsLive, onRefresh }: { hub: HubState; wsLive: bool
             <Cell label={t.dataDir} w={2}><output class="calc line pick">{site.data_dir || "—"}</output></Cell>
             <Cell label={t.database}><output class="calc">{fmtBytes(site.sqlite_bytes)}</output></Cell>
             <Cell>
-              <a class="btn" href="/api/admin/backup" download="culse-backup.db"><Icon name="download" size={14} />{t.backup}</a>
+              <ActionButton action={backup} done={t.backup} onClick={() => void backup.run(downloadBackup)}><Icon name="download" size={14} />{t.backup}</ActionButton>
+              {backup.phase === "failed" && <p class="note err" role="alert">{backup.message}</p>}
             </Cell>
           </div>
         </Sec>
@@ -1003,7 +1066,7 @@ function SettingsAdmin({ hub, wsLive, onRefresh }: { hub: HubState; wsLive: bool
 
 /* --------------------------------------------------------------------- root */
 
-export function AdminView({ hub, route, wsLive, onRefresh }: AdminViewProps) {
+export function AdminView({ hub, route, wsLive, onRefresh, onPasswordChange }: AdminViewProps) {
   if (route.kind === "add") return <AddFlow onRefresh={onRefresh} />;
   if (route.kind === "edit") {
     const node = hub.nodes.find((n) => n.id === route.nodeId);
@@ -1013,6 +1076,6 @@ export function AdminView({ hub, route, wsLive, onRefresh }: AdminViewProps) {
     return <EditFlow key={node.id} node={node} onRefresh={onRefresh} />;
   }
   if (route.kind === "admin" && route.tab === "alerts") return <AlertsAdmin hub={hub} onRefresh={onRefresh} />;
-  if (route.kind === "admin" && route.tab === "settings") return <SettingsAdmin hub={hub} wsLive={wsLive} onRefresh={onRefresh} />;
+  if (route.kind === "admin" && route.tab === "settings") return <SettingsAdmin hub={hub} wsLive={wsLive} onRefresh={onRefresh} onPasswordChange={onPasswordChange} />;
   return <NodesAdmin hub={hub} />;
 }

@@ -17,8 +17,13 @@ const MIME = {
 };
 
 function walk(dir, base = "") {
+  if (!fs.lstatSync(dir).isDirectory()) throw new Error("Expected a real asset directory");
   const out = [];
   for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+    // A narrow alphabet is safe in both C literals and generated comments.
+    if (!/^[A-Za-z0-9_][A-Za-z0-9_.-]*$/.test(ent.name) || !(ent.isFile() || ent.isDirectory())) {
+      throw new Error("Unexpected asset name or file type");
+    }
     const rel = base ? `${base}/${ent.name}` : ent.name;
     const full = path.join(dir, ent.name);
     if (ent.isDirectory()) out.push(...walk(full, rel));
@@ -27,7 +32,7 @@ function walk(dir, base = "") {
   return out;
 }
 
-const files = walk(distDir).sort((a, b) => a.rel.localeCompare(b.rel));
+const files = walk(distDir).sort((a, b) => a.rel < b.rel ? -1 : a.rel > b.rel ? 1 : 0);
 let totalRaw = 0;
 let totalGz = 0;
 
@@ -43,12 +48,14 @@ const entries = [];
 files.forEach((f, idx) => {
   const raw = fs.readFileSync(f.full);
   const gz = zlib.gzipSync(raw, { level: 9 });
+  gz[9] = 255; // OS unknown, identical on Windows and Linux
   totalRaw += raw.length;
   totalGz += gz.length;
 
   const sym = `k_asset_${idx}`;
   const ext = path.extname(f.rel).toLowerCase();
-  const mime = MIME[ext] || "application/octet-stream";
+  if (!Object.hasOwn(MIME, ext)) throw new Error("Unexpected asset extension " + ext);
+  const mime = MIME[ext];
   const urlPath = "/" + f.rel.replace(/\\/g, "/");
 
   lines.push(`/* ${urlPath}: raw=${raw.length}B gz=${gz.length}B */`);

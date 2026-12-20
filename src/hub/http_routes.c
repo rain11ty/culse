@@ -70,20 +70,8 @@ void hub_req_client_ip(const hub_conn_t *c, const culse_http_req_t *req, char *o
     }
 }
 
-/*
- * Same as hub_req_client_ip, for Bearer-authenticated agent endpoints (/ws/agent and /api/agent/ip):
- * also checks CF-Connecting-IP when behind a loopback proxy so agents behind Cloudflare report
- * their true egress IP even when the local proxy did not rewrite X-Real-IP from Cloudflare ranges.
- */
+/* The trusted proxy normalizes the address. Do not trust a raw forwarding header from a CDN. */
 void hub_req_agent_ip(const hub_conn_t *c, const culse_http_req_t *req, char *out, size_t cap) {
-    if (hub_peer_is_loopback(c->peer_ip)) {
-        const char *v = NULL;
-        size_t vl = 0;
-        if (culse_http_header_get(req->headers, req->num_headers, "CF-Connecting-IP", &v, &vl) &&
-            parse_ip_slice(v, vl, out, cap)) {
-            return;
-        }
-    }
     hub_req_client_ip(c, req, out, cap);
 }
 
@@ -100,74 +88,27 @@ static bool req_is_https(const hub_conn_t *c, const culse_http_req_t *req) {
            tolower((unsigned char)v[4]) == 's';
 }
 
-/* Splits "host[:port]" / "[v6]:port"; port 0 when none is given. False for a malformed authority. */
-static bool split_authority(const char *a, size_t len, const char **host, size_t *host_len, uint32_t *port) {
-    *port = 0U;
-    size_t hl = len;
-    if (len > 0U && a[0] == '[') {
-        const char *rb = memchr(a, ']', len);
-        if (rb == NULL) return false;
-        hl = (size_t)(rb - a) + 1U;
-    } else {
-        const char *colon = NULL;
-        for (size_t i = 0; i < len; i++) {
-            if (a[i] == ':') colon = a + i;
-        }
-        if (colon != NULL) hl = (size_t)(colon - a);
-    }
-    if (hl == 0U) return false;
-    if (hl < len) {
-        if (a[hl] != ':' || hl + 1U == len || len - hl - 1U > 5U) return false;
-        uint32_t p = 0U;
-        for (size_t i = hl + 1U; i < len; i++) {
-            if (!isdigit((unsigned char)a[i])) return false;
-            p = p * 10U + (uint32_t)(a[i] - '0');
-        }
-        if (p == 0U || p > 65535U) return false;
-        *port = p;
-    }
-    *host = a;
-    *host_len = hl;
-    return true;
-}
-
-/*
- * A browser names the page that sent a request in Origin. A state-changing request or a live
- * socket opened by a page from another site is refused: Origin must name the host this request was
- * sent to. When Host carries no port (a proxy that forwards only the name, like nginx's $host),
- * only the names are compared; otherwise the ports must match too, Origin's default port counting
- * when it names none. No Origin at all is not a browser page (curl, scripts): allowed.
- */
-static bool req_origin_ok(const culse_http_req_t *req) {
+/* Browser Origin must match the proxy-normalized scheme, host and effective port. */
+static bool req_origin_ok(const hub_conn_t *c, const culse_http_req_t *req) {
     const char *o = NULL, *h = NULL;
     size_t ol = 0, hl = 0;
     if (!culse_http_header_get(req->headers, req->num_headers, "Origin", &o, &ol)) return true;
     if (!culse_http_header_get(req->headers, req->num_headers, "Host", &h, &hl)) return false;
-    while (ol > 0U && (o[ol - 1U] == ' ' || o[ol - 1U] == '\t')) ol--;
-    while (hl > 0U && (h[hl - 1U] == ' ' || h[hl - 1U] == '\t')) hl--;
+    const char *prefix = req_is_https(c, req) ? "https://" : "http://";
+    size_t plen = strlen(prefix);
+    if (ol <= plen || !culse_ieq_slice(o, plen, prefix)) return false;
 
-    uint32_t def_port;
-    size_t skip;
-    if (ol > 7U && culse_ieq_slice(o, 7U, "http://")) {
-        def_port = 80U; skip = 7U;
-    } else if (ol > 8U && culse_ieq_slice(o, 8U, "https://")) {
-        def_port = 443U; skip = 8U;
-    } else {
-        return false; /* "null", or a scheme no page of ours is served from */
-    }
-    const char *oh, *hh;
-    size_t ohl, hhl;
-    uint32_t op, hp;
-    if (!split_authority(o + skip, ol - skip, &oh, &ohl, &op) ||
-        !split_authority(h, hl, &hh, &hhl, &hp)) {
-        return false;
-    }
-    if (ohl != hhl) return false;
-    for (size_t i = 0; i < ohl; i++) {
-        if (tolower((unsigned char)oh[i]) != tolower((unsigned char)hh[i])) return false;
-    }
-    if (hp == 0U) return true;
-    return (op != 0U ? op : def_port) == hp;
+    char origin[192], host[192];
+    if (ol >= sizeof(origin) || hl + plen >= sizeof(host)) return false;
+    memcpy(origin, o, ol);
+    origin[ol] = '\0';
+    memcpy(host, prefix, plen);
+    memcpy(host + plen, h, hl);
+    host[plen + hl] = '\0';
+    if (strpbrk(origin + plen, "/?") || strpbrk(host + plen, "/?")) return false;
+    culse_url_t a, b;
+    return culse_url_parse(origin, &a) == CULSE_OK && culse_url_parse(host, &b) == CULSE_OK &&
+           a.port == b.port && culse_ieq_slice(a.host, strlen(a.host), b.host);
 }
 
 static bool extract_query_param(const char *query, const char *key, char *out, size_t cap) {
@@ -194,7 +135,9 @@ bool hub_req_is_admin(culse_hub_t *hub, const culse_http_req_t *req) {
     if (!culse_http_cookie_get(req->headers, req->num_headers, "culse_sid", sid, sizeof(sid))) {
         return false;
     }
-    return culse_auth_verify_session(&hub->auth, sid);
+    bool verified = culse_auth_verify_session(&hub->auth, sid);
+    culse_wipe(sid, sizeof(sid));
+    return verified;
 }
 
 /*
@@ -224,12 +167,39 @@ static bool json_depth_within_limit(const char *body, size_t len, unsigned max_d
     return true;
 }
 
+/* The raw depth check below also bounds this walk. Validate decoded keys and
+ * strings before passing any part of the document to NUL-terminated C APIs. */
+static bool json_values_valid(yyjson_val *v) {
+    if (yyjson_is_str(v)) return strlen(yyjson_get_str(v)) == yyjson_get_len(v);
+    size_t idx, max;
+    yyjson_val *key, *item;
+    if (yyjson_is_obj(v)) {
+        if (yyjson_obj_size(v) > 128U) return false;
+        yyjson_obj_foreach(v, idx, max, key, item) {
+            if (strlen(yyjson_get_str(key)) != yyjson_get_len(key) ||
+                yyjson_obj_get(v, yyjson_get_str(key)) != item ||
+                !json_values_valid(item)) return false;
+        }
+    } else if (yyjson_is_arr(v)) {
+        yyjson_arr_foreach(v, idx, max, item) {
+            if (!json_values_valid(item)) return false;
+        }
+    }
+    return true;
+}
+
 yyjson_doc *hub_read_json(const char *body, size_t body_len) {
     if (body == NULL || body_len == 0U || body_len > CULSE_MAX_JSON_BYTES) return NULL;
     if (!json_depth_within_limit(body, body_len, CULSE_MAX_JSON_DEPTH)) return NULL;
     /* JSON text is UTF-8; checked here as well so no flag of the parser can let a broken string in */
     if (!culse_utf8_valid(body, body_len)) return NULL;
-    return yyjson_read(body, body_len, 0);
+    yyjson_doc *doc = yyjson_read(body, body_len, 0);
+    if (!doc) return NULL;
+    if (!json_values_valid(yyjson_doc_get_root(doc))) {
+        yyjson_doc_free(doc);
+        return NULL;
+    }
+    return doc;
 }
 
 /*
@@ -312,6 +282,8 @@ static void route_history(culse_hub_t *hub, hub_conn_t *c, const hub_http_ctx_t 
             hub_send_json(hub, c, 400, "Bad Request", NULL, "{\"error\":\"bad_range\"}");
         } else if (err == CULSE_ERR_AUTH) {
             hub_send_json(hub, c, 404, "Not Found", NULL, "{\"error\":\"not_found\"}");
+        } else if (err == CULSE_ERR_IO) {
+            hub_send_json(hub, c, 503, "Service Unavailable", NULL, "{\"error\":\"history_unavailable\"}");
         } else {
             hub_send_json(hub, c, 500, "Internal Server Error", NULL, "{\"error\":\"oom\"}");
         }
@@ -348,6 +320,10 @@ static void route_login(culse_hub_t *hub, hub_conn_t *c, const hub_http_ctx_t *x
         hub_send_json(hub, c, 429, "Too Many Requests", NULL, "{\"error\":\"rate_limited\"}");
         return;
     }
+    if (err != CULSE_OK && err != CULSE_ERR_AUTH) {
+        hub_send_json(hub, c, 503, "Service Unavailable", NULL, "{\"error\":\"auth_unavailable\"}");
+        return;
+    }
     if (err != CULSE_OK) {
         hub_send_json(hub, c, 401, "Unauthorized", NULL, "{\"error\":\"invalid_credentials\"}");
         return;
@@ -355,10 +331,11 @@ static void route_login(culse_hub_t *hub, hub_conn_t *c, const hub_http_ctx_t *x
     char cookie_hdr[224];
     const char *sec = req_is_https(c, req) ? "; Secure" : "";
     (void)snprintf(cookie_hdr, sizeof(cookie_hdr),
-                   "Set-Cookie: culse_sid=%s; HttpOnly; SameSite=Strict%s; Path=/; Max-Age=86400\r\n",
+                   "Cache-Control: no-store\r\nSet-Cookie: culse_sid=%s; HttpOnly; SameSite=Strict%s; Path=/; Max-Age=86400\r\n",
                    sid, sec);
     culse_wipe(sid, sizeof(sid));
     hub_send_json(hub, c, 200, "OK", cookie_hdr, "{\"ok\":true}");
+    culse_wipe(cookie_hdr, sizeof(cookie_hdr));
 }
 
 static void route_logout(culse_hub_t *hub, hub_conn_t *c, const hub_http_ctx_t *x) {
@@ -367,12 +344,14 @@ static void route_logout(culse_hub_t *hub, hub_conn_t *c, const hub_http_ctx_t *
     if (culse_http_cookie_get(req->headers, req->num_headers, "culse_sid", sid, sizeof(sid))) {
         culse_auth_logout(&hub->auth, sid);
     }
+    culse_wipe(sid, sizeof(sid));
     char cookie_hdr[160];
     const char *sec = req_is_https(c, req) ? "; Secure" : "";
     (void)snprintf(cookie_hdr, sizeof(cookie_hdr),
-                   "Set-Cookie: culse_sid=; HttpOnly; SameSite=Strict%s; Path=/; Max-Age=0\r\n",
+                   "Cache-Control: no-store\r\nSet-Cookie: culse_sid=; HttpOnly; SameSite=Strict%s; Path=/; Max-Age=0\r\n",
                    sec);
     hub_send_json(hub, c, 200, "OK", cookie_hdr, "{\"ok\":true}");
+    culse_wipe(cookie_hdr, sizeof(cookie_hdr));
 }
 
 /* Upgrades to WebSocket: the session code lives in server.c */
@@ -424,6 +403,7 @@ static const route_t k_routes[] = {
     { "POST",   "/api/admin/settings",       NULL,        MATCH_EXACT,     ACCESS_ADMIN, hub_admin_settings },
     { "POST",   "/api/admin/geoip/download", NULL,        MATCH_EXACT,     ACCESS_ADMIN, hub_admin_geoip_download },
     { "POST",   "/api/admin/pings",          NULL,        MATCH_EXACT,     ACCESS_ADMIN, hub_admin_pings },
+    { "GET",    "/api/admin/alerts/history", NULL,        MATCH_EXACT,     ACCESS_ADMIN, hub_admin_alert_history },
     { "POST",   "/api/admin/alerts/test",    NULL,        MATCH_EXACT,     ACCESS_ADMIN, hub_admin_alert_test },
     { "GET",    "/api/admin/backup",         NULL,        MATCH_EXACT,     ACCESS_ADMIN, hub_admin_backup },
 };
@@ -461,8 +441,8 @@ static void route_static(culse_hub_t *hub, hub_conn_t *c, const culse_http_req_t
             bool hashed = (strncmp(asset->path, "/assets/", 8U) == 0);
             const char *extra = asset->gzipped
                 ? (hashed
-                    ? "Content-Encoding: gzip\r\nCache-Control: public, max-age=31536000, immutable\r\n"
-                    : "Content-Encoding: gzip\r\nCache-Control: no-cache\r\n")
+                    ? "Content-Encoding: gzip\r\nVary: Accept-Encoding\r\nCache-Control: public, max-age=31536000, immutable\r\n"
+                    : "Content-Encoding: gzip\r\nVary: Accept-Encoding\r\nCache-Control: no-cache\r\n")
                 : "Cache-Control: no-cache\r\n";
             hub_send_http(hub, c, 200, "OK", asset->content_type, extra, asset->data, asset->len);
             return;
@@ -481,7 +461,7 @@ void hub_http_dispatch(culse_hub_t *hub, hub_conn_t *c, const culse_http_req_t *
     }
     /* Cross-site guard: agents (/ws/agent) are not browsers and are not asked */
     if (((!is_get && strncmp(req->path, "/api/", 5U) == 0) ||
-         (is_get && strcmp(req->path, "/ws/live") == 0)) && !req_origin_ok(req)) {
+         (is_get && strcmp(req->path, "/ws/live") == 0)) && !req_origin_ok(c, req)) {
         hub_send_json(hub, c, 403, "Forbidden", NULL, "{\"error\":\"bad_origin\"}");
         return;
     }
@@ -492,6 +472,7 @@ void hub_http_dispatch(culse_hub_t *hub, hub_conn_t *c, const culse_http_req_t *
         const route_t *r = &k_routes[i];
         if (r->access != ACCESS_ANY && !role_known) {
             x.is_admin = hub_req_is_admin(hub, req);
+            c->is_admin = x.is_admin;
             role_known = true;
         }
         if (!route_matches(r, req)) continue;

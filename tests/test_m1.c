@@ -88,6 +88,25 @@ static void test_wire_roundtrip_and_fuzz(void) {
     assert(m_out.zram_orig_bytes == m_in.zram_orig_bytes);
     assert(m_out.zram_compr_bytes == m_in.zram_compr_bytes);
     assert(m_out.iface_hash == 0xdeadbeefcafebabeULL);
+    assert(len == 164U && hdr.flags == 0U);
+    assert(!m_out.has_disk_io && !m_out.has_processes && m_out.procs == 114U);
+
+    /* A new Agent can report PIDs even before a disk differential sample is available. */
+    m_in.has_processes = true;
+    assert(culse_wire_encode_metrics(100U, &m_in, buf, sizeof(buf), &len) == CULSE_OK);
+    assert(len == 164U && culse_wire_decode_metrics(buf, len, NULL, &m_out) == CULSE_OK);
+    assert(m_out.has_processes && m_out.procs == 114U && !m_out.has_disk_io);
+    m_in.has_disk_io = true;
+    m_in.disk_read_bps = 1ULL << 33U;
+    m_in.disk_write_bps = 9182U;
+    assert(culse_wire_encode_metrics(101U, &m_in, buf, sizeof(buf), &len) == CULSE_OK);
+    assert(len == 180U && culse_wire_decode_metrics(buf, len, NULL, &m_out) == CULSE_OK);
+    assert(m_out.has_processes && m_out.has_disk_io);
+    assert(m_out.disk_read_bps == m_in.disk_read_bps && m_out.disk_write_bps == m_in.disk_write_bps);
+    assert(culse_wire_decode_metrics(buf, len - 16U, NULL, &m_out) == CULSE_ERR_PROTO);
+    assert(culse_wire_decode_metrics(buf, len - 1U, NULL, &m_out) == CULSE_ERR_PROTO);
+    buf[3] |= 0x80U;
+    assert(culse_wire_decode_metrics(buf, len, NULL, &m_out) == CULSE_ERR_PROTO);
 
     /* Reject out-of-range cpu_permille */
     m_in.cpu_permille = 1001U;
@@ -247,8 +266,19 @@ static void test_http_and_url(void) {
     culse_http_resp_t resp;
     assert(culse_http_parse_response(resp_raw, strlen(resp_raw), &resp) == 0);
     assert(resp.status_code == 101);
+    const char split[] = "HTTP/1.1 101 Switching Protocols\r\nConnection: keep-alive\r\n"
+                         "connection: foo, Upgrade\r\n\r\n";
+    assert(culse_http_parse_response(split, strlen(split), &resp) == CULSE_HTTP_OK);
+    assert(culse_http_connection_upgrade(resp.headers, resp.num_headers));
+    char extra[2048] = "HTTP/1.1 204 No Content\r\n";
+    for (unsigned i = 0; i < 48U; i++) strcat(extra, "Set-Cookie: ok=1\r\n");
+    strcat(extra, "\r\n");
+    assert(culse_http_parse_response(extra, strlen(extra), &resp) == CULSE_HTTP_OK);
+    assert(resp.status_code == 204 && resp.num_headers == 48U);
 
     culse_url_t u;
+    assert(culse_url_parse("ws://monitor_hub:8080/ws/agent", &u) == CULSE_OK);
+    assert(!culse_public_host(u.host));
     assert(culse_url_parse("wss://hub.example.com/ws/agent", &u) == CULSE_OK);
     assert(u.is_tls && u.port == 443 && strcmp(u.host, "hub.example.com") == 0 && strcmp(u.path, "/ws/agent") == 0);
 
@@ -256,6 +286,34 @@ static void test_http_and_url(void) {
     assert(!u.is_tls && u.port == 8080 && strcmp(u.host, "::1") == 0);
 
     assert(culse_url_parse("ftp://bad.example.com/", &u) == CULSE_ERR_INVAL);
+    const char *invalid_urls[] = {
+        "https://user@host/", "https://[host]/", "https://host:+80/", "https://host:80x/",
+        "https://host/a b", "https://host/a\r\n", "https://host\\path/", "https://-bad.test/"
+    };
+    for (size_t i = 0; i < sizeof(invalid_urls) / sizeof(invalid_urls[0]); i++)
+        assert(culse_url_parse(invalid_urls[i], &u) != CULSE_OK);
+    assert(!culse_https_endpoint("127.0.0.1", true));
+    assert(!culse_https_endpoint("::ffff:127.0.0.1", true));
+    assert(!culse_https_endpoint("example.com", false));
+    assert(culse_https_endpoint("example.com", true));
+    assert(culse_ping_host("64:ff9b::808:808"));
+    assert(!culse_public_host("64:ff9b::808:808"));
+    assert(!culse_ping_host("64:ff9b::a00:1"));
+    struct sockaddr_in6 mapped = { .sin6_family = AF_INET6 };
+    struct addrinfo ai = { .ai_family = AF_INET6, .ai_addr = (struct sockaddr *)&mapped,
+                           .ai_addrlen = sizeof(mapped) };
+    assert(inet_pton(AF_INET6, "64:ff9b::808:808", &mapped.sin6_addr) == 1);
+    assert(culse_ping_address(&ai) && !culse_public_address(&ai));
+    assert(inet_pton(AF_INET6, "64:ff9b::7f00:1", &mapped.sin6_addr) == 1 && !culse_ping_address(&ai));
+    const char *bad_heads[] = {
+        "HTTP/1.1 2000\r\n\r\n", "HTTP/1.1 099 BAD\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Length: 1\r\ncontent-length: 1\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n"
+    };
+    for (size_t i = 0; i < sizeof(bad_heads) / sizeof(bad_heads[0]); i++) {
+        culse_http_resp_t parsed;
+        assert(culse_http_parse_response(bad_heads[i], strlen(bad_heads[i]), &parsed) == CULSE_HTTP_ERR);
+    }
 
     /* Host header formatting (default port elided, non-default appended, IPv6 bracketed) */
     char hbuf[160];
@@ -505,7 +563,7 @@ static void test_structured_fuzz_http_ws_url(void) {
             culse_http_resp_t rs;
             if (culse_http_parse_response(exact, len, &rs) == CULSE_HTTP_OK) {
                 resp_ok++;
-                assert(rs.head_len <= len && rs.num_headers <= CULSE_HTTP_MAX_HEADERS);
+                assert(rs.head_len <= len && rs.num_headers <= CULSE_HTTP_MAX_RESPONSE_HEADERS);
             }
         } else {
             culse_url_t u;
@@ -567,9 +625,16 @@ static void test_config_install_keys_only(void) {
     assert(strcmp(cfg.site_title, "culse") == 0 && cfg.theme == CULSE_THEME_AUTO && cfg.globe_default_open);
     assert(cfg.mmdb_url[0] == '\0' && cfg.webhook_url[0] == '\0' && cfg.telegram_chat_id[0] == '\0');
     assert(cfg.offline_grace_sec == 90U && cfg.traffic_warn_pct == 85U && cfg.expiry_warn_days == 7U);
+    assert(cfg.rules.daily_warn_gib == 0U);
+    assert(culse_notify_rule_set(&cfg.rules, "daily_warn_gib", 1000000));
+    assert(!culse_notify_rule_set(&cfg.rules, "daily_warn_gib", 1000001));
+    assert(!culse_notify_rule_set(&cfg.rules, "daily_warn_gib", -1));
+    assert(cfg.rules.daily_warn_gib == 1000000U);
+    assert(culse_notify_rule_set(&cfg.rules, "daily_warn_gib", 0));
+    assert(cfg.rules.daily_warn_gib == 0U);
 
     char path[128];
-    (void)snprintf(path, sizeof(path), "/tmp/culse_cfg_%ld.ini", (long)getpid());
+    (void)snprintf(path, sizeof(path), "./culse_cfg_%ld.ini", (long)getpid());
     size_t ignored = 99U;
 
     /* The file as the installer writes it */
@@ -587,10 +652,23 @@ static void test_config_install_keys_only(void) {
 
     /* A bad port keeps the default; a missing file and a broken section header are told apart */
     write_text(path, "[hub]\nlisten_port = 70000\n");
-    assert(culse_config_load(path, &cfg, NULL) == CULSE_OK && cfg.listen_port == 28080U);
+    assert(culse_config_load(path, &cfg, NULL) == CULSE_ERR_PROTO && cfg.listen_port == 28080U);
+    write_text(path, "[hub]\nlisten_port=80oops\n");
+    assert(culse_config_load(path, &cfg, NULL) == CULSE_ERR_PROTO);
+    write_text(path, "[hub]\nlisten_port=9000\nlisten_port=9001\n");
+    assert(culse_config_load(path, &cfg, NULL) == CULSE_ERR_PROTO);
+    write_text(path, "[hub]\nlisten_addr=bad\001name\n");
+    assert(culse_config_load(path, &cfg, NULL) == CULSE_ERR_PROTO);
+    write_text(path, "[hub]\nsecrets_file=/srv/name\177.ini\n");
+    assert(culse_config_load(path, &cfg, NULL) == CULSE_ERR_PROTO);
+    char oversized[2500];
+    memset(oversized, 'x', sizeof(oversized));
+    oversized[sizeof(oversized) - 1U] = '\0';
+    write_text(path, oversized);
+    assert(culse_config_load(path, &cfg, NULL) == CULSE_ERR_PROTO);
     write_text(path, "[hub\nlisten_port = 9000\n");
     assert(culse_config_load(path, &cfg, &ignored) == CULSE_ERR_PROTO);
-    assert(culse_config_load("/tmp/culse_cfg_does_not_exist.ini", &cfg, &ignored) == CULSE_ERR_IO && ignored == 0U);
+    assert(culse_config_load("./culse_cfg_does_not_exist.ini", &cfg, &ignored) == CULSE_ERR_IO && ignored == 0U);
     assert(cfg.listen_port == 28080U);
     assert(culse_config_load(NULL, &cfg, &ignored) == CULSE_ERR_INVAL && ignored == 0U);
 
@@ -810,7 +888,10 @@ static void test_tcp_ws_wire_loopback(void) {
     assert(!culse_ymd_days_until("", "2026-03-01", &d));
 }
 
+#include "test_tmp.h"
+
 int main(void) {
+    test_root_enter();
     test_wire_roundtrip_and_fuzz();
     test_ws_rfc6455();
     test_http_and_url();

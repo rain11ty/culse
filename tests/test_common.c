@@ -59,6 +59,9 @@ static void test_token_hash_and_argon2id(void) {
     assert(culse_password_verify("wrong-password", 14, encoded, &valid) == CULSE_OK);
     assert(valid == false);
 
+    assert(strlen(encoded) + 1U < sizeof(encoded));
+    strcat(encoded, "x");
+    assert(culse_password_verify("x", 1, encoded, &valid) == CULSE_ERR_PROTO);
     assert(culse_password_verify("x", 1, "not-a-valid-hash", &valid) == CULSE_ERR_PROTO);
     assert(valid == false);
 }

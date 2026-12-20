@@ -85,18 +85,13 @@ static void probe_public_ipv4(const culse_url_t *u, const char *token, char out[
         if (culse_http_parse_response((const char *)rbuf, rlen, &resp) == CULSE_HTTP_OK &&
             resp.status_code == 200) {
             const char *body = (const char *)rbuf + resp.head_len;
-            const char *p = strstr(body, "\"ip\":\"");
-            if (p != NULL) {
-                p += 6;
-                const char *q = strchr(p, '"');
-                if (q != NULL && (size_t)(q - p) > 0U && (size_t)(q - p) < 16U) {
-                    char cand[16];
-                    memcpy(cand, p, (size_t)(q - p));
-                    cand[q - p] = '\0';
-                    if (culse_ipv4_str_is_public(cand)) {
-                        memcpy(out, cand, (size_t)(q - p) + 1U);
-                    }
-                }
+            size_t len = rlen - resp.head_len;
+            /* This endpoint returns exactly one string and no other fields. */
+            if (len > 9U && len <= 24U && !memcmp(body, "{\"ip\":\"", 7U) &&
+                !memcmp(body + len - 2U, "\"}", 2U) && !memchr(body, 0, len)) {
+                char cand[16] = "";
+                memcpy(cand, body + 7U, len - 9U);
+                if (culse_ipv4_str_is_public(cand)) culse_strlcpy(out, 16U, cand);
             }
         }
     }
@@ -131,7 +126,7 @@ static culse_err_t send_ws_frame(culse_conn_t *conn, uint8_t opcode,
 }
 
 static culse_err_t ws_handshake(culse_conn_t *conn, const culse_url_t *u, const char *token,
-                                uint8_t *extra_buf, size_t extra_cap, size_t *extra_len) {
+                                uint8_t *extra_buf, size_t extra_cap, size_t *extra_len, bool *metrics_io) {
     char ckey[CULSE_WS_KEY_B64_LEN + 1U];
     char expected_accept[CULSE_WS_ACCEPT_B64_LEN + 1U];
     culse_err_t err = culse_ws_make_client_key(ckey, sizeof(ckey));
@@ -194,6 +189,12 @@ static culse_err_t ws_handshake(culse_conn_t *conn, const culse_url_t *u, const 
         return CULSE_ERR_PROTO;
     }
 
+    const char *upgrade;
+    size_t ulen;
+    if (!culse_http_header_get(resp.headers, resp.num_headers, "Upgrade", &upgrade, &ulen) ||
+        !culse_ieq_slice(upgrade, ulen, "websocket") ||
+        !culse_http_connection_upgrade(resp.headers, resp.num_headers)) return CULSE_ERR_PROTO;
+
     const char *acc = NULL;
     size_t acc_len = 0;
     if (!culse_http_header_get(resp.headers, resp.num_headers, "Sec-WebSocket-Accept", &acc, &acc_len) ||
@@ -203,6 +204,11 @@ static culse_err_t ws_handshake(culse_conn_t *conn, const culse_url_t *u, const 
         return CULSE_ERR_PROTO;
     }
 
+    const char *feature = NULL;
+    size_t feature_len = 0;
+    *metrics_io = culse_http_header_get(resp.headers, resp.num_headers, CULSE_METRICS_HEADER, &feature, &feature_len)
+                  && feature_len == sizeof(CULSE_METRICS_IO_V1) - 1U
+                  && memcmp(feature, CULSE_METRICS_IO_V1, feature_len) == 0;
     size_t rem = rlen - resp.head_len;
     if (rem > extra_cap) return CULSE_ERR_LIMIT;
     if (rem > 0U) {
@@ -271,14 +277,14 @@ static culse_err_t handle_hub_binary(const uint8_t *payload, size_t len,
 
 culse_err_t culse_agent_run_session(const culse_agent_opts_t *opts,
                                     volatile sig_atomic_t *stop_flag) {
-    if (opts == NULL || opts->hub_url == NULL || opts->token == NULL || opts->token[0] == '\0') {
+    if (opts == NULL || opts->hub_url == NULL || !culse_agent_token_valid(opts->token)) {
         return CULSE_ERR_INVAL;
     }
 
     culse_url_t url;
     culse_err_t err = culse_url_parse(opts->hub_url, &url);
     if (err != CULSE_OK) {
-        CULSE_LOGE("agent", "invalid hub URL: %s", opts->hub_url);
+        CULSE_LOGE("agent", "invalid hub URL");
         return err;
     }
     if (strcmp(url.scheme, "ws") != 0 && strcmp(url.scheme, "wss") != 0) {
@@ -308,7 +314,8 @@ culse_err_t culse_agent_run_session(const culse_agent_opts_t *opts,
     }
     size_t rxlen = 0;
 
-    err = ws_handshake(conn, &url, opts->token, rxbuf, rxcap, &rxlen);
+    bool metrics_io = false;
+    err = ws_handshake(conn, &url, opts->token, rxbuf, rxcap, &rxlen, &metrics_io);
     if (err != CULSE_OK) {
         free(rxbuf);
         culse_conn_close(conn);
@@ -320,6 +327,7 @@ culse_err_t culse_agent_run_session(const culse_agent_opts_t *opts,
 
     culse_collector_t collector;
     culse_collector_init(&collector);
+    collector.legacy_metrics = !metrics_io;
     culse_tcping_sched_t tcping_fallback;
     culse_tcping_init(&tcping_fallback);
     culse_tcping_worker_t tcping_w;
@@ -329,7 +337,7 @@ culse_err_t culse_agent_run_session(const culse_agent_opts_t *opts,
     uint8_t wbuf[2048];
     size_t wlen = 0;
 
-    /* Prime CPU/Net differential baselines, then send HELLO */
+    /* Prime CPU/network/disk differential baselines, then send HELLO */
     culse_msg_metrics_t warmup;
     (void)culse_collect_metrics(&collector, &warmup);
 
@@ -490,6 +498,12 @@ static void sleep_interruptible_ms(uint32_t ms, volatile sig_atomic_t *stop_flag
         };
         (void)nanosleep(&ts, NULL);
     }
+}
+
+bool culse_agent_token_valid(const char *token) {
+    if (!token || !*token) return false;
+    size_t n = strspn(token, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~+/=");
+    return n < 128U && token[n] == '\0';
 }
 
 bool culse_agent_url_is_cleartext_remote(const char *hub_url) {

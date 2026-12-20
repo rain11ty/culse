@@ -21,19 +21,18 @@
   - `culse.ini` — 仅含 4 个安装期启动项（`listen_addr`、`listen_port`、`sqlite_path`、`secrets_file`），启动时只读一次，绝不回写。
   - `secrets.ini`（`0600`）— 管理员用户名、Argon2id 密码哈希、Telegram Bot Token 与 Webhook Secret，永不入库。
   - `culse.db`（`0600`，SQLite WAL）— 站点设置、节点（含 Token 的 BLAKE2b 哈希）、TCPing 目标、366 天三层历史（`1m/7d`、`10m/30d`、`1h/366d`）、跨重启三模式计费流量账本（`both` / `outbound` / `max`）与累计总流量，支持流式 `VACUUM INTO` 热备份。
-- **服务端访客/管理员白名单投影**：字段裁剪均在 `culse-hub` 服务端完成（HTTP 与 `/ws/live` 一致）。访客可见公开节点的实时指标、账单概览与 `1h`–`1y` 图表；隐藏节点、IP 地址、内核/Agent 版本、私有备注、分方向计数、告警渠道与后台路由直接省略。
-- **零外部运行时依赖的界面与地区识别**：内置 Preact + TypeScript 界面，提供简体中文与英文（默认跟随浏览器，可在页头切换），支持浅色 / 深色 / 跟随系统、可收起 Canvas 点阵地球、实时迷你折线、TCPing 条带、按需加载 `uPlot` 图表及全路由后台（`/login`、`/admin/*`）。节点地区仅来自本地 `<data_dir>/geoip.mmdb`，不请求外部 GeoIP API。
+- **访客与管理员可见范围**由 Hub 在 HTTP 和 `/ws/live` 两端统一控制。访客可见公开节点的地区、公开备注、硬件规格、实时指标（含可用的进程数和磁盘读写速率）及 `1h`–`1y` 图表。公开账单字段包括正数价格及币种、到期日、付费周期、流量重置日、额度、计费方式、计费用量，以及**本周期和累计的上行、下行分项流量**。隐藏节点、节点 IP、内核和 Agent 版本、私有备注、通知渠道设置及告警历史仅管理员可见。已保存的密钥不回传。
+- **零外部运行时依赖的界面与地区识别**：内置 Preact + TypeScript 界面，提供简体中文与英文（默认跟随浏览器，可在页头切换），支持浅色 / 深色 / 跟随系统、可收起 Canvas 点阵地球、实时迷你折线、TCPing 条带、按需加载的 Canvas 图表及全路由后台（`/login`、`/admin/*`）。节点地区仅来自本地 `<data_dir>/geoip.mmdb`，不请求外部 GeoIP API。
 - **告警与账单续期**：支持 Telegram Bot 与 Webhook（`X-Culse-Secret`）出站告警，覆盖离线宽限、周期流量比例及到期提醒（`expiry_warn_days`）；在线续费节点到期后自动按周期顺延。
 
 ## 快速安装
 
-[packaging/install.sh](packaging/install.sh) 为纯 POSIX `sh` 脚本（无 `bash` 依赖），自动创建非特权 `culse` 用户，拉取 GitHub Releases 时自动校验 `SHA256SUMS`，并自动识别 **Debian/Ubuntu（`systemd`）** 与 **Alpine（`OpenRC`）**。
+从已核对的本地仓库运行 [安装脚本](packaging/install.sh)。安装器自动识别 systemd 和 OpenRC，并为 Hub 和 Agent 分别创建非特权账号。以下示例使用本地扩展版二进制文件，先按下方说明构建。
 
 ### 1. 安装 Hub
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/DejavuMoe/culse/master/packaging/install.sh \
-  | sudo sh -s -- --role hub
+sudo sh packaging/install.sh --role hub --binary dist/culse-hub
 ```
 
 `culse-hub` 默认仅监听 `127.0.0.1:28080`（可通过 `--listen <addr:port>` 修改），建议配合 Nginx 或 Caddy 反代终结 TLS/WSS（示例见 [packaging/reverse-proxy/](packaging/reverse-proxy/)）。在本地回环反代后部署时，Hub 取 `X-Forwarded-For` 的最后一跳（反代必须覆盖该头，示例已如此配置）做按客户端 IP 限流，并在检测到 `X-Forwarded-Proto: https` 时为会话 Cookie 附加 `Secure` 属性。
@@ -48,21 +47,18 @@ journalctl -u culse-hub | grep 'initial admin login'
 grep 'initial admin login' /var/log/culse-hub.log
 ```
 
-访问 `/login` 登录后，在 **节点** 页面添加节点即可获得包含一次性 Token 的 Agent 安装命令。
+通过 `/login` 登录，在「节点」页添加节点，分别复制安装命令和一次性令牌。
 
 ### 2. 安装 Agent
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/DejavuMoe/culse/master/packaging/install.sh \
-  | sudo sh -s -- \
-    --role agent \
-    --hub wss://probe.example.com/ws/agent \
-    --token culse_tk_...
+sudo sh packaging/install.sh --role agent --binary dist/culse-agent \
+  --hub wss://probe.example.com/ws/agent --token-prompt
 ```
 
-如需把脚本与二进制固定到同一版本，请从对应 tag 获取脚本并传入相同的 tag：`curl -fsSL https://raw.githubusercontent.com/DejavuMoe/culse/v0.2.0/packaging/install.sh | sudo sh -s -- --version v0.2.0 ...`。无法下载或校验 `SHA256SUMS` 时安装会中止。
+也可以使用权限为 0600 的 `--token-file`，或从标准输入读取 `--token-stdin`。避免把令牌写进命令行。Agent 的新配置保存在 `/etc/culse-agent/`。省略 `--binary` 时默认下载上游 v0.2.0，并使用脚本内固定的 SHA-256 核对，其他版本需提供可信的 `--sha256`。官方二进制不含本地扩展。
 
-如需直接安装本地编译产物，可追加 `--binary dist/culse-hub` 或 `--binary dist/culse-agent`。
+使用 SSH 隧道时，可在构建前端前设置 `VITE_PUBLIC_HUB=probe.example.com`，或在安装页填写 Agent 可访问的域名和可选端口。不要填管理机的回环地址。反代需允许下载 `/assets/` 中的安装脚本。默认选择「本地扩展版」，先把已核验、架构匹配的程序放在目标机的 `./culse-agent`。选择「上游版」时，安装脚本会下载其固定版本并核对摘要。
 
 ## 配置与运维说明
 
@@ -75,7 +71,7 @@ curl -fsSL https://raw.githubusercontent.com/DejavuMoe/culse/master/packaging/in
 listen_addr = 127.0.0.1
 listen_port = 28080
 sqlite_path = /var/lib/culse/culse.db
-secrets_file = /etc/culse/secrets.ini
+secrets_file = /etc/culse/private/secrets.ini
 ```
 
 其余配置（站点标题、配色、地球默认状态、节点与排序、账单、流量校正、TCPing 目标、告警渠道与阈值等）均在后台管理并同步事务写入 SQLite（配置写入启用 `synchronous=FULL`）。
@@ -83,11 +79,33 @@ secrets_file = /etc/culse/secrets.ini
 - 在后台删除节点会通过单事务一并清理其 Token 哈希、流量账本及所有指标/延迟历史。
 - `GET /api/admin/backup` 流式导出 `VACUUM INTO` 一致性备份，包含配置、节点 Token 哈希与历史数据（不含管理员密码及告警密钥）。
 
+### 本地扩展 · 实时监控、告警与流量报表
+
+这是基于 v0.2.0 的本地改动。升级前请备份 SQLite 数据库、配置文件和独立的密钥文件。首次启动新版 Hub 会将数据库升级到版本 7。回退时需同时恢复旧程序和与之匹配的升级前数据库。已使用版本 6 数据库的部署只需更新 Hub 即可启用下列看板与告警历史功能。
+
+升级前还需检查以下设置。
+
+- 密钥文件应为服务账号可读的普通文件，建议权限 `0600`。带有组权限或其他用户权限的文件会阻止启动。
+- 参照 [Nginx 示例](packaging/reverse-proxy/nginx.conf.example)，保留 `Host $http_host` 的显式端口。Hub 只信任来自回环地址的转发协议。最后一层反代应覆盖 `X-Forwarded-Proto` 并传入单个实际外部协议值。多层代理不要把协议拼成列表。SSH 本地直连时使用浏览器地址栏对应的 HTTP 地址和端口。
+- 旧版 HTTP 和内网地址 Webhook 不能继续投递。请更换为公网 HTTPS 并重新填写密钥，或清空旧目标。其他告警规则仍可单独保存。
+- 若 Agent 未提供启动标识，CPU 等指标继续写入历史，流量增量暂按零记录。调整月重置日会保留当前用量，从新的下一个重置日开始重新计费。
+
+- **数据时效** 连续 6 秒未收到时间推进的有效快照时提示延迟，15 秒后尝试重连。标签页隐藏满 5 分钟暂停实时连接，回到前台重新拉取状态和近期历史。已连接但尚未上报指标的节点显示「等待采样」。样本达到 10 秒时显示「数据过期」，旧速率不计入实时汇总。两种情况均不会单独触发离线告警。
+- **筛选与额度** 离线、周期流量预警和临近到期可叠加地区和搜索条件。临期包含已过期及按浏览器本地日期计算的未来 14 天。按未取整的流量使用比例或到期日排序时，未设额度或日期的节点排在后面。节点详情用套餐额度扣除计费用量，再按距离下次每月 UTC 00:00 重置的实际剩余天数折算每日可用额度。最后不足一天只显示剩余量和重置时间。未设额度不显示预算。此估算独立于每日流量提醒。
+- **恢复通知和告警历史** 离线超过宽限期后，Hub 分渠道记录投递结果。只有收到离线通知 HTTP 2xx 回执、目标未变的渠道，才会在 Agent 重新握手并上报有效指标后收到恢复通知。已确认的离线状态跨重启保留。管理员可在「告警」页查看最近 30 天内最多 500 条事件，按渠道显示结果和 HTTP 错误码。「已发送」表示渠道已接受请求，重启时仍未得到结果的记录标为「结果未知」。历史从升级后开始，不保存令牌、目标地址或正文。
+- **仅通过 SSH 管理** 构建前端时设置 `VITE_ADMIN_LOOPBACK_ONLY=1`，只在 `localhost`、`127.0.0.1` 和 `[::1]` 显示登录入口与管理页面。Hub 监听回环地址，在反代中仅放行公开路由，通过 SSH 本地端口转发访问后台。前端开关本身不能保护管理接口。
+
+- **资源告警** 在后台「告警」页设置。CPU、内存和磁盘占用率可设为 1–100%，上下行速率各可设为 1–1,000,000 Mbps。填 0 关闭对应项目，初始全部关闭。所有节点共用阈值，每个节点、每项指标分别计时。持续达到阈值后通知一次，持续低于阈值后通知恢复。两次判断使用同一时长，默认 300 秒。断线或超过 10 秒没有样本会中断计时，重启 Hub 会清空资源告警状态。
+- **每日流量提醒** 按节点合计当日上传和下载，每分钟核对。超过阈值才提醒，每台每天按渠道去重。阈值为 1–1,000,000 GiB，填 0 关闭。按报表时区的午夜重置，独立于速率告警、账单周期和定时报表开关。
+- **流量日报、周报、月报** 可分别启用，默认关闭。发送时间默认 UTC+8 的 09:00，可调整整点和固定时区。日报统计昨天，周一统计上周一至周日，每月 1 日统计上月。Hub 每分钟检查一次，错过整点可在当天补发。每 20 个节点分一页，包含所有节点（含隐藏节点）的名称、上下行流量、采到数据的小时数和全站合计。通知发给配置的 Telegram 和 Webhook 渠道，请选用可信接收方。
+- **统计口径** 从升级后开始按小时保存网卡字节增量，保留 40 天。收到新样本时归入所在小时，跨重启、网卡变化或计数回退时重新建立基准。套餐重置与手工校正不会改动报表。无记录显示「无数据」，首次报表可能只覆盖部分时段。报表和日流量告警按渠道记录待发送进度，收到 HTTP 2xx 才确认，短暂失败会重试。若对方已接收但确认未写入，可能重复发送。更换通知目标时重新填写密钥，清空目标并保存会解除绑定。Webhook 和地理库下载只允许公网 HTTPS。
+- **节点详情** 增加实时进程数与磁盘读写速率。按 Agent 可见的 /proc 数字目录统计进程，磁盘统计 /sys/block 下的底层整盘，跳过分区、堆叠设备、loop、ram 和 zram。容器中可见的设备可能属于宿主机。反代需要透传 WebSocket 101 响应头 `X-Culse-Metrics: io-v1`。旧端、缺少权限或无有效基准时，对应指标显示为「—」。
+
 ### 添加 TCPing 延迟监测点
 
-Agent 通过独立后台线程执行 TCPing 探测（最多 **8** 个目标，探测间隔不少于 **5 秒**）。
+Agent 通过独立后台线程执行 TCPing 探测（最多 **8** 个目标，仅限公网地址，间隔 **5 至 3600 秒**）。 支持标准 NAT64 前缀 `64:ff9b::/96`，嵌入的 IPv4 仍须通过公网地址校验。仅 TCPing 使用此规则。
 
-1. 登录后台并进入 **告警 → TCPing 目标**（`/admin/alerts`）。
+1. 登录后台并进入 **设置 → TCPing 目标**（`/admin/settings`）。
 2. 填写 **名称**、**主机**、**端口** 与 **间隔**，点击 **添加**。
 3. 保存后 Hub 会自动通过 `PING_CONFIG` 下发至全部在线 Agent，无需重启 Agent。
 

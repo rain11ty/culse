@@ -484,7 +484,7 @@ function runCChecks() {
         errors.push(`third_party/README.md: missing SHA-256 entry for ${name}`);
         continue;
       }
-      const actual = crypto.createHash("sha256").update(fs.readFileSync(path.join(ROOT, rel))).digest("hex").toUpperCase();
+      const actual = crypto.createHash("sha256").update(readRel(rel).replace(/\r\n/g, "\n")).digest("hex").toUpperCase();
       if (actual !== m[1].toUpperCase()) {
         errors.push(`${rel}: SHA-256 mismatch (expected ${m[1].toUpperCase()}, got ${actual})`);
       }

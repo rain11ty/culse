@@ -2,7 +2,9 @@ import { defineMessages } from "./index";
 
 /** The public board: summary strip, region atlas, node cards and the node list. */
 export const board = defineMessages({
-  sort: { rank: "默认排序", cpu: "按 CPU", ram: "按 RAM", traffic: "按流量", uptime: "按运行时间" },
+  sort: { rank: "默认排序", cpu: "按 CPU", ram: "按 RAM", traffic: "按流量", uptime: "按运行时间", quota: "按流量使用率", expiry: "按到期时间" },
+  filterLabel: "按状态筛选",
+  filter: { all: "全部", offline: "离线", warning: "流量预警", expiring: "临近到期" },
   sortLabel: "排序",
   viewLabel: "视图",
   viewCards: "卡片",
@@ -30,7 +32,9 @@ export const board = defineMessages({
   searchLabel: "搜索节点",
   none: "没有符合条件的节点"
 }, {
-  sort: { rank: "Default order", cpu: "By CPU", ram: "By RAM", traffic: "By traffic", uptime: "By uptime" },
+  sort: { rank: "Default order", cpu: "By CPU", ram: "By RAM", traffic: "By traffic", uptime: "By uptime", quota: "By quota used", expiry: "By expiry" },
+  filterLabel: "Filter by status",
+  filter: { all: "All", offline: "Offline", warning: "Traffic alert", expiring: "Due soon" },
   sortLabel: "Sort",
   viewLabel: "View",
   viewCards: "Cards",

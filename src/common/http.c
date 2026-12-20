@@ -1,5 +1,6 @@
 #include "culse/http.h"
 
+#include <arpa/inet.h>
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -46,8 +47,26 @@ bool culse_http_format_host(const char *host, uint16_t port, bool is_tls, char *
     return true;
 }
 
+static bool valid_field_char(unsigned char ch) {
+    return isalnum(ch) || (ch != 0 && strchr("!#$%&'*+-.^_\x60|~", ch) != NULL);
+}
+
+static bool duplicate_field(const culse_http_hdr_t *hdrs, size_t count, const char *name, size_t len) {
+    static const char *const once[] = {
+        "Host", "Origin", "Content-Length", "Transfer-Encoding", "Authorization", "Cookie",
+        "Upgrade", "Sec-WebSocket-Key", "Sec-WebSocket-Version", "Sec-WebSocket-Accept",
+        "X-Forwarded-Proto", "X-Real-IP", "CF-Connecting-IP", "Location"
+    };
+    for (size_t i = 0; i < sizeof(once) / sizeof(once[0]); i++) {
+        if (culse_ieq_slice(name, len, once[i])) {
+            return culse_http_header_get(hdrs, count, once[i], NULL, NULL);
+        }
+    }
+    return false;
+}
+
 static int parse_headers(const char *p, const char *end,
-                         culse_http_hdr_t *hdrs, size_t *out_count) {
+                         culse_http_hdr_t *hdrs, size_t cap, size_t *out_count) {
     size_t count = 0;
     while (p < end) {
         const char *eol = memchr(p, '\n', (size_t)(end - p));
@@ -58,7 +77,7 @@ static int parse_headers(const char *p, const char *end,
         if (line_end == p) {
             break; /* empty line terminates headers */
         }
-        if (count >= CULSE_HTTP_MAX_HEADERS) {
+        if (count >= cap) {
             return -1;
         }
         const char *colon = memchr(p, ':', (size_t)(line_end - p));
@@ -67,7 +86,11 @@ static int parse_headers(const char *p, const char *end,
         }
         /* Reject whitespace inside header name */
         for (const char *c = p; c < colon; c++) {
-            if (*c <= ' ' || *c >= 0x7f) return -1;
+            if (!valid_field_char((unsigned char)*c)) return -1;
+        }
+        if (duplicate_field(hdrs, count, p, (size_t)(colon - p))) return -1;
+        for (const char *c = colon + 1; c < line_end; c++) {
+            if (((unsigned char)*c < 0x20U && *c != '\t') || *c == 0x7f) return -1;
         }
         const char *val = colon + 1;
         while (val < line_end && (*val == ' ' || *val == '\t')) val++;
@@ -81,6 +104,8 @@ static int parse_headers(const char *p, const char *end,
         count++;
         p = eol + 1;
     }
+    if (culse_http_header_get(hdrs, count, "Content-Length", NULL, NULL) &&
+        culse_http_header_get(hdrs, count, "Transfer-Encoding", NULL, NULL)) return -1;
     *out_count = count;
     return 0;
 }
@@ -105,6 +130,9 @@ culse_http_parse_status_t culse_http_parse_request(const char *buf, size_t len, 
     if (sp1 == NULL || sp1 == buf) return CULSE_HTTP_ERR;
     size_t mlen = (size_t)(sp1 - buf);
     if (mlen >= sizeof(out->method)) return CULSE_HTTP_ERR;
+    for (size_t i = 0; i < mlen; i++) {
+        if (!valid_field_char((unsigned char)buf[i])) return CULSE_HTTP_ERR;
+    }
     memcpy(out->method, buf, mlen);
     out->method[mlen] = '\0';
 
@@ -112,6 +140,9 @@ culse_http_parse_status_t culse_http_parse_request(const char *buf, size_t len, 
     const char *sp2 = memchr(target, ' ', (size_t)(line_end - target));
     if (sp2 == NULL || sp2 == target) return CULSE_HTTP_ERR;
     size_t tlen = (size_t)(sp2 - target);
+    for (size_t i = 0; i < tlen; i++) {
+        if ((unsigned char)target[i] <= ' ' || target[i] == 0x7f) return CULSE_HTTP_ERR;
+    }
 
     const char *qmark = memchr(target, '?', tlen);
     size_t plen = qmark ? (size_t)(qmark - target) : tlen;
@@ -133,7 +164,7 @@ culse_http_parse_status_t culse_http_parse_request(const char *buf, size_t len, 
         return CULSE_HTTP_ERR;
     }
 
-    if (parse_headers(eol + 1, head_end, out->headers, &out->num_headers) != 0) {
+    if (parse_headers(eol + 1, head_end, out->headers, CULSE_HTTP_MAX_HEADERS, &out->num_headers) != 0) {
         return CULSE_HTTP_ERR;
     }
     return CULSE_HTTP_OK;
@@ -162,9 +193,13 @@ culse_http_parse_status_t culse_http_parse_response(const char *buf, size_t len,
         !isdigit((unsigned char)buf[11])) {
         return CULSE_HTTP_ERR;
     }
+    if (buf[9] < '1' || buf[9] > '5' || (line_end > buf + 12 && buf[12] != ' ')) return CULSE_HTTP_ERR;
+    for (const char *c = buf + 12; c < line_end; c++) {
+        if (((unsigned char)*c < 0x20U && *c != '\t') || *c == 0x7f) return CULSE_HTTP_ERR;
+    }
     out->status_code = (buf[9] - '0') * 100 + (buf[10] - '0') * 10 + (buf[11] - '0');
 
-    if (parse_headers(eol + 1, head_end, out->headers, &out->num_headers) != 0) {
+    if (parse_headers(eol + 1, head_end, out->headers, CULSE_HTTP_MAX_RESPONSE_HEADERS, &out->num_headers) != 0) {
         return CULSE_HTTP_ERR;
     }
     return CULSE_HTTP_OK;
@@ -183,10 +218,32 @@ bool culse_http_header_get(const culse_http_hdr_t *hdrs, size_t count,
     return false;
 }
 
+static bool connection_upgrade(const char *value, size_t len) {
+    for (size_t pos = 0; pos < len;) {
+        size_t start = pos;
+        while (pos < len && value[pos] != ',') pos++;
+        size_t end = pos;
+        while (start < end && (value[start] == ' ' || value[start] == '\t')) start++;
+        while (end > start && (value[end - 1U] == ' ' || value[end - 1U] == '\t')) end--;
+        if (culse_ieq_slice(value + start, end - start, "Upgrade")) return true;
+        pos++;
+    }
+    return false;
+}
+
+bool culse_http_connection_upgrade(const culse_http_hdr_t *headers, size_t count) {
+    for (size_t i = 0; i < count; i++) {
+        if (culse_ieq_slice(headers[i].name, headers[i].name_len, "Connection") &&
+            connection_upgrade(headers[i].value, headers[i].value_len)) return true;
+    }
+    return false;
+}
+
 bool culse_http_bearer_token(const culse_http_hdr_t *hdrs, size_t count,
                              char *out_tok, size_t out_cap) {
     const char *val = NULL;
     size_t vlen = 0;
+    if (!out_tok || !out_cap) return false;
     if (!culse_http_header_get(hdrs, count, "Authorization", &val, &vlen)) {
         return false;
     }
@@ -235,6 +292,9 @@ culse_err_t culse_url_parse(const char *url, culse_url_t *out) {
     if (url == NULL || out == NULL) return CULSE_ERR_INVAL;
     memset(out, 0, sizeof(*out));
 
+    for (const unsigned char *s = (const unsigned char *)url; *s; s++) {
+        if (*s <= ' ' || *s >= 0x7fU || *s == '\\' || *s == '#') return CULSE_ERR_INVAL;
+    }
     const char *sep = strstr(url, "://");
     if (sep == NULL) return CULSE_ERR_INVAL;
     size_t slen = (size_t)(sep - url);
@@ -282,7 +342,25 @@ culse_err_t culse_url_parse(const char *url, culse_url_t *out) {
     memcpy(out->host, host_start, hlen);
     out->host[hlen] = '\0';
 
+    if (sep[3] == '[') {
+        struct in6_addr addr;
+        if (inet_pton(AF_INET6, out->host, &addr) != 1) return CULSE_ERR_INVAL;
+    } else {
+        size_t label = 0U;
+        for (size_t i = 0; i < hlen; i++) {
+            unsigned char ch = (unsigned char)out->host[i];
+            if (ch == '.') {
+                if (!label || out->host[i - 1U] == '-') return CULSE_ERR_INVAL;
+                label = 0;
+            } else {
+                if ((!isalnum(ch) && ch != '-' && ch != '_') || (!label && ch == '-') || ++label > 63U) return CULSE_ERR_INVAL;
+            }
+        }
+        if (out->host[hlen - 1U] == '-') return CULSE_ERR_INVAL;
+    }
+
     if (port_start != NULL) {
+        if (!isdigit((unsigned char)*port_start) || strspn(port_start, "0123456789") > 5U) return CULSE_ERR_INVAL;
         char *endptr = NULL;
         unsigned long pv = strtoul(port_start, &endptr, 10);
         if (endptr == port_start || pv == 0UL || pv > 65535UL) return CULSE_ERR_INVAL;
@@ -295,6 +373,10 @@ culse_err_t culse_url_parse(const char *url, culse_url_t *out) {
     if (*p == '\0') {
         out->path[0] = '/';
         out->path[1] = '\0';
+    } else if (*p == '?') {
+        if (strlen(p) + 1U >= sizeof(out->path)) return CULSE_ERR_LIMIT;
+        out->path[0] = '/';
+        strcpy(out->path + 1, p);
     } else if (*p == '/') {
         size_t plen = strlen(p);
         if (plen >= sizeof(out->path)) return CULSE_ERR_LIMIT;

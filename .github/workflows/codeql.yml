@@ -15,6 +15,7 @@ jobs:
   analyze:
     name: CodeQL (${{ matrix.language }})
     runs-on: ubuntu-latest
+    timeout-minutes: 35
     permissions:
       contents: read
       security-events: write
@@ -35,7 +36,8 @@ jobs:
         if: matrix.language == 'c-cpp'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gcc make pkg-config libsqlite3-dev libmaxminddb-dev
+          sudo apt-get install -y --no-install-recommends gcc make cmake pkg-config curl bzip2 libsqlite3-dev libmaxminddb-dev
+          sh scripts/ci_build_mbedtls.sh "$HOME/mbedtls"
 
       - uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
@@ -44,7 +46,10 @@ jobs:
 
       - name: Build Hub and Agent
         if: matrix.language == 'c-cpp'
-        run: make all
+        run: |
+          export PKG_CONFIG_PATH="$HOME/mbedtls/lib/pkgconfig"
+          pkg-config --modversion mbedtls
+          make HAVE_MBEDTLS=1 all
 
       - uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:

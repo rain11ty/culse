@@ -5,11 +5,11 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-User=culse
-Group=culse
-EnvironmentFile=-/etc/culse/agent.env
-ExecStart=/usr/local/bin/culse-agent --hub ${CULSE_HUB} --token-file /etc/culse/agent.token
-Restart=always
+User=culse-agent
+Group=culse-agent
+EnvironmentFile=-/etc/culse-agent/agent.env
+ExecStart=/usr/local/bin/culse-agent --hub ${CULSE_HUB} --token-file /etc/culse-agent/agent.token
+Restart=on-failure
 RestartSec=3s
 
 # Hardening (zero write paths, no inbound ports, LXC-safe)
@@ -17,6 +17,12 @@ NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+MemoryDenyWriteExecute=true
+SystemCallFilter=~@mount @reboot @module @swap @raw-io
 LockPersonality=yes
 RestrictSUIDSGID=yes
 SystemCallArchitectures=native

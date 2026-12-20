@@ -32,6 +32,12 @@ typedef struct {
     uint64_t              cached_disk_used;
     uint64_t              cached_disk_total;
 
+    bool                  legacy_metrics;
+    uint64_t              prev_io_ms;
+    uint64_t              prev_read_sectors;
+    uint64_t              prev_write_sectors;
+    uint64_t              prev_disk_hash;
+
     uint64_t              last_zram_probe_ms;
     bool                  zram_present;
     culse_cgroup_mode_t   cg_mode;
@@ -49,6 +55,9 @@ culse_err_t culse_collect_hello(culse_msg_hello_t *out);
 
 /* Populate dynamic point-in-time telemetry (for METRICS message) */
 culse_err_t culse_collect_metrics(culse_collector_t *c, culse_msg_metrics_t *out);
+
+/* Two consecutive samples of the same whole disks are needed for a rate. */
+void culse_collect_disk_io_from(culse_collector_t *c, const char *sys_block, culse_msg_metrics_t *out);
 
 /* Pure helper exposed for unit testing /sys/block/zramN/mm_stat parsing */
 bool culse_parse_zram_mm_stat(const char *line,

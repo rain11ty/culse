@@ -35,6 +35,18 @@ typedef enum {
 } culse_node_presence_t;
 
 typedef struct {
+    uint64_t since_ms;
+    uint32_t threshold;
+    bool     pending, alerted, unconfigured;
+} culse_resource_watch_t;
+
+typedef struct {
+    int64_t since, recovered;
+    uint8_t target[CULSE_HASH_BYTES];
+    bool waiting, acknowledged, dirty;
+} culse_outage_t;
+
+typedef struct {
     char                   node_id[32];
     culse_node_presence_t  presence;
     uint64_t               offline_since_ms;
@@ -52,6 +64,10 @@ typedef struct {
     uint8_t                ping_hist_count;
     culse_traffic_ledger_t ledger;
     bool                   ledger_dirty;
+    culse_resource_watch_t resources[5];  /* CPU, memory, disk, inbound, outbound */
+    uint32_t               resource_hold_sec;
+    uint64_t               last_metric_ms;
+    culse_outage_t         outages[2]; /* Telegram and Webhook are acknowledged independently */
     char                   expiry_alerted_date[16]; /* expires_at value already alerted on */
     int64_t                last_seen_utc;   /* last frame from its agent (unix s), kept across restarts; 0 = never */
     bool                   last_seen_dirty; /* newer than what the database holds */

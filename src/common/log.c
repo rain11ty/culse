@@ -25,6 +25,7 @@ void culse_log_msg(culse_log_level_t level, const char *component, const char *f
         (void)snprintf(tbuf, sizeof(tbuf), "0000-00-00T00:00:00Z");
     }
 
+    flockfile(stderr);
     fprintf(stderr, "%s [%s] [%s] ", tbuf, level_tag(level), component ? component : "culse");
 
     va_list ap;
@@ -33,4 +34,5 @@ void culse_log_msg(culse_log_level_t level, const char *component, const char *f
     va_end(ap);
 
     fputc('\n', stderr);
+    funlockfile(stderr);
 }

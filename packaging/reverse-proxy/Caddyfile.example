@@ -5,7 +5,13 @@
 # pass on what the client sent. Keep both header_up lines. If another CDN or proxy sits in front
 # of this one, do not simply trust its header: the hub would then rate-limit that proxy's address.
 probe.example.com {
+    header Strict-Transport-Security "max-age=31536000"
+    request_body {
+        max_size 65536
+    }
     reverse_proxy 127.0.0.1:28080 {
+        header_up -CF-Connecting-IP
+        header_up -Forwarded
         header_up X-Forwarded-For {remote_host}
         header_up X-Real-IP {remote_host}
     }

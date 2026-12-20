@@ -20,6 +20,10 @@ import { Select, useLazyChunk, useThumb } from "./components/ui";
 const PROJECT_URL = "https://github.com/DejavuMoe/culse";
 /** Remembered so a signed-in reload paints the admin header straight away instead of growing it later. */
 const ADMIN_HINT = "culse.admin";
+// The SSH-only build suppresses guest sign-in outside the forwarded address.
+// Access control remains the responsibility of the hub and its reverse proxy.
+const adminEntry = import.meta.env.VITE_ADMIN_LOOPBACK_ONLY !== "1"
+  || ["localhost", "127.0.0.1", "[::1]"].includes(location.hostname);
 /** A dropped live socket is only worth mentioning once it has stayed down this long. */
 const LAG_MS = 2500;
 
@@ -36,7 +40,7 @@ type HubBoot =
   | { kind: "booting"; adminHint: boolean; failed: boolean }
   | { kind: "ready"; hub: HubState };
 
-type ConnPhase = "connecting" | "live" | "reconnecting" | "lagging";
+type ConnPhase = "connecting" | "live" | "reconnecting" | "lagging" | "delayed" | "paused";
 
 function Nav({ route }: { route: Route }) {
   const box = useRef<HTMLElement>(null);
@@ -81,12 +85,14 @@ export function App() {
   const path = hrefOf(route);
   const [boot, setBoot] = useState<HubBoot>(() => ({
     kind: "booting",
-    adminHint: storageGet(ADMIN_HINT) === "1",
+    adminHint: adminEntry && storageGet(ADMIN_HINT) === "1",
     failed: false
   }));
   const [conn, setConn] = useState<ConnPhase>("connecting");
   const [session, setSession] = useState(0);
   const [signingOut, setSigningOut] = useState(false);
+  const [signOutError, setSignOutError] = useState(false);
+  const [passwordChanged, setPasswordChanged] = useState(false);
   const [pref, setPref] = useState<ThemePref>(loadPref);
   const [sysLight, setSysLight] = useState(systemPrefersLight);
   const [langPref, setLangPref] = useState<LangPref>(loadLangPref);
@@ -147,6 +153,12 @@ export function App() {
     }
   }, [accept]);
 
+  useEffect(() => {
+    const expired = () => { setSession((n) => n + 1); };
+    window.addEventListener("culse:expired", expired);
+    return () => window.removeEventListener("culse:expired", expired);
+  }, []);
+
   // The live socket carries whatever the session cookie allowed when it opened, so signing in or out replaces it.
   useEffect(() => {
     if (skipNextFetch.current) {
@@ -156,10 +168,11 @@ export function App() {
     }
     const onWsStatus = (st: LiveSocketStatus) => {
       if (st === "open") setConn("live");
+      else if (st === "delayed" || st === "paused") setConn(st);
       else if (st === "connecting") setConn((c) => (c === "lagging" ? "lagging" : "connecting"));
       else setConn((c) => (c === "lagging" ? "lagging" : "reconnecting"));
     };
-    const disconnect = connectLiveStream(accept, onWsStatus);
+    const disconnect = connectLiveStream(accept, onWsStatus, () => void refresh());
     return () => {
       disconnect();
       fetchAc.current?.abort();
@@ -167,7 +180,7 @@ export function App() {
   }, [session, accept, refresh]);
 
   useEffect(() => {
-    if (conn === "live" || conn === "lagging") return;
+    if (conn !== "connecting" && conn !== "reconnecting") return;
     const t = window.setTimeout(() => setConn("lagging"), LAG_MS);
     return () => clearTimeout(t);
   }, [conn]);
@@ -199,12 +212,12 @@ export function App() {
   }, []);
 
   const hub = boot.kind === "ready" ? boot.hub : null;
-  const isAdmin = boot.kind === "ready" ? boot.hub.is_admin : boot.adminHint;
+  const isAdmin = adminEntry && (boot.kind === "ready" ? boot.hub.is_admin : boot.adminHint);
   const adminRoute = route.kind === "admin" || route.kind === "edit" || route.kind === "add";
 
-  const [adminChunk, retryAdmin] = useLazyChunk(!!hub?.is_admin && adminRoute, loadAdmin);
+  const [adminChunk, retryAdmin] = useLazyChunk(adminEntry && !!hub?.is_admin && adminRoute, loadAdmin);
   const [detailChunk, retryDetail] = useLazyChunk(!!hub && route.kind === "detail", loadDetail);
-  const [loginChunk, retryLogin] = useLazyChunk(!!hub && route.kind === "login" && !hub.is_admin, loadLogin);
+  const [loginChunk, retryLogin] = useLazyChunk(adminEntry && !!hub && route.kind === "login" && !hub.is_admin, loadLogin);
 
   // The tab names the node on its detail page, the site everywhere else
   const siteTitle = hub?.site.title || "";
@@ -221,6 +234,10 @@ export function App() {
 
   useEffect(() => {
     if (!hub) return;
+    if (!adminEntry && (adminRoute || route.kind === "login")) {
+      navigate("/", true);
+      return;
+    }
     if (hub.is_admin) storageSet(ADMIN_HINT, "1");
     else storageDel(ADMIN_HINT);
     if (adminRoute && !hub.is_admin) navigate("/login", true);
@@ -255,6 +272,8 @@ export function App() {
 
   const signIn = async (username: string, password: string) => {
     await api.login(username, password);
+    setPasswordChanged(false);
+    setSignOutError(false);
     const gen = ++reqGen.current;
     fetchAc.current?.abort();
     const st = await api.getState();
@@ -270,7 +289,8 @@ export function App() {
     if (holdLeave(() => void signOut())) return;
     setSigningOut(true);
     try {
-      await api.logout().catch(() => {});
+      setSignOutError(false);
+      await api.logout();
       resetTrail(trail);
       const gen = ++reqGen.current;
       fetchAc.current?.abort();
@@ -281,12 +301,14 @@ export function App() {
       }
       setSession((n) => n + 1);
       navigate("/");
+    } catch {
+      setSignOutError(true);
     } finally {
       setSigningOut(false);
     }
   };
 
-  const lagging = conn === "lagging";
+  const lagging = conn === "lagging" || conn === "delayed";
 
   const chunkFail = (msg: string, retry: () => void) => (
     <div class="empty">
@@ -303,11 +325,11 @@ export function App() {
         ? <detailChunk.mod.DetailView hub={hub} theme={theme} trail={trail} nodeId={route.nodeId} />
         : detailChunk.kind === "failed" ? chunkFail(t.chunkDetail, retryDetail) : <div class="ph" />;
     } else if (route.kind === "login") {
-      page = hub.is_admin ? <div class="ph" />
+      page = !adminEntry || hub.is_admin ? <div class="ph" />
         : loginChunk.kind === "ready" ? <loginChunk.mod.LoginView onSignIn={signIn} />
         : loginChunk.kind === "failed" ? chunkFail(t.chunkLogin, retryLogin) : <div class="ph" />;
-    } else if (!hub.is_admin) page = <div class="ph" />;
-    else if (adminChunk.kind === "ready") page = <adminChunk.mod.AdminView hub={hub} route={route} wsLive={conn === "live"} onRefresh={refresh} />;
+    } else if (!isAdmin) page = <div class="ph" />;
+    else if (adminChunk.kind === "ready") page = <adminChunk.mod.AdminView hub={hub} route={route} wsLive={conn === "live"} onRefresh={refresh} onPasswordChange={() => setPasswordChanged(true)} />;
     else if (adminChunk.kind === "failed") page = chunkFail(t.chunkAdmin, retryAdmin);
     else page = <div class="ph" />;
   }
@@ -316,7 +338,7 @@ export function App() {
     <div class="wrap">
       <header class="hd">
         <a class="brand" href="/" onClick={follow}>
-          <Logo live={!lagging} />
+          <Logo live={conn === "live"} />
           <span class="brand-t">{hub?.site.title || "culse"}</span>
         </a>
 
@@ -328,15 +350,21 @@ export function App() {
           <LangMenu pref={langPref} onPick={pickLang} />
           {isAdmin ? (
             <button type="button" class="btn ghost" disabled={signingOut} onClick={signOut}><Icon name="logout" size={15} />{t.signOut}</button>
-          ) : (
+          ) : adminEntry ? (
             <a class="btn ghost" href="/login" aria-current={route.kind === "login" ? "page" : undefined} onClick={follow}>
               <Icon name="login" size={15} />{t.signIn}
             </a>
-          )}
+          ) : null}
         </div>
       </header>
 
       <main>
+        {lagging && hub && <div class="data-delay" role="status">
+          <i />{conn === "delayed" ? t.delayed : t.lagging}
+          <time>{t.lastUpdate(new Date(hub.server_ts * 1000).toLocaleTimeString(curLang, { hour12: false }))}</time>
+        </div>}
+        {signOutError && isAdmin && <p role="alert" class="note err">{t.signOutError}</p>}
+        {passwordChanged && route.kind === "login" && <p role="status" class="note">{t.passwordChanged}</p>}
         {boot.kind === "ready" ? (
           <div class="pg" key={path}>{page}</div>
         ) : (
@@ -357,9 +385,9 @@ export function App() {
           <a href={PROJECT_URL} target="_blank" rel="noreferrer"><Logo size={14} /><span>culse</span></a>
           {adminRoute && hub?.is_admin && hub.version ? <span>v{hub.version}</span> : null}
         </span>
-        <span class="lag" role="status" aria-live="polite">
-          {lagging ? <><i />{t.lagging}</> : null}
-        </span>
+        {hub && conn === "live" && <span class="last-update">
+          {t.lastUpdate(new Date(hub.server_ts * 1000).toLocaleTimeString(curLang, { hour12: false }))}
+        </span>}
       </footer>
     </div>
   );

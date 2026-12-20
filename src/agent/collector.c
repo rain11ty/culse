@@ -87,7 +87,7 @@ static void collect_os_release(char *family, size_t fcap, char *full, size_t ful
         while (len > 0U && (line[len - 1U] == '\n' || line[len - 1U] == '\r')) {
             line[--len] = '\0';
         }
-        const char *val = NULL;
+        char *val = NULL;
         char *dst = NULL;
         size_t cap = 0;
         if (strncmp(line, "ID=", 3U) == 0) {
@@ -102,9 +102,8 @@ static void collect_os_release(char *family, size_t fcap, char *full, size_t ful
             val++;
             vlen -= 2U;
         }
-        if (vlen >= cap) vlen = cap - 1U;
-        memcpy(dst, val, vlen);
-        dst[vlen] = '\0';
+        val[vlen] = '\0';
+        culse_strlcpy_clean(dst, cap, val);
     }
     fclose(fp);
 
@@ -165,6 +164,13 @@ static void detect_virt(char *out, size_t cap) {
     culse_strlcpy(out, cap, "Bare");
 }
 
+static uint64_t per_thousand(uint64_t amount, uint64_t period) {
+    if (!period) return 0U;
+    if (amount <= UINT64_MAX / 1000U) return amount * 1000U / period;
+    long double value = (long double)amount * 1000.0L / (long double)period;
+    return value >= (long double)UINT64_MAX ? UINT64_MAX : (uint64_t)value;
+}
+
 static uint32_t detect_cpu_quota_milli(uint16_t host_cores) {
     char buf[128];
     /* cgroup v2: "max 100000" or "200000 100000" */
@@ -172,7 +178,7 @@ static uint32_t detect_cpu_quota_milli(uint16_t host_cores) {
         if (strncmp(buf, "max", 3U) != 0) {
             unsigned long long quota = 0, period = 0;
             if (sscanf(buf, "%llu %llu", &quota, &period) == 2 && quota > 0ULL && period > 0ULL) {
-                uint64_t milli = (uint64_t)((quota * 1000ULL) / period);
+                uint64_t milli = per_thousand(quota, period);
                 if (milli > 0ULL && milli < (uint64_t)host_cores * 1000ULL) {
                     return (uint32_t)milli;
                 }
@@ -185,7 +191,7 @@ static uint32_t detect_cpu_quota_milli(uint16_t host_cores) {
     if (read_first_line("/sys/fs/cgroup/cpu/cpu.cfs_quota_us", buf, sizeof(buf))) {
         q = strtoll(buf, NULL, 10);
         if (q > 0 && read_u64_file("/sys/fs/cgroup/cpu/cpu.cfs_period_us", &p) && p > 0ULL) {
-            uint64_t milli = ((uint64_t)q * 1000ULL) / p;
+            uint64_t milli = per_thousand((uint64_t)q, p);
             if (milli > 0ULL && milli < (uint64_t)host_cores * 1000ULL) {
                 return (uint32_t)milli;
             }
@@ -196,12 +202,13 @@ static uint32_t detect_cpu_quota_milli(uint16_t host_cores) {
 
 static void collect_zram(uint64_t *orig_out, uint64_t *compr_out,
                          uint64_t *mem_out, uint64_t *total_out,
-                         uint64_t *zram_swap_used_out) {
+                         uint64_t *zram_swap_used_out, uint64_t *zram_swap_total_out) {
     *orig_out = 0;
     *compr_out = 0;
     *mem_out = 0;
     *total_out = 0;
     *zram_swap_used_out = 0;
+    *zram_swap_total_out = 0;
 
     DIR *dir = opendir("/sys/block");
     bool saw_mm_stat = false;
@@ -244,6 +251,7 @@ static void collect_zram(uint64_t *orig_out, uint64_t *compr_out,
                 unsigned long long size_kb = 0, used_kb = 0;
                 if (sscanf(line, "%127s %31s %llu %llu", dev, type, &size_kb, &used_kb) == 4) {
                     if (strncmp(dev, "/dev/zram", 9U) == 0) {
+                        *zram_swap_total_out += (uint64_t)size_kb * 1024ULL;
                         *zram_swap_used_out += (uint64_t)used_kb * 1024ULL;
                         if (!saw_mm_stat) {
                             *orig_out += (uint64_t)used_kb * 1024ULL;
@@ -353,24 +361,30 @@ static bool is_ignored_fstype(const char *fs) {
     return strncmp(fs, "fuse.", 5U) == 0;
 }
 
+static bool mount_under(const char *path, const char *root) {
+    size_t n = strlen(root);
+    return !strncmp(path, root, n) && (!path[n] || path[n] == '/');
+}
+
 static void collect_disk(uint64_t *used_out, uint64_t *total_out) {
     *used_out = 0;
     *total_out = 0;
 
-    dev_t seen_devs[64];
-    size_t seen_cnt = 0;
+    dev_t *seen_devs = NULL;
+    size_t seen_cnt = 0, seen_cap = 0;
 
     FILE *fp = fopen("/proc/mounts", "r");
     if (fp != NULL) {
-        char line[512];
-        while (fgets(line, sizeof(line), fp) != NULL) {
-            char dev[128], mnt[256], fstype[64];
-            if (sscanf(line, "%127s %255s %63s", dev, mnt, fstype) != 3) continue;
-            if (is_ignored_fstype(fstype)) continue;
-            if (strncmp(mnt, "/proc", 5U) == 0 || strncmp(mnt, "/sys", 4U) == 0 ||
-                strncmp(mnt, "/dev", 4U) == 0 || strncmp(mnt, "/run", 4U) == 0) {
-                continue;
-            }
+        char *line = NULL;
+        size_t cap = 0U;
+        while (getline(&line, &cap, fp) >= 0) {
+            char *save = NULL;
+            if (!strtok_r(line, " \t", &save)) continue;
+            char *mnt = strtok_r(NULL, " \t", &save);
+            char *fstype = strtok_r(NULL, " \t", &save);
+            if (!mnt || !fstype || is_ignored_fstype(fstype)) continue;
+            if (mount_under(mnt, "/proc") || mount_under(mnt, "/sys") ||
+                mount_under(mnt, "/dev") || mount_under(mnt, "/run")) continue;
             struct stat st;
             if (stat(mnt, &st) != 0) continue;
             bool dup = false;
@@ -378,11 +392,17 @@ static void collect_disk(uint64_t *used_out, uint64_t *total_out) {
                 if (seen_devs[i] == st.st_dev) { dup = true; break; }
             }
             if (dup) continue;
-            if (seen_cnt < sizeof(seen_devs) / sizeof(seen_devs[0])) {
-                seen_devs[seen_cnt++] = st.st_dev;
+            if (seen_cnt == seen_cap) {
+                size_t next = seen_cap ? 2U * seen_cap : 32U;
+                if (next <= seen_cap || next > SIZE_MAX / sizeof(*seen_devs)) break;
+                dev_t *grown = realloc(seen_devs, next * sizeof(*grown));
+                if (!grown) break;
+                seen_devs = grown;
+                seen_cap = next;
             }
             struct statvfs vfs;
             if (statvfs(mnt, &vfs) == 0 && vfs.f_blocks > 0) {
+                seen_devs[seen_cnt++] = st.st_dev;
                 uint64_t fr = (uint64_t)(vfs.f_frsize ? vfs.f_frsize : vfs.f_bsize);
                 uint64_t tot = (uint64_t)vfs.f_blocks * fr;
                 uint64_t fre = (uint64_t)vfs.f_bfree * fr;
@@ -390,6 +410,8 @@ static void collect_disk(uint64_t *used_out, uint64_t *total_out) {
                 *used_out += (tot > fre) ? (tot - fre) : 0ULL;
             }
         }
+        free(line);
+        free(seen_devs);
         fclose(fp);
     }
 
@@ -415,10 +437,8 @@ static bool is_virtual_iface(const char *name) {
     return false;
 }
 
-static int cmp_str_ptr(const void *a, const void *b) {
-    const char *sa = *(const char *const *)a;
-    const char *sb = *(const char *const *)b;
-    return strcmp(sa, sb);
+static int compare_names(const void *a, const void *b) {
+    return strcmp((const char *)a, (const char *)b);
 }
 
 static uint64_t fnv1a_64(uint64_t h, const char *s) {
@@ -429,6 +449,85 @@ static uint64_t fnv1a_64(uint64_t h, const char *s) {
     h ^= 0xFFU;
     h *= 1099511628211ULL;
     return h;
+}
+
+/* /proc lists thread-group leaders. The total in /proc/loadavg includes individual threads. */
+static uint32_t count_processes(void) {
+    DIR *dir = opendir("/proc");
+    if (dir == NULL) return 0;
+    uint32_t count = 0;
+    struct dirent *e;
+    errno = 0;
+    while ((e = readdir(dir)) != NULL) {
+        if (isdigit((unsigned char)e->d_name[0])) count++;
+    }
+    if (errno != 0) count = 0;
+    closedir(dir);
+    return count;
+}
+
+/* /sys/block lists whole disks only. Skip stacked devices (dm, md, ...) by checking
+ * for an empty slaves directory. If the hierarchy is unavailable, omit the sample. */
+static bool disk_is_leaf(const char *root, const char *name) {
+    if (name[0] == '.' || strncmp(name, "loop", 4) == 0 || strncmp(name, "ram", 3) == 0 ||
+        strncmp(name, "zram", 4) == 0) return false;
+    char path[512];
+    int n = snprintf(path, sizeof(path), "%s/%s/slaves", root, name);
+    if (n <= 0 || (size_t)n >= sizeof(path)) return false;
+    DIR *dir = opendir(path);
+    if (dir == NULL) return false;
+    struct dirent *e;
+    errno = 0;
+    while ((e = readdir(dir)) != NULL && e->d_name[0] == '.') {}
+    bool leaf = e == NULL && errno == 0;
+    closedir(dir);
+    return leaf;
+}
+
+void culse_collect_disk_io_from(culse_collector_t *c, const char *sys_block, culse_msg_metrics_t *out) {
+    if (c == NULL || out == NULL || sys_block == NULL) return;
+    out->has_disk_io = false;
+    out->disk_read_bps = out->disk_write_bps = 0;
+    uint64_t reads = 0, writes = 0, hash = 14695981039346656037ULL;
+    bool found = false;
+    struct dirent **disks = NULL;
+    int count = scandir(sys_block, &disks, NULL, alphasort);
+    if (count > 0) {
+        for (int i = 0; i < count; i++) {
+            struct dirent *e = disks[i];
+            if (!disk_is_leaf(sys_block, e->d_name)) continue;
+            char path[512], line[512];
+            int n = snprintf(path, sizeof(path), "%s/%s/stat", sys_block, e->d_name);
+            unsigned long long rd, wr;
+            if (n <= 0 || (size_t)n >= sizeof(path) || !read_first_line(path, line, sizeof(line)) ||
+                sscanf(line, "%*s %*s %llu %*s %*s %*s %llu", &rd, &wr) != 2 ||
+                rd > UINT64_MAX - reads || wr > UINT64_MAX - writes) continue;
+            reads += rd;
+            writes += wr;
+            hash = fnv1a_64(hash, e->d_name);
+            found = true;
+        }
+        for (int i = 0; i < count; i++) free(disks[i]);
+    }
+    free(disks);
+
+    uint64_t now = out->ts_mono_ms;
+    if (found && c->prev_io_ms != 0 && now > c->prev_io_ms && hash == c->prev_disk_hash &&
+        reads >= c->prev_read_sectors && writes >= c->prev_write_sectors) {
+        /* The kernel reports 512-byte sectors even on disks with 4 KiB logical blocks. */
+        const uint64_t scale = 512ULL * 1000ULL;
+        uint64_t dt = now - c->prev_io_ms;
+        uint64_t dr = reads - c->prev_read_sectors, dw = writes - c->prev_write_sectors;
+        if (dr <= UINT64_MAX / scale && dw <= UINT64_MAX / scale) {
+            out->disk_read_bps = dr * scale / dt;
+            out->disk_write_bps = dw * scale / dt;
+            out->has_disk_io = true;
+        }
+    }
+    c->prev_io_ms = found ? now : 0;
+    c->prev_read_sectors = reads;
+    c->prev_write_sectors = writes;
+    c->prev_disk_hash = hash;
 }
 
 static bool sysfs_has(const char *root, const char *name, const char *sub) {
@@ -476,9 +575,10 @@ culse_err_t culse_net_totals_from(const char *proc_net_dev, const char *sys_clas
     *tx_total = 0;
     *iface_hash = 0;
 
-    char ifnames[32][32];
-    const char *ifptrs[32];
-    size_t ifcnt = 0;
+    char local[32][32];
+    char (*names)[32] = local;
+    size_t ifcnt = 0, capacity = 32U;
+    culse_err_t status = CULSE_OK;
 
     FILE *fp = fopen(proc_net_dev, "r");
     if (fp != NULL) {
@@ -497,27 +597,32 @@ culse_err_t culse_net_totals_from(const char *proc_net_dev, const char *sys_clas
             unsigned long long rx_b = 0, tx_b = 0, dummy = 0;
             if (sscanf(colon + 1, " %llu %llu %llu %llu %llu %llu %llu %llu %llu",
                        &rx_b, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy, &tx_b) == 9) {
+                if (rx_b > UINT64_MAX - *rx_total || tx_b > UINT64_MAX - *tx_total ||
+                    strlen(name) >= sizeof(names[0])) { status = CULSE_ERR_LIMIT; break; }
+                if (ifcnt == capacity) {
+                    if (capacity > SIZE_MAX / sizeof(*names) / 2U) { status = CULSE_ERR_LIMIT; break; }
+                    capacity *= 2U;
+                    char (*grown)[32] = malloc(capacity * sizeof(*grown));
+                    if (!grown) { status = CULSE_ERR_NOMEM; break; }
+                    memcpy(grown, names, ifcnt * sizeof(*names));
+                    if (names != local) free(names);
+                    names = grown;
+                }
                 *rx_total += (uint64_t)rx_b;
                 *tx_total += (uint64_t)tx_b;
-                if (ifcnt < 32U) {
-                    culse_strlcpy(ifnames[ifcnt], sizeof(ifnames[ifcnt]), name);
-                    ifptrs[ifcnt] = ifnames[ifcnt];
-                    ifcnt++;
-                }
-            }
+                culse_strlcpy(names[ifcnt++], sizeof(names[0]), name);
+            } else { status = CULSE_ERR_IO; break; }
         }
+        if (ferror(fp) || lineno < 2) status = CULSE_ERR_IO;
         fclose(fp);
     } else {
         return CULSE_ERR_IO;
     }
-
-    if (ifcnt > 1U) {
-        qsort(ifptrs, ifcnt, sizeof(ifptrs[0]), cmp_str_ptr);
-    }
+    if (ifcnt > 1U) qsort(names, ifcnt, sizeof(names[0]), compare_names);
     uint64_t h = 14695981039346656037ULL;
-    for (size_t i = 0; i < ifcnt; i++) {
-        h = fnv1a_64(h, ifptrs[i]);
-    }
+    for (size_t i = 0; i < ifcnt; i++) h = fnv1a_64(h, names[i]);
+    if (names != local) free(names);
+    if (status != CULSE_OK) return status;
     *iface_hash = h;
     return CULSE_OK;
 }
@@ -528,17 +633,22 @@ static void collect_network(culse_collector_t *c,
                             uint64_t *iface_hash_out) {
     *rx_bps = 0;
     *tx_bps = 0;
-    (void)culse_net_totals_from("/proc/net/dev", "/sys/class/net", rx_total, tx_total, iface_hash_out);
+    if (culse_net_totals_from("/proc/net/dev", "/sys/class/net", rx_total, tx_total, iface_hash_out) != CULSE_OK) {
+        *rx_total = c ? c->prev_net_rx : 0;
+        *tx_total = c ? c->prev_net_tx : 0;
+        *iface_hash_out = c ? c->prev_iface_hash : 0;
+        return;
+    }
     uint64_t h = *iface_hash_out;
 
     uint64_t now_ms = culse_now_mono_ms();
     if (c != NULL && c->has_net_prev && c->prev_iface_hash == h && now_ms > c->prev_net_ms) {
         uint64_t dt_ms = now_ms - c->prev_net_ms;
         if (*rx_total >= c->prev_net_rx) {
-            *rx_bps = ((*rx_total - c->prev_net_rx) * 1000ULL) / dt_ms;
+            *rx_bps = per_thousand(*rx_total - c->prev_net_rx, dt_ms);
         }
         if (*tx_total >= c->prev_net_tx) {
-            *tx_bps = ((*tx_total - c->prev_net_tx) * 1000ULL) / dt_ms;
+            *tx_bps = per_thousand(*tx_total - c->prev_net_tx, dt_ms);
         }
     }
     if (c != NULL) {
@@ -554,7 +664,7 @@ static int open_netlink_diag(void) {
     int fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_SOCK_DIAG);
     if (fd < 0) return -1;
     struct timeval tv = { .tv_sec = 0, .tv_usec = 200000 };
-    (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) != 0) { close(fd); return -1; }
     return fd;
 }
 
@@ -597,6 +707,7 @@ static bool netlink_count_sockets_fd(int fd, uint32_t seq, uint8_t family, uint8
         for (const struct nlmsghdr *h = (const struct nlmsghdr *)buf;
              NLMSG_OK(h, rem);
              h = NLMSG_NEXT(h, rem)) {
+            if (h->nlmsg_seq != seq || (h->nlmsg_flags & NLM_F_DUMP_INTR)) return false;
             if (h->nlmsg_type == NLMSG_DONE) {
                 done = true;
                 break;
@@ -680,9 +791,9 @@ static void collect_conns(culse_collector_t *c, uint32_t *tcp_out, uint32_t *udp
     if (fd >= 0) {
         uint32_t t4 = 0, t6 = 0, u4 = 0, u6 = 0;
         if (netlink_count_sockets_fd(fd, seq_base, AF_INET, IPPROTO_TCP, &t4) &&
-            netlink_count_sockets_fd(fd, seq_base + 1U, AF_INET, IPPROTO_UDP, &u4)) {
-            (void)netlink_count_sockets_fd(fd, seq_base + 2U, AF_INET6, IPPROTO_TCP, &t6);
-            (void)netlink_count_sockets_fd(fd, seq_base + 3U, AF_INET6, IPPROTO_UDP, &u6);
+            netlink_count_sockets_fd(fd, seq_base + 1U, AF_INET, IPPROTO_UDP, &u4) &&
+            netlink_count_sockets_fd(fd, seq_base + 2U, AF_INET6, IPPROTO_TCP, &t6) &&
+            netlink_count_sockets_fd(fd, seq_base + 3U, AF_INET6, IPPROTO_UDP, &u6)) {
             if (c != NULL) c->nl_seq += 3U;
             if (owned) close(fd);
             *tcp_out = t4 + t6;
@@ -717,7 +828,7 @@ static uint16_t collect_cpu_permille(culse_collector_t *c) {
     if (c != NULL && c->has_cpu_prev && total > c->prev_cpu_total) {
         uint64_t db = (busy >= c->prev_cpu_busy) ? (busy - c->prev_cpu_busy) : 0ULL;
         uint64_t dt = total - c->prev_cpu_total;
-        uint64_t pm = (db * 1000ULL) / dt;
+        uint64_t pm = per_thousand(db, dt);
         if (pm > 1000ULL) pm = 1000ULL;
         permille = (uint16_t)pm;
     }
@@ -808,12 +919,12 @@ culse_err_t culse_collect_hello(culse_msg_hello_t *out) {
     out->cpu_cores = (nproc > 0 && nproc <= 65535L) ? (uint16_t)nproc : 1U;
     out->cpu_quota_milli = detect_cpu_quota_milli(out->cpu_cores);
 
-    uint64_t zorig = 0, zcompr = 0, zmem = 0, ztot = 0, zswap = 0;
-    collect_zram(&zorig, &zcompr, &zmem, &ztot, &zswap);
+    uint64_t zorig = 0, zcompr = 0, zmem = 0, ztot = 0, zswap = 0, zswap_total = 0;
+    collect_zram(&zorig, &zcompr, &zmem, &ztot, &zswap, &zswap_total);
     out->zram_total_bytes = ztot;
 
     uint64_t mused = 0, sused = 0, dused = 0;
-    collect_memory(NULL, &mused, &out->mem_total_bytes, &sused, &out->swap_total_bytes, ztot, zswap);
+    collect_memory(NULL, &mused, &out->mem_total_bytes, &sused, &out->swap_total_bytes, zswap_total, zswap);
     collect_disk(&dused, &out->disk_total_bytes);
     return CULSE_OK;
 }
@@ -843,12 +954,18 @@ culse_err_t culse_collect_metrics(culse_collector_t *c, culse_msg_metrics_t *out
         }
     }
 
-    /* Avoid opendir("/sys/block") every 2s when no zram exists; re-probe once per 60s. */
-    uint64_t zswap_used = 0;
+    if (c == NULL || !c->legacy_metrics) {
+        out->procs = count_processes();
+        out->has_processes = out->procs != 0U;
+        culse_collect_disk_io_from(c, "/sys/block", out);
+    }
+
+    /* Only re-probe for absent zram devices once per 60s. */
+    uint64_t zswap_used = 0, zswap_total = 0;
     if (c == NULL || c->zram_present || c->last_zram_probe_ms == 0ULL ||
         (now_ms - c->last_zram_probe_ms) >= 60000ULL) {
         collect_zram(&out->zram_orig_bytes, &out->zram_compr_bytes,
-                     &out->zram_mem_bytes, &out->zram_total_bytes, &zswap_used);
+                     &out->zram_mem_bytes, &out->zram_total_bytes, &zswap_used, &zswap_total);
         if (c != NULL) {
             c->last_zram_probe_ms = now_ms;
             c->zram_present = (out->zram_total_bytes > 0ULL || out->zram_orig_bytes > 0ULL);
@@ -856,7 +973,7 @@ culse_err_t culse_collect_metrics(culse_collector_t *c, culse_msg_metrics_t *out
     }
     collect_memory(c, &out->mem_used_bytes, &out->mem_total_bytes,
                    &out->swap_used_bytes, &out->swap_total_bytes,
-                   out->zram_total_bytes, zswap_used);
+                   zswap_total, zswap_used);
     /* Disk usage changes slowly: refresh every 20s instead of scanning /proc/mounts + statvfs every 2s. */
     if (c != NULL && c->last_disk_ms != 0ULL && (now_ms - c->last_disk_ms) < 20000ULL) {
         out->disk_used_bytes = c->cached_disk_used;

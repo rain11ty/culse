@@ -64,3 +64,15 @@ test("recordState keeps an offline node's strip but takes no traffic sample from
   assert.equal(t.rx.len, 1);
   assert.deepEqual(ring(trail.rx), [1000, 0]);
 });
+
+test("missing timestamps use local seconds and malformed RTTs remain a single loss", (t) => {
+  const trail = createTrail();
+  let now = 100000;
+  t.mock.method(Date, "now", () => now);
+  recordState(trail, state(0, { rtt: NaN }));
+  now += 2000;
+  recordState(trail, state(0, { rtt: NaN }));
+  const node = trail.nodes.get("n1");
+  assert.equal(node.rx.len, 2);
+  assert.deepEqual(ring(node.ping.get(1).buf), [-1]);
+});

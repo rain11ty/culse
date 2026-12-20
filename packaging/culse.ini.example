@@ -15,7 +15,7 @@ sqlite_path = /var/lib/culse/culse.db
 
 # Credentials, kept apart from the database and written by the hub with mode 0600:
 # admin user name, Argon2id password hash, Telegram bot token, webhook secret.
-secrets_file = /etc/culse/secrets.ini
+secrets_file = /etc/culse/private/secrets.ini
 
 # First start: sign in as "admin" (or $CULSE_ADMIN_USER) with $CULSE_ADMIN_PASSWORD, or with
 # the generated password printed once in the log. Both can be changed under Settings.

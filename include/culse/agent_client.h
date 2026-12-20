@@ -15,6 +15,8 @@ typedef struct {
 
 /* True for a ws:// (or http://) hub URL whose host is not loopback: the token would cross the
  * network unencrypted. */
+bool culse_agent_token_valid(const char *token);
+
 bool culse_agent_url_is_cleartext_remote(const char *hub_url);
 
 /* Run a single WebSocket reporting session until error, close, or *stop_flag != 0 */

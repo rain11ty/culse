@@ -16,6 +16,7 @@ secrets.ini
 
 # Frontend
 web/node_modules/
+scripts/pnpm/node_modules/
 web/dist/
 src/hub/embed_assets.c
 

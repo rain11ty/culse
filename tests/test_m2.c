@@ -45,6 +45,8 @@ static void test_collector_and_zram_parser(void) {
     assert(culse_collect_metrics(&c, &m2) == CULSE_OK);
     assert(m2.mem_total_bytes > 0ULL);
     assert(m2.cpu_permille <= 1000U);
+    assert(m2.has_processes && m2.procs > 0U);
+    assert(!m1.has_disk_io);
     assert(m2.ts_mono_ms >= m1.ts_mono_ms);
     culse_collector_destroy(&c);
 }
@@ -61,6 +63,61 @@ static void fake_touch(const char *root, const char *rel) {
     FILE *fp = fopen(path, "w");
     assert(fp != NULL);
     fclose(fp);
+}
+
+static void fake_disk_stat(const char *root, const char *name, unsigned rd, unsigned wr) {
+    char path[512];
+    snprintf(path, sizeof(path), "%s/%s/stat", root, name);
+    FILE *fp = fopen(path, "w");
+    assert(fp != NULL);
+    fprintf(fp, "1 2 %u 4 5 6 %u 8 9 10 11\n", rd, wr);
+    fclose(fp);
+}
+
+static void test_disk_io(void) {
+    char root[] = "/tmp/culse_io_XXXXXX";
+    assert(mkdtemp(root) != NULL);
+    static const char *const dirs[] = {
+        "sda", "sda/slaves", "sda/sda1", "dm-0", "dm-0/slaves", "dm-0/slaves/sda1",
+        "loop0", "loop0/slaves", "nvme0n1", "nvme0n1/slaves"
+    };
+    size_t ndirs = sizeof(dirs) / sizeof(dirs[0]);
+    for (size_t i = 0; i < ndirs; i++) fake_mkdir(root, dirs[i]);
+    const char *const disks[] = { "sda", "sda/sda1", "dm-0", "loop0", "nvme0n1" };
+    size_t ndisks = sizeof(disks) / sizeof(disks[0]);
+    for (size_t i = 0; i < ndisks; i++) fake_disk_stat(root, disks[i], 100, 100);
+    culse_collector_t c;
+    culse_collector_init(&c);
+    culse_msg_metrics_t m = { .ts_mono_ms = 1000U };
+    culse_collect_disk_io_from(&c, root, &m);
+    assert(!m.has_disk_io);
+    for (size_t i = 0; i < ndisks; i++) fake_disk_stat(root, disks[i], 103, 105);
+    m.ts_mono_ms += 2000U;
+    culse_collect_disk_io_from(&c, root, &m);
+    assert(m.has_disk_io && m.disk_read_bps == 1536U && m.disk_write_bps == 2560U);
+    fake_disk_stat(root, "sda", 0, 1);
+    m.ts_mono_ms += 2000U;
+    culse_collect_disk_io_from(&c, root, &m);
+    assert(!m.has_disk_io); /* counter reset */
+    m.ts_mono_ms += 2000U;
+    culse_collect_disk_io_from(&c, root, &m);
+    assert(m.has_disk_io && m.disk_read_bps == 0U && m.disk_write_bps == 0U);
+    fake_disk_stat(root, "sda", 1000, 1000);
+    fake_touch(root, "nvme0n1/stat"); /* changed set of readable devices */
+    m.ts_mono_ms += 2000U;
+    culse_collect_disk_io_from(&c, root, &m);
+    assert(!m.has_disk_io);
+    culse_collector_destroy(&c);
+    char path[512];
+    for (size_t i = 0; i < ndisks; i++) {
+        snprintf(path, sizeof(path), "%s/%s/stat", root, disks[i]);
+        assert(unlink(path) == 0);
+    }
+    while (ndirs > 0) {
+        snprintf(path, sizeof(path), "%s/%s", root, dirs[--ndirs]);
+        assert(rmdir(path) == 0);
+    }
+    assert(rmdir(root) == 0);
 }
 
 static void test_net_totals_skip_stacked_interfaces(void) {
@@ -103,6 +160,23 @@ static void test_net_totals_skip_stacked_interfaces(void) {
     assert(culse_net_totals_from(proc, sys, &rx, &tx, &h) == CULSE_OK);
     /* eth0 + eth1 + eth2 + eth3 only: bridge, bond and VLAN are stacked on them */
     assert(rx == 15000ULL && tx == 1500ULL && h != 0ULL);
+    /* Interface 40 must affect the hash, irrespective of enumeration order. */
+    uint64_t old_hash = 0;
+    for (unsigned pass = 0; pass < 3U; pass++) {
+        fp = fopen(proc, "w");
+        assert(fp != NULL);
+        fputs("Inter-| Receive | Transmit\n face |bytes|bytes\n", fp);
+        for (int j = 0; j < 40; j++) {
+            int id = pass == 1U ? 39 - j : j;
+            if (pass == 2U && id == 39) id = 99;
+            fprintf(fp, " en%d: 10 1 0 0 0 0 0 0 20 1 0 0 0 0 0 0\n", id);
+        }
+        assert(fclose(fp) == 0);
+        assert(culse_net_totals_from(proc, sys, &rx, &tx, &h) == CULSE_OK);
+        assert(rx == 400U && tx == 800U);
+        if (pass == 0U) old_hash = h;
+        else assert((h == old_hash) == (pass == 1U));
+    }
     assert(culse_net_totals_from("/nonexistent/dev", sys, &rx, &tx, &h) == CULSE_ERR_IO);
 
     char cmd[600];
@@ -165,6 +239,7 @@ static void test_tcping_loopback(void) {
 typedef struct {
     int      hub_listen_fd;
     uint16_t ping_target_port;
+    bool     advertise_io;
     bool     saw_hello;
     bool     saw_metrics;
     bool     saw_ping_ok;
@@ -223,8 +298,8 @@ static void *mock_hub_thread(void *arg) {
                       "HTTP/1.1 101 Switching Protocols\r\n"
                       "Upgrade: websocket\r\n"
                       "Connection: Upgrade\r\n"
-                      "Sec-WebSocket-Accept: %s\r\n\r\n",
-                      accept_key);
+                      "%sSec-WebSocket-Accept: %s\r\n\r\n",
+                      ctx->advertise_io ? "X-Culse-Metrics: io-v1\r\n" : "", accept_key);
     assert(send(cli, resp, (size_t)rn, MSG_NOSIGNAL) == rn);
 
     /* Push ACK (fast 500ms interval) + read-only PING_CONFIG + WS PING */
@@ -276,6 +351,8 @@ static void *mock_hub_thread(void *arg) {
                     culse_msg_metrics_t m;
                     assert(culse_wire_decode_metrics(wsbuf + wf.header_len, wf.payload_len, &hdr, &m) == CULSE_OK);
                     assert(m.mem_total_bytes > 0ULL);
+                    assert(m.has_processes == ctx->advertise_io);
+                    if (!ctx->advertise_io) assert(hdr.flags == 0U && wf.payload_len == 164U);
                     ctx->saw_metrics = true;
                 } else if (hdr.type == CULSE_MSG_PING_RESULT) {
                     culse_msg_ping_result_t pr;
@@ -296,7 +373,7 @@ static void *mock_hub_thread(void *arg) {
     return NULL;
 }
 
-static void test_agent_e2e_session(void) {
+static void test_agent_e2e_session(bool advertise_io) {
     /* Listener 1: Mock Hub */
     int hub_fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
     assert(hub_fd >= 0);
@@ -327,6 +404,7 @@ static void test_agent_e2e_session(void) {
     memset(&ctx, 0, sizeof(ctx));
     ctx.hub_listen_fd = hub_fd;
     ctx.ping_target_port = ping_port;
+    ctx.advertise_io = advertise_io;
 
     pthread_t th;
     assert(pthread_create(&th, NULL, mock_hub_thread, &ctx) == 0);
@@ -356,10 +434,12 @@ static void test_agent_e2e_session(void) {
 
 int main(void) {
     test_collector_and_zram_parser();
+    test_disk_io();
     test_net_totals_skip_stacked_interfaces();
     test_cleartext_hub_url_warning();
     test_tcping_loopback();
-    test_agent_e2e_session();
-    printf("PASS: test_m2 (5 suites: proc+zram+netlink, net-stacked-ifaces, cleartext-url-warning, tcping, agent-hub-e2e)\n");
+    test_agent_e2e_session(false);
+    test_agent_e2e_session(true);
+    printf("PASS: test_m2 (6 suites: proc+zram+netlink, disk-io, net-stacked-ifaces, cleartext-url-warning, tcping, agent-hub-e2e)\n");
     return 0;
 }
