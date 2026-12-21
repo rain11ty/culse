@@ -991,8 +991,8 @@ culse_err_t culse_storage_node_delete(culse_storage_t *db, const char *node_id) 
         "DELETE FROM traffic_ledger WHERE node_id=?;",
         "DELETE FROM traffic_1h WHERE node_id=?;",
         "DELETE FROM settings WHERE key='daily_limit:' || ?;",
-        "DELETE FROM settings WHERE key IN ('daily_limit:'||?1||':tg','daily_limit:'||?1||':wh',"
-        "'due:daily_limit:'||?1||':tg','due:daily_limit:'||?1||':wh');",
+        ("DELETE FROM settings WHERE key IN ('daily_limit:'||?1||':tg','daily_limit:'||?1||':wh',"
+         "'due:daily_limit:'||?1||':tg','due:daily_limit:'||?1||':wh');"),
         "DELETE FROM metrics_1m WHERE node_id=?;",
         "DELETE FROM metrics_10m WHERE node_id=?;",
         "DELETE FROM metrics_1h WHERE node_id=?;",
