@@ -633,6 +633,15 @@ for (const LANG of LANGS) describe(`culse E2E UI/UX & Performance Invariants [${
       field.dispatchEvent(new Event("input", { bubbles: true }));
     `);
     assert.ok(await present(de + " .pill.stale"));
+    const cachedDisk = LANG === "en" ? "Last disk use" : "上次硬盘占用";
+    for (const sel of [de, au]) {
+      const saved = await page.eval(`
+        const disk = document.querySelectorAll('${sel} .mx .m-t')[2];
+        return [disk.querySelector('.k').textContent.trim(), disk.querySelector('.v').textContent.trim()];
+      `);
+      assert.equal(saved[0], cachedDisk);
+      assert.match(saved[1], /^\d+%$/);
+    }
     assert.equal(await page.eval(`return document.querySelector('${de} .mx .m-t .v').textContent.trim();`), "—");
     await page.click('[data-filter="offline"]');
     assert.ok(await present(au));
@@ -725,12 +734,14 @@ for (const LANG of LANGS) describe(`culse E2E UI/UX & Performance Invariants [${
       const tr = a.closest("tr");
       const td = tr.lastElementChild, t = td.firstElementChild.getBoundingClientRect(), c = td.getBoundingClientRect();
       const fits = t.left >= c.left + parseFloat(getComputedStyle(td).paddingLeft) - 0.5 && t.right <= c.right + 0.5;
-      return { last: td.textContent.trim(), fits, cells: [...tr.children].slice(1, 4).map((td) => td.textContent.trim()) };
+      return { last: td.textContent.trim(), fits, diskTitle: tr.querySelector("td.c-d").title,
+        cells: [...tr.children].slice(1, 4).map((td) => td.textContent.trim()) };
     `);
     assert.match(row.last, away);
     assert.ok(row.fits, "how long a node has been away fits its column");
     assert.deepEqual(row.cells.slice(0, 2), ["—", "—"]);
     assert.match(row.cells[2], /^\d+%$/, "disk stays in the list too");
+    assert.equal(row.diskTitle, LANG === "en" ? "Last disk use" : "上次硬盘占用");
     await page.click(".bar-h .seg button:nth-of-type(1)");
 
     // The detail page
@@ -740,6 +751,7 @@ for (const LANG of LANGS) describe(`culse E2E UI/UX & Performance Invariants [${
       return {
         pill: document.querySelector(".ph .pill").textContent.trim(),
         gv: [...document.querySelectorAll(".gz .g-v")].map((e) => e.textContent.trim()),
+        diskLabel: document.querySelectorAll(".gz .g-k")[2].textContent.trim(),
         gs: [...document.querySelectorAll(".gz .g-s")].map((e) => e.textContent.trim()),
         rates: [...document.querySelectorAll(".d-net .rate-n")].map((e) => e.textContent.trim()),
         conns: document.querySelector(".duo > .pane:nth-child(2) .kv > div:first-child dd").textContent.trim()
@@ -748,6 +760,7 @@ for (const LANG of LANGS) describe(`culse E2E UI/UX & Performance Invariants [${
     assert.match(det.pill, away);
     assert.deepEqual(det.gv.slice(0, 2), ["—", "—"], `detail gauges: ${det.gv}`);
     assert.match(det.gv[2], /^\d+%$/);
+    assert.equal(det.diskLabel, LANG === "en" ? "Last disk use" : "上次硬盘占用");
     assert.match(det.gs[0], /—$/);
     assert.match(det.gs[1], /^— \/ 4\.0 GiB$/);
     assert.deepEqual(det.rates, ["—", "—"]);

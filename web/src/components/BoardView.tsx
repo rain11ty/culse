@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "preact/hooks";
 import type { HubState, NodeState, ThemeId } from "../types";
 import {
-  compareExpiry, compareQuota, EXPIRY_SOON_DAYS, FILTERS, hasLiveMetrics, matchesFilter, type NodeFilter
+  compareExpiry, compareQuota, diskPercent, EXPIRY_SOON_DAYS, FILTERS, hasLiveMetrics, matchesFilter, type NodeFilter
 } from "../monitor";
 import { EMPTY_RING, HERO_POINTS, NODE_POINTS, PING_POINTS, ringAt, type LiveTrail, type NodeTrail, type RingBuf } from "../live";
 import {
@@ -244,10 +244,10 @@ const NodeCard = memo(function NodeCard({ n, now, warnPct, targetMap, t }: { n: 
   const sys = [n.os_family || "Linux", n.arch, n.virt].filter(Boolean).join(" · ");
   const L = board();
   const c = common();
-  // An offline node's last report is not its present: load, memory, rates and connections show a
-  // dash. Disk and traffic stay; the hub keeps counting the one and the other does not go stale fast.
   const on = hasLiveMetrics(n);
   const stale = n.online && !on;
+  const disk = diskPercent(n);
+  const diskLabel = !on && disk !== null ? c.lastDisk : c.disk;
 
   return (
     <a class={`nc${n.online ? "" : " off"}`} href={`/node/${encodeURIComponent(n.id)}`} aria-label={L.openNode(n.name)} onClick={follow}>
@@ -275,9 +275,9 @@ const NodeCard = memo(function NodeCard({ n, now, warnPct, targetMap, t }: { n: 
           <div class="m-s"><span>{fmtMemPair(on ? n.ram_used_mb : null, n.ram_total_mb)}</span></div>
         </div>
         <div>
-          <div class="m-t"><span class="k">{c.disk}</span>{stale ? <span class="v i3">{NONE}</span> : <Pct value={n.disk_pct ?? 0} class="v" />}</div>
-          <Meter pct={stale ? 0 : n.disk_pct ?? 0} label={c.disk} />
-          <div class="m-s"><span>{stale ? NONE : fmtDiskPair(n.disk_used_gb, n.disk_total_gb)}</span></div>
+          <div class="m-t"><span class="k">{diskLabel}</span>{disk === null ? <span class="v i3">{NONE}</span> : <Pct value={disk} class="v" />}</div>
+          <Meter pct={disk ?? 0} label={diskLabel} />
+          <div class="m-s"><span>{disk === null ? NONE : fmtDiskPair(n.disk_used_gb, n.disk_total_gb)}</span></div>
         </div>
         <div>
           <div class="m-t">
@@ -335,7 +335,8 @@ function NodeTable({ list, hub }: { list: NodeState[]; hub: HubState }) {
             const stale = n.online && !fresh;
             const waiting = n.metric_age_sec === null ? c.awaiting : c.stale;
             // Bar first, figure last: the figure shares its right edge with the column head.
-            // An offline node has no load to show, only its disk and the traffic the hub already counted.
+            const disk = diskPercent(n);
+            const diskLabel = fresh ? c.disk : c.lastDisk;
             const none = <span class="i3">{NONE}</span>;
             const bar = (v: number, lbl: string) => <span class="mb"><Meter pct={v} label={lbl} /><Pct value={v} class="num" /></span>;
             const mb = (v: number, lbl: string) => (fresh ? bar(v, lbl) : none);
@@ -350,7 +351,7 @@ function NodeTable({ list, hub }: { list: NodeState[]; hub: HubState }) {
                 </td>
                 <td class="r">{mb(n.cpu ?? 0, "CPU")}</td>
                 <td class="r">{mb(n.ram_pct ?? 0, "RAM")}</td>
-                <td class="r c-d">{stale ? none : bar(n.disk_pct ?? 0, c.disk)}</td>
+                <td class="r c-d" title={!fresh && disk !== null ? diskLabel : undefined}>{disk === null ? none : bar(disk, diskLabel)}</td>
                 <td class="r c-x">
                   {n.cycle_quota_gb ? (
                     <span class="mb">

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { cyclePct } from "../../src/format.ts";
-import { compareExpiry, compareQuota, hasLiveMetrics, matchesFilter, trafficBudget } from "../../src/monitor.ts";
+import { compareExpiry, compareQuota, diskPercent, hasLiveMetrics, matchesFilter, trafficBudget } from "../../src/monitor.ts";
 
 const GiB = 1024 ** 3;
 const node = (used, quota = 100) => ({ online: true, reset_day: 21, cycle_quota_gb: quota, cycle_used_bytes: used * GiB });
@@ -30,8 +30,18 @@ test("quota order and warning use exact, uncapped ratios, with unmetered nodes l
   assert.equal(cyclePct(85 * GiB, 100), 85);
 });
 
+test("stale and offline disks keep the last measurement while missing samples stay blank", () => {
+  const disk = { online: true, disk_pct: 46, disk_total_gb: 100 };
+  assert.equal(diskPercent({ ...disk, metric_age_sec: 10 }), 46);
+  assert.equal(diskPercent({ ...disk, online: false }), 46);
+  assert.equal(diskPercent({ ...disk, metric_age_sec: null }), null);
+  assert.equal(diskPercent({ ...disk, disk_pct: 0 }), 0);
+  assert.equal(diskPercent({ ...disk, disk_pct: 0, disk_total_gb: 0 }), null);
+  assert.equal(diskPercent({ online: false }), null);
+});
+
 test("expiry keeps expired nodes, includes day 14 and sorts unknown dates last", () => {
-  const now = Date.now();
+  const now = new Date(2026, 11, 23, 12).getTime();
   const date = (offset) => {
     const d = new Date(now);
     d.setDate(d.getDate() + offset);

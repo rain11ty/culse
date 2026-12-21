@@ -18,16 +18,16 @@ void hub_check_resources(culse_hub_t *hub, culse_node_live_t *lv, const culse_no
     }
     const culse_msg_metrics_t *m = &lv->metrics;
     const struct {
-        const char *label, *unit;
+        const char *label, *name, *unit; /* stable history key and display name */
         uint32_t limit;
         double value;
         bool valid;
     } checks[] = {
-        { "CPU", "%", r->cpu_warn_pct, culse_pct_u64(m->cpu_permille, 1000), true },
-        { "RAM", "%", r->ram_warn_pct, culse_pct_u64(m->mem_used_bytes, m->mem_total_bytes), m->mem_total_bytes > 0 },
-        { "Disk", "%", r->disk_warn_pct, culse_pct_u64(m->disk_used_bytes, m->disk_total_bytes), m->disk_total_bytes > 0 },
-        { "Download", " Mbps", r->rx_warn_mbps, (double)m->net_rx_bps / 125000.0, true },
-        { "Upload", " Mbps", r->tx_warn_mbps, (double)m->net_tx_bps / 125000.0, true }
+        { "CPU", "CPU", "%", r->cpu_warn_pct, culse_pct_u64(m->cpu_permille, 1000), true },
+        { "RAM", "内存", "%", r->ram_warn_pct, culse_pct_u64(m->mem_used_bytes, m->mem_total_bytes), m->mem_total_bytes > 0 },
+        { "Disk", "磁盘", "%", r->disk_warn_pct, culse_pct_u64(m->disk_used_bytes, m->disk_total_bytes), m->disk_total_bytes > 0 },
+        { "Download", "下载速率", " Mbps", r->rx_warn_mbps, (double)m->net_rx_bps / 125000.0, true },
+        { "Upload", "上传速率", " Mbps", r->tx_warn_mbps, (double)m->net_tx_bps / 125000.0, true }
     };
     _Static_assert(sizeof(checks)/sizeof(checks[0]) == sizeof(lv->resources)/sizeof(lv->resources[0]),
                    "each resource needs one watch");
@@ -59,8 +59,8 @@ void hub_check_resources(culse_hub_t *hub, culse_node_live_t *lv, const culse_no
             continue;
         }
         char msg[256];
-        (void)snprintf(msg, sizeof(msg), "[culse] %s · %s %s · %.2f%s (threshold %u%s, %u s)",
-                       nc->name, checks[i].label, high ? "high" : "recovered",
+        (void)snprintf(msg, sizeof(msg), "[culse] %s · %s%s · %.2f%s（阈值 %u%s，持续 %u 秒）",
+                       nc->name, checks[i].name, high ? "超限" : "恢复正常",
                        checks[i].value, checks[i].unit, (unsigned)limit, checks[i].unit, (unsigned)r->resource_hold_sec);
         if (hub_notify(hub, &ac, high ? "resource_high" : "resource_recovered", nc->id, checks[i].label, msg)) {
             w->alerted = high;

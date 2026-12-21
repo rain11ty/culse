@@ -104,17 +104,15 @@ static culse_err_t post_json(const char *url_str, const char *secret_hdr, const 
     if (err == CULSE_OK) {
         uint8_t rbuf[CULSE_HTTP_MAX_HEAD_BYTES];
         size_t rlen = 0;
-        culse_http_resp_t resp;
         culse_http_parse_status_t pr = CULSE_HTTP_NEED_MORE;
         while (rlen < sizeof(rbuf)) {
             ssize_t n = culse_conn_read(conn, rbuf + rlen, sizeof(rbuf) - rlen);
             if (n <= 0) break;
             rlen += (size_t)n;
-            pr = culse_http_parse_response((const char *)rbuf, rlen, &resp);
+            pr = culse_http_final_status((const char *)rbuf, rlen, out_status);
             if (pr != CULSE_HTTP_NEED_MORE) break;
         }
-        if (pr == CULSE_HTTP_OK) *out_status = resp.status_code;
-        err = (pr == CULSE_HTTP_OK && resp.status_code >= 200 && resp.status_code < 300) ? CULSE_OK : CULSE_ERR_IO;
+        err = (pr == CULSE_HTTP_OK && *out_status >= 200 && *out_status < 300) ? CULSE_OK : CULSE_ERR_IO;
     }
 
     culse_conn_close(conn);
@@ -485,7 +483,7 @@ static void first_failure(const char *name, const chan_result_t *r, char *err, s
 
 static void *alert_test_thread_fn(void *arg) {
     culse_alert_test_t *t = (culse_alert_test_t *)arg;
-    static const char msg[] = "[culse] Test alert notification";
+    static const char msg[] = "[culse] 测试通知";
     chan_result_t tg, wh;
     send_telegram(&t->cfg, msg, &tg);
     send_webhook(&t->cfg, "test", "hub", msg, culse_now_utc_sec(), &wh);

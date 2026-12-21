@@ -1169,10 +1169,11 @@ static void handle_agent_binary(culse_hub_t *hub, hub_conn_t *c, const uint8_t *
             if (pct >= hub->cfg.traffic_warn_pct && lv->ledger.alerted_pct < hub->cfg.traffic_warn_pct) {
                 char msg[256];
                 (void)snprintf(msg, sizeof(msg),
-                               "[culse] Traffic alert: %s reached %llu%% of %llu GiB (%s cycle)",
+                               "[culse] 周期流量预警 · %s · 已用 %llu%%，额度 %llu GiB（%s）",
                                nc->name, (unsigned long long)pct,
                                (unsigned long long)nc->traffic_quota_gb,
-                               culse_billing_mode_to_str(nc->billing_mode));
+                               nc->billing_mode == CULSE_BILL_OUTBOUND ? "仅上传" :
+                               nc->billing_mode == CULSE_BILL_MAX ? "上下行取大值" : "上下行合计");
                 culse_alert_cfg_t ac = hub_build_alert_cfg(hub);
                 /* Not taken (queue full): the next sample offers it again */
                 if (hub_notify(hub, &ac, "traffic_threshold", nc->id, "", msg)) {
@@ -1319,11 +1320,11 @@ size_t culse_hub_check_expiry_alerts(culse_hub_t *hub, const char *today) {
         if (lv == NULL || strcmp(lv->expiry_alerted_date, nd->expires_at) == 0) continue;
         char msg[256];
         if (days == 0) {
-            (void)snprintf(msg, sizeof(msg), "[culse] Expiry reminder: %s (%s) expires today (%s)",
+            (void)snprintf(msg, sizeof(msg), "[culse] 到期提醒 · %s (%s) · 今天到期（%s）",
                            nd->name, nd->id, nd->expires_at);
         } else {
-            (void)snprintf(msg, sizeof(msg), "[culse] Expiry reminder: %s (%s) expires on %s (in %d day%s)",
-                           nd->name, nd->id, nd->expires_at, days, days == 1 ? "" : "s");
+            (void)snprintf(msg, sizeof(msg), "[culse] 到期提醒 · %s (%s) · %s 到期（剩余 %d 天）",
+                           nd->name, nd->id, nd->expires_at, days);
         }
         culse_alert_cfg_t ac = hub_build_alert_cfg(hub);
         bool taken = hub_notify(hub, &ac, "node_expiry", nd->id, "", msg);

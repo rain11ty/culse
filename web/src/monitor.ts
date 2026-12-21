@@ -14,6 +14,13 @@ export function hasLiveMetrics(n: NodeState): boolean {
     (n.metric_age_sec !== null && n.metric_age_sec >= 0 && n.metric_age_sec < 10));
 }
 
+// A previous disk sample is useful while stale or offline. Missing readings
+// and a connection still waiting for its first sample must not look like 0%.
+export function diskPercent(n: NodeState): number | null {
+  if (n.online && n.metric_age_sec === null) return null;
+  return n.disk_pct != null && (n.disk_total_gb || n.disk_pct) ? n.disk_pct : null;
+}
+
 function fraction(n: NodeState): number {
   return n.cycle_quota_gb > 0 ? n.cycle_used_bytes / (n.cycle_quota_gb * GiB) : -1;
 }

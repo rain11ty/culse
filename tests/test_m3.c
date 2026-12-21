@@ -136,6 +136,10 @@ static void test_geoip_resolution(void) {
     char bad_iso[3] = { (char)0xe9, 'A', '\0' };
     culse_geoip_describe(bad_iso, &r);
     assert(!r.region[0] && !r.has_coords);
+    culse_geoip_describe("U", &r);
+    assert(!r.region[0] && !r.has_coords);
+    culse_geoip_describe("USA", &r);
+    assert(!r.region[0] && !r.has_coords);
     culse_geoip_describe("", &r);
     assert(r.region[0] == '\0' && r.name[0] == '\0' && !r.has_coords);
     culse_geoip_describe(NULL, &r);
@@ -4229,6 +4233,15 @@ static void test_origin_check(void) {
     assert(raw_request(port, "POST /api/logout HTTP/1.1\r\nHost: probe.example.com\r\n"
                        "X-Forwarded-Proto: https, http\r\nOrigin: https://probe.example.com:443\r\n"
                        "Content-Length: 0\r\nConnection: close\r\n\r\n", out, sizeof(out)) == 200);
+    assert(raw_request(port, "POST /api/logout HTTP/1.1\r\nHost: probe.example.com:8443\r\n"
+                       "X-Forwarded-Proto: HTTPS \t, http\r\nOrigin: https://probe.example.com:8443\r\n"
+                       "Content-Length: 0\r\nConnection: close\r\n\r\n", out, sizeof(out)) == 200);
+    assert(raw_request(port, "POST /api/logout HTTP/1.1\r\nHost: probe.example.com\r\n"
+                       "X-Forwarded-Proto: https, http\r\nOrigin: https://probe.example.com:8443\r\n"
+                       "Content-Length: 0\r\nConnection: close\r\n\r\n", out, sizeof(out)) == 403);
+    assert(raw_request(port, "POST /api/logout HTTP/1.1\r\nHost: probe.example.com\r\n"
+                       "X-Forwarded-Proto: http, https\r\nOrigin: https://probe.example.com\r\n"
+                       "Content-Length: 0\r\nConnection: close\r\n\r\n", out, sizeof(out)) == 403);
     /* ...another site, another port, "null" and a non-web scheme do not */
     assert(origin_post(port, host, "http://evil.example", out, sizeof(out)) == 403);
     assert(strstr(out, "\"error\":\"bad_origin\"") != NULL);
@@ -4964,9 +4977,16 @@ static void *alert_srv_thread(void *arg) {
             }
         }
         pthread_mutex_unlock(&s->mu);
-        char resp[128];
-        int rn = snprintf(resp, sizeof(resp), "HTTP/1.1 %d X\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok", status);
-        srv_send(fd, resp, (size_t)rn);
+        char resp[4096] = "";
+        if (status == 202) {
+            /* The relay sends hints and more metadata than the generic parser stores. */
+            strcpy(resp, "HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 202 Accepted\r\n");
+            for (unsigned i = 0; i < 130U; ++i) strcat(resp, "X-Meta: v\r\n");
+        } else {
+            (void)snprintf(resp, sizeof(resp), "HTTP/1.1 %d X\r\n", status);
+        }
+        strcat(resp, "Content-Length: 2\r\nConnection: close\r\n\r\nok");
+        srv_send(fd, resp, strlen(resp));
         close(fd);
     }
     return NULL;
@@ -5933,8 +5953,30 @@ static void test_outage_history(void) {
         assert(hub_notify(h, &full, "test", "alpha", "", "fill queue"));
     assert(!hub_notify_offline(h, lv, 91000, now));
     assert(!lv->outages[1].waiting);
+    /* The worker can drain before the loop collects its receipts. Preserve
+     * the report intent until there is room to record the delivery. */
+    unsigned before_tg, before_wh;
+    alert_srv_counts(&srv, &before_tg, &before_wh);
     alert_srv_set(&srv, 200, 200, false);
+    wait_srv_counts(&srv, before_tg, before_wh + CULSE_ALERT_QUEUE_CAP, 4000);
+    h->cfg.rules.report_hour = 0;
+    h->cfg.rules.report_daily = true;
+    hub_check_reports(h, now);
+    int64_t pending = 0;
+    assert(culse_storage_report_cursor(h->storage, "due:traffic_daily:wh", &pending, false) && pending > 0);
+    assert(!h->delivery_count && !raw_int(path, "SELECT COUNT(*) FROM alert_events WHERE kind='traffic_daily'"));
     settle_events(h);
+    alert_srv_set(&srv, 200, 202, false);
+    hub_check_reports(h, now);
+    settle_reports(h);
+    hub_check_reports(h, now);
+    assert(!h->delivery_count);
+    assert(raw_int(path, "SELECT COUNT(*) FROM alert_events WHERE kind='traffic_daily' AND state=1 AND http_code=202") == 1);
+    assert(culse_storage_report_cursor(h->storage, "due:traffic_daily:wh", &pending, false) && pending == 0);
+    unsigned after_tg, after_wh;
+    alert_srv_counts(&srv, &after_tg, &after_wh);
+    assert(after_wh == before_wh + CULSE_ALERT_QUEUE_CAP + 1U && after_tg == before_tg);
+    alert_srv_set(&srv, 200, 200, false);
     assert(hub_notify_offline(h, lv, 91000, now));
     settle_events(h);
     assert(lv->outages[1].acknowledged);
@@ -5987,7 +6029,7 @@ static void test_resource_alerts_and_reports(void) {
     assert(!lv->resources[0].alerted);
     hub_check_resources(h, lv, nc, 24000);
     hub_check_resources(h, lv, nc, 26000);
-    expect_webhook(&srv, 1, "resource_high", "CPU high");
+    expect_webhook(&srv, 1, "resource_high", "CPU超限");
     lv->metrics.cpu_permille = 400;
     hub_check_resources(h, lv, nc, 28000);
     lv->metrics.cpu_permille = 950;
@@ -5996,7 +6038,7 @@ static void test_resource_alerts_and_reports(void) {
     hub_check_resources(h, lv, nc, 32000);
     assert(lv->resources[0].alerted);
     hub_check_resources(h, lv, nc, 36000);
-    expect_webhook(&srv, 2, "resource_recovered", "CPU recovered");
+    expect_webhook(&srv, 2, "resource_recovered", "CPU恢复正常");
 
     r->ram_warn_pct = r->disk_warn_pct = 80;
     lv->metrics.mem_total_bytes = 100;
@@ -6006,13 +6048,13 @@ static void test_resource_alerts_and_reports(void) {
     hub_check_resources(h, lv, nc, 42000);
     assert(!lv->resources[1].alerted);
     hub_check_resources(h, lv, nc, 46000);
-    expect_webhook(&srv, 3, "resource_high", "RAM high");
+    expect_webhook(&srv, 3, "resource_high", "内存超限");
     lv->metrics.mem_total_bytes = 0;
     lv->metrics.disk_total_bytes = 100;
     lv->metrics.disk_used_bytes = 99;
     hub_check_resources(h, lv, nc, 48000);
     hub_check_resources(h, lv, nc, 52000);
-    expect_webhook(&srv, 4, "resource_high", "Disk high");
+    expect_webhook(&srv, 4, "resource_high", "磁盘超限");
     assert(lv->resources[1].alerted); /* missing memory data is not a recovery */
 
     char path[128];
@@ -6096,11 +6138,11 @@ static void test_resource_alerts_and_reports(void) {
     lv->metrics.net_tx_bps = 124999;
     hub_check_resources(h, lv, nc, 54000);
     hub_check_resources(h, lv, nc, 58000);
-    expect_webhook(&srv, 9, "Download high", "10.00 Mbps");
+    expect_webhook(&srv, 9, "下载速率超限", "10.00 Mbps");
     lv->metrics.net_tx_bps = 125000;
     hub_check_resources(h, lv, nc, 60000);
     hub_check_resources(h, lv, nc, 64000);
-    expect_webhook(&srv, 10, "Upload high", "1.00 Mbps");
+    expect_webhook(&srv, 10, "上传速率超限", "1.00 Mbps");
 
     /* Local midnight resets each node independently. Crossing the limit by one
      * byte must trigger even before the scheduled report hour. */

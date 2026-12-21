@@ -66,7 +66,7 @@ static bool duplicate_field(const culse_http_hdr_t *hdrs, size_t count, const ch
 }
 
 static int parse_headers(const char *p, const char *end,
-                         culse_http_hdr_t *hdrs, size_t cap, size_t *out_count) {
+                         culse_http_hdr_t *hdrs, size_t cap, size_t *out_count, bool framing_only) {
     size_t count = 0;
     while (p < end) {
         const char *eol = memchr(p, '\n', (size_t)(end - p));
@@ -77,9 +77,6 @@ static int parse_headers(const char *p, const char *end,
         if (line_end == p) {
             break; /* empty line terminates headers */
         }
-        if (count >= cap) {
-            return -1;
-        }
         const char *colon = memchr(p, ':', (size_t)(line_end - p));
         if (colon == NULL || colon == p) {
             return -1;
@@ -88,17 +85,24 @@ static int parse_headers(const char *p, const char *end,
         for (const char *c = p; c < colon; c++) {
             if (!valid_field_char((unsigned char)*c)) return -1;
         }
-        if (duplicate_field(hdrs, count, p, (size_t)(colon - p))) return -1;
         for (const char *c = colon + 1; c < line_end; c++) {
             if (((unsigned char)*c < 0x20U && *c != '\t') || *c == 0x7f) return -1;
         }
+        /* Even when ignoring metadata, reject conflicting message framing. */
+        size_t name_len = (size_t)(colon - p);
+        if (framing_only && !culse_ieq_slice(p, name_len, "Content-Length") &&
+            !culse_ieq_slice(p, name_len, "Transfer-Encoding")) {
+            p = eol + 1;
+            continue;
+        }
+        if (count >= cap || duplicate_field(hdrs, count, p, name_len)) return -1;
         const char *val = colon + 1;
         while (val < line_end && (*val == ' ' || *val == '\t')) val++;
         const char *vend = line_end;
         while (vend > val && (vend[-1] == ' ' || vend[-1] == '\t')) vend--;
 
         hdrs[count].name = p;
-        hdrs[count].name_len = (size_t)(colon - p);
+        hdrs[count].name_len = name_len;
         hdrs[count].value = val;
         hdrs[count].value_len = (size_t)(vend - val);
         count++;
@@ -164,13 +168,14 @@ culse_http_parse_status_t culse_http_parse_request(const char *buf, size_t len, 
         return CULSE_HTTP_ERR;
     }
 
-    if (parse_headers(eol + 1, head_end, out->headers, CULSE_HTTP_MAX_HEADERS, &out->num_headers) != 0) {
+    if (parse_headers(eol + 1, head_end, out->headers, CULSE_HTTP_MAX_HEADERS, &out->num_headers, false) != 0) {
         return CULSE_HTTP_ERR;
     }
     return CULSE_HTTP_OK;
 }
 
-culse_http_parse_status_t culse_http_parse_response(const char *buf, size_t len, culse_http_resp_t *out) {
+static culse_http_parse_status_t parse_response(const char *buf, size_t len, culse_http_resp_t *out,
+                                               bool framing_only) {
     if (buf == NULL || out == NULL) return CULSE_HTTP_ERR;
     memset(out, 0, sizeof(*out));
 
@@ -199,10 +204,35 @@ culse_http_parse_status_t culse_http_parse_response(const char *buf, size_t len,
     }
     out->status_code = (buf[9] - '0') * 100 + (buf[10] - '0') * 10 + (buf[11] - '0');
 
-    if (parse_headers(eol + 1, head_end, out->headers, CULSE_HTTP_MAX_RESPONSE_HEADERS, &out->num_headers) != 0) {
+    if (parse_headers(eol + 1, head_end, out->headers, CULSE_HTTP_MAX_RESPONSE_HEADERS,
+                      &out->num_headers, framing_only) != 0) {
         return CULSE_HTTP_ERR;
     }
     return CULSE_HTTP_OK;
+}
+
+culse_http_parse_status_t culse_http_parse_response(const char *buf, size_t len, culse_http_resp_t *out) {
+    return parse_response(buf, len, out, false);
+}
+
+culse_http_parse_status_t culse_http_final_status(const char *buf, size_t len, int *status) {
+    if (!status) return CULSE_HTTP_ERR;
+    *status = 0;
+    if (!buf) return CULSE_HTTP_ERR;
+    /* All informational responses and the final head share one byte budget. */
+    size_t limit = len < CULSE_HTTP_MAX_HEAD_BYTES ? len : CULSE_HTTP_MAX_HEAD_BYTES;
+    for (size_t off = 0; off < limit;) {
+        culse_http_resp_t resp;
+        culse_http_parse_status_t rc = parse_response(buf + off, limit - off, &resp, true);
+        if (rc == CULSE_HTTP_NEED_MORE) break;
+        if (rc != CULSE_HTTP_OK || resp.status_code == 101) return CULSE_HTTP_ERR;
+        if (resp.status_code >= 200) {
+            *status = resp.status_code;
+            return CULSE_HTTP_OK;
+        }
+        off += resp.head_len;
+    }
+    return len < CULSE_HTTP_MAX_HEAD_BYTES ? CULSE_HTTP_NEED_MORE : CULSE_HTTP_ERR;
 }
 
 bool culse_http_header_get(const culse_http_hdr_t *hdrs, size_t count,

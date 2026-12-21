@@ -52,6 +52,9 @@ culse_http_parse_status_t culse_http_parse_request(const char *buf, size_t len, 
 
 /* Parse HTTP/1.x response head. Returns CULSE_HTTP_OK, CULSE_HTTP_NEED_MORE, or CULSE_HTTP_ERR. */
 culse_http_parse_status_t culse_http_parse_response(const char *buf, size_t len, culse_http_resp_t *out);
+/* For a single, connection-closing POST. Skip interim responses, validate
+ * framing, and report only the final status. Never use this to read a body. */
+culse_http_parse_status_t culse_http_final_status(const char *buf, size_t len, int *status);
 /* Connection is a list field and can span several header lines. */
 bool culse_http_connection_upgrade(const culse_http_hdr_t *headers, size_t count);
 

@@ -1,7 +1,6 @@
 #include "culse/geoip.h"
 #include "culse/version.h"
 
-#include <ctype.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -61,18 +60,18 @@ static const geo_entry_t k_countries[] = {
 };
 
 static void normalize_iso(const char *in, char out[8]) {
-    size_t i = 0;
-    const size_t len = in ? strnlen(in, 3U) : 0U;
-    const unsigned char a = len > 0U ? (unsigned char)in[0] : 0U;
-    const unsigned char b = len > 1U ? (unsigned char)in[1] : 0U;
-    const bool ascii_alpha = ((a >= 'A' && a <= 'Z') || (a >= 'a' && a <= 'z')) &&
-                             ((b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z'));
-    if (len == 2U && ascii_alpha) {
-        out[0] = (char)toupper((unsigned char)in[0]);
-        out[1] = (char)toupper((unsigned char)in[1]);
-        i = 2U;
+    out[0] = '\0';
+    if (!in || strnlen(in, 3U) != 2U) return;
+    for (size_t i = 0; i < 2U; ++i) {
+        char c = in[i];
+        if (c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
+        if (c < 'A' || c > 'Z') {
+            out[0] = '\0';
+            return;
+        }
+        out[i] = c;
     }
-    out[i] = '\0';
+    out[2] = '\0';
 }
 
 bool culse_geoip_lookup_country(const char *iso2, char *out_name, size_t name_cap,
@@ -164,16 +163,12 @@ bool culse_geoip_lookup_ip(const culse_geoip_t *g, const char *ip, culse_geo_res
 
     MMDB_entry_data_s ed;
     if (MMDB_get_value(&res.entry, &ed, "country", "iso_code", NULL) != MMDB_SUCCESS ||
-        !ed.has_data || ed.type != MMDB_DATA_TYPE_UTF8_STRING || ed.data_size != 2U) {
+        !ed.has_data || ed.type != MMDB_DATA_TYPE_UTF8_STRING || !ed.utf8_string || ed.data_size != 2U) {
         return false;
     }
-    if (!((ed.utf8_string[0] >= 'A' && ed.utf8_string[0] <= 'Z') ||
-          (ed.utf8_string[0] >= 'a' && ed.utf8_string[0] <= 'z')) ||
-        !((ed.utf8_string[1] >= 'A' && ed.utf8_string[1] <= 'Z') ||
-          (ed.utf8_string[1] >= 'a' && ed.utf8_string[1] <= 'z'))) {
-        return false;
-    }
-    char iso[4] = { ed.utf8_string[0], ed.utf8_string[1], '\0', '\0' };
+    /* MMDB strings are length-delimited. Normalize via the same ASCII
+     * checks as explicit country codes, independent of the process locale. */
+    char iso[3] = { ed.utf8_string[0], ed.utf8_string[1], '\0' };
     culse_geoip_describe(iso, out);
     if (out->region[0] == '\0') return false;
 

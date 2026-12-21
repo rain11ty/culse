@@ -276,6 +276,22 @@ static void test_http_and_url(void) {
     assert(culse_http_parse_response(extra, strlen(extra), &resp) == CULSE_HTTP_OK);
     assert(resp.status_code == 204 && resp.num_headers == 48U);
 
+    /* Notification POSTs do not consume response fields. A large set of
+     * ordinary headers must not turn an acknowledged delivery into a retry. */
+    char many[4096] = "HTTP/1.1 204 No Content\r\n";
+    for (unsigned i = 0; i <= CULSE_HTTP_MAX_RESPONSE_HEADERS; ++i) strcat(many, "X-Extra: on\r\n");
+    strcat(many, "\r\n");
+    int code = 0;
+    assert(culse_http_parse_response(many, strlen(many), &resp) == CULSE_HTTP_ERR);
+    assert(culse_http_final_status(many, strlen(many), &code) == CULSE_HTTP_OK && code == 204);
+    const char hints[] = "HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 429 Too Many Requests\r\n\r\n";
+    assert(culse_http_final_status(hints, strlen(hints) - 1U, &code) == CULSE_HTTP_NEED_MORE && !code);
+    assert(culse_http_final_status(hints, strlen(hints), &code) == CULSE_HTTP_OK && code == 429);
+    assert(culse_http_final_status(resp_raw, strlen(resp_raw), &code) == CULSE_HTTP_ERR && !code);
+    char full[CULSE_HTTP_MAX_HEAD_BYTES];
+    memset(full, 'x', sizeof(full));
+    assert(culse_http_final_status(full, sizeof(full), &code) == CULSE_HTTP_ERR && !code);
+
     culse_url_t u;
     assert(culse_url_parse("ws://monitor_hub:8080/ws/agent", &u) == CULSE_OK);
     assert(!culse_public_host(u.host));
@@ -313,6 +329,7 @@ static void test_http_and_url(void) {
     for (size_t i = 0; i < sizeof(bad_heads) / sizeof(bad_heads[0]); i++) {
         culse_http_resp_t parsed;
         assert(culse_http_parse_response(bad_heads[i], strlen(bad_heads[i]), &parsed) == CULSE_HTTP_ERR);
+        assert(culse_http_final_status(bad_heads[i], strlen(bad_heads[i]), &code) == CULSE_HTTP_ERR && !code);
     }
 
     /* Host header formatting (default port elided, non-default appended, IPv6 bracketed) */

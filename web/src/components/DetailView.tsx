@@ -9,7 +9,7 @@ import {
   fmtUptime, monthlyPrice, pingGrade, spanGrade, zramRatio
 } from "../format";
 import { fmtLoad } from "./BoardView";
-import { EXPIRY_SOON_DAYS, hasLiveMetrics, trafficBudget } from "../monitor";
+import { diskPercent, EXPIRY_SOON_DAYS, hasLiveMetrics, trafficBudget } from "../monitor";
 import { Icon } from "./Icon";
 import { Meter } from "./Meter";
 import { Pct, Rate, RateNone } from "./Num";
@@ -235,9 +235,9 @@ export function DetailView({ hub, theme, trail, nodeId }: DetailViewProps) {
   const warnPct = (hub.site.traffic_warn_pct ?? 85) || Infinity;
   const cp = cyclePct(node.cycle_used_bytes, node.cycle_quota_gb);
   const nt = trail.nodes.get(node.id);
-  // Live figures of an offline node are its last report, not its present: they show a dash
   const on = hasLiveMetrics(node);
   const stale = node.online && !on;
+  const disk = diskPercent(node);
   const budget = trafficBudget(node, hub.server_ts);
 
   const price = fmtPrice(node.price, node.currency, node.bill_cycle);
@@ -269,8 +269,8 @@ export function DetailView({ hub, theme, trail, nodeId }: DetailViewProps) {
         <Gauge k="RAM" v={on ? <Pct value={node.ram_pct ?? 0} /> : <span class="i3">{NONE}</span>} pct={on ? node.ram_pct ?? 0 : 0}>
           {fmtMemPair(on ? node.ram_used_mb : null, node.ram_total_mb)}
         </Gauge>
-        <Gauge k={c.disk} v={stale ? NONE : <Pct value={node.disk_pct ?? 0} />} pct={stale ? 0 : node.disk_pct ?? 0}>
-          {stale ? NONE : fmtDiskPair(node.disk_used_gb, node.disk_total_gb)}
+        <Gauge k={!on && disk !== null ? c.lastDisk : c.disk} v={disk === null ? NONE : <Pct value={disk} />} pct={disk ?? 0}>
+          {disk === null ? NONE : fmtDiskPair(node.disk_used_gb, node.disk_total_gb)}
         </Gauge>
         <Gauge
           k={t.cycleTraffic}
