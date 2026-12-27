@@ -202,6 +202,7 @@ function buildHistory(nodeId, range) {
     metrics.push({
       ts,
       cpu: Number(base.toFixed(1)),
+      conns: i === 3 ? undefined : [Math.round(138 + base * 2), Math.round(14 + base / 2)],
       cpu_min: Number(Math.max(2, base - 7).toFixed(1)),
       cpu_max: Number(Math.min(99, base + 14).toFixed(1)),
       mem: Math.round(45 + 10 * Math.cos(i * 0.15)),
@@ -215,7 +216,7 @@ function buildHistory(nodeId, range) {
       tx_max: Math.round(620_000 + 250_000 * Math.abs(Math.cos(i * 0.27)))
     });
   }
-  return { node_id: nodeId, range, now, fine: true, metrics, pings };
+  return { node_id: nodeId, range, now, step, fine: true, metrics, pings };
 }
 
 /** The admin password of the mock hub: what a settings change must present as `current_password`. */
@@ -258,7 +259,7 @@ const send = (res, status, obj) => {
 
 /** Editor fields -> the node fields the hub projects them to. */
 const NODE_FIELD = { traffic_quota_gb: "cycle_quota_gb", billing_mode: "cycle_mode" };
-const EDITABLE = ["group", "tags", "public_labels", "interfaces", "probe_ids", "overrides", "name", "priority", "hidden", "public_remark", "private_remark", "price", "currency", "bill_cycle", "expires_at", "auto_renew", "traffic_quota_gb", "reset_day", "billing_mode"];
+const EDITABLE = ["group", "tags", "public_labels", "interfaces", "probe_ids", "overrides", "name", "priority", "hidden", "public_remark", "private_remark", "price", "currency", "bill_cycle", "expires_at", "auto_renew", "traffic_quota_gb", "quota_decimal", "full_alert", "reset_day", "billing_mode"];
 
 /**
  * A hub that keeps what the back office writes, and follows the shared contracts: a settings change
@@ -271,6 +272,7 @@ export async function startMockHub() {
   const assets = loadDistAssets(DIST_DIR);
   let isAdmin = false;
   let factor = false;
+  let confirmed = false, another = true, notices = false;
   let tick = 1;
   let trafficScale = 1;
   let serverTs = Math.floor(Date.now() / 1000);
@@ -302,6 +304,7 @@ export async function startMockHub() {
 
   const reset = () => {
     factor = false;
+    confirmed = notices = false; another = true;
     site = initialSite();
     secrets = { telegramToken: "", webhookSecret: "", username: "admin", password: MOCK_PASSWORD };
     alertTest = { state: "idle", error: "" };
@@ -324,15 +327,16 @@ export async function startMockHub() {
 
   const allNodes = (includeHist) => {
     const base = buildNodes(tick, trafficScale, includeHist, isAdmin, serverTs).filter((n) => !removed.has(n.id));
-    return [...base, ...created.filter(n => !removed.has(n.id))].filter(n => !subset || subset.includes(n.id)).map(raw => {
+    return [...base, ...created.filter(n => !removed.has(n.id))].filter(n => (!subset || subset.includes(n.id)) && (isAdmin || edits.get(n.id)?.access_state !== 3)).map(raw => {
       const n = { ...raw, ...(edits.get(raw.id) || {}) };
+      if (n.quota_decimal) n.cycle_quota_gb = n.cycle_quota_gb * 1e9 / 2**30;
       const allowed = t => t.scope === "all" || t.ids.includes(n.id) === (t.scope === "only");
       const ids = n.probe_ids ?? pingTargets.filter(allowed).map(t => t.id);
       n.pings = n.pings.filter(p => ids.includes(p.target_id) && pingTargets.some(t => t.enabled && t.id === p.target_id));
       if (isAdmin) n.probe_ids = ids;
       else {
         if (n.public_labels === false) { delete n.group; delete n.tags; }
-        for (const k of ["mute_until","access_state","probe_ids","interfaces","overrides","private_remark","public_labels","net_v1","ip4","ip6",
+        for (const k of ["cpu_quota_milli","disk_free_mib","steal_permille","full_alert","mute_until","access_state","probe_ids","interfaces","overrides","private_remark","public_labels","net_v1","ip4","ip6",
           "effective_interfaces","available_interfaces","applied_interfaces","auto_renew","hidden","kernel","agent_version"]) delete n[k];
       }
       return n;
@@ -341,7 +345,7 @@ export async function startMockHub() {
   const nodeExists = (id) => allNodes(false).some((n) => n.id === id);
 
   const makeState = (includeHist) => ({
-    ...(isAdmin ? { version: "0.2.0" } : {}),
+    ...(isAdmin ? { version: "0.2.0", agent_release:"0.2.0+ext7" } : {}),
     is_admin: isAdmin,
     server_ts: serverTs,
     site: {
@@ -435,18 +439,32 @@ export async function startMockHub() {
           return { start: stop - step, stop, down, up: step - down - (i === 0 ? step / 3 : 0), incidents: down ? 1 : 0 };
         }) });
       }
-      if (range.startsWith("p")) {
-        if (latencyOverride) return send(res, 200, latencyOverride);
+      if (range.startsWith("p") || range.startsWith("q")) {
+        if (latencyOverride && range.startsWith("p")) return send(res, 200, latencyOverride);
         const [step, count] = ({p10m:[60,10],p30m:[60,30],p1h:[60,60],p6h:[180,120],p12h:[300,144],
-          p24h:[600,144],p2d:[1200,144],p4d:[2400,144],p7d:[3600,168],p30d:[14400,180],p1y:[86400,365]})[range];
+          p24h:[600,144],p2d:[1200,144],p4d:[2400,144],p7d:[3600,168],p30d:[14400,180],p1y:[86400,365]})[range.replace(/^q/,"p")];
         const node = allNodes(false).find(n => n.id === histMatch[1]);
-        return send(res, 200, { step, count, start: serverTs - count * step, series: pingTargets
+        const sparse = node.id === "de-02" && step === 60 && count === 60;
+        const observed = sparse ? 4 : count;
+        const end = Math.floor(serverTs/60)*60;
+        const meta = { epoch:7, step, count, end, start:end-count*step };
+        if (range.startsWith("q")) return send(res,200,{...meta, series:pingTargets
           .filter(t => t.enabled && t.carrier && node?.pings.some(p => p.target_id === t.id))
-          .map(({carrier}) => ({ carrier, points: Array.from({length: count}, (_,i) => {
+          .map(({carrier,id,protocol}) => {
+            const sent = 3 * (observed - (carrier === 2 && observed > 4 ? 1 : 0));
+            const lost = carrier === 3;
+            return {carrier,target_id:id,protocol,complete:true, sent, answered:sent - (lost ? 3 : 0),
+              p50:86+carrier*16, p95:carrier===3 ? 169.4 : 93+carrier*16, variation:1.5+carrier*0.6,
+              ...(lost ? {last_loss:meta.start+step*3-1} : {})};
+          })});
+        return send(res, 200, { ...meta, series: pingTargets
+          .filter(t => t.enabled && t.carrier && node?.pings.some(p => p.target_id === t.id))
+          .map(({carrier,id,protocol}) => ({ carrier, target_id:id, protocol, points: Array.from({length: count}, (_,i) => {
             if (i === 2 && carrier === 3) return [i, 3, 0, null];
-            const ms = 86 + carrier * 16 + Math.sin(i * 0.31) * 4 + Math.sin(i + carrier) * 2 + (i % 57 === 15 ? 15 : 0);
+            const offset = node.id.endsWith("01") ? 0 : node.id.endsWith("03") ? 27 : 14;
+            const ms = 86 + offset + carrier * 16 + Math.sin(i * 0.31) * 4 + Math.sin(i + carrier) * 2 + (i % 57 === 15 ? 15 : 0);
             return [i, 3, 3, ms];
-          }).filter(([i]) => i !== 4 || carrier !== 2) })) });
+          }).filter(([i]) => i < observed && (i !== 4 || carrier !== 2)) })) });
       }
       res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
       const data = buildHistory(decodeURIComponent(histMatch[1]), range.replace(/^m/, ""));
@@ -486,6 +504,24 @@ export async function startMockHub() {
           status: k === "renewal" ? 3 : i || recovered ? 1 : 0 };
       }).filter(e => (!kind || e.kind === kind) && (!before || e.id < before));
       return send(res, 200, { events: rows.slice(0,5), more: rows.length > 5 });
+    }
+    if (url.pathname === "/api/admin/security") {
+      if (!isAdmin) return send(res, 401, { error:"unauthorized" });
+      const current = { ref:1, device:"Browser · Linux", created:serverTs - 40, seen:serverTs, expires:serverTs+3600, current:true };
+      if (req.method === "GET") return send(res, 200, {
+        available:true, notify:notices, sessions:another ? [current, {...current,ref:2,current:false}] : [current],
+        events:[{ts:serverTs,kind:"new_device",device:current.device}]
+      });
+      void readBody(req).then(({ action, password, code, enabled }) => {
+        if (action === "verify") {
+          if (password !== MOCK_PASSWORD || code !== "123456") return send(res,403,{error:"invalid_factor"});
+          confirmed = true;
+        } else if (!confirmed) return send(res,403,{error:"verify_required",factor:true});
+        else if (action === "notify") notices = enabled;
+        else if (action === "revoke" || action === "others") another = false;
+        return send(res,200,{ok:true});
+      });
+      return;
     }
     if (url.pathname === "/api/admin/mfa") {
       if (!isAdmin) return send(res, 401, { error: "auth_required" });
@@ -540,7 +576,7 @@ export async function startMockHub() {
         if (op) {
           const id = op[1];
           edits.set(id, { ...edits.get(id), mute_until: body.mute_until ?? 0,
-            ...(body.pause ? { access_state:1, online:false } : {}) });
+            ...(body.archive != null ? { access_state:body.archive ? 3 : 1, hidden:true, online:false } : body.pause ? { access_state:1, online:false } : {}) });
           send(res, 200, { ok:true, revision:bump() });
           pushState();
           return;

@@ -3,7 +3,7 @@ import { test } from "node:test";
 import {
   availability, bucketTone, latencyAxis, latencyPath, latencyRanges, latencySeries, loss, lossSpans, spanReading, percent
 } from "../../src/history.ts";
-import { beijingDay, nodeGroups, summarizeCosts, trafficPair } from "../../src/overview.ts";
+import { beijingDay, nodeGroups, renewalWindow, summarizeCosts, trafficPair } from "../../src/overview.ts";
 
 const part = (up, down, incidents = 0) => ({ start: 0, stop: 3600, up, down, incidents });
 const history = (points, count = 6) => latencySeries({
@@ -134,4 +134,19 @@ test("time coverage is independent of attempts, losses and missing bins", async 
   assert.equal(line.total.answered, 10);
   assert.deepEqual(observed(line.points, {first:1,last:2}), { bins:2, missing:1, coverage:50 });
   assert.deepEqual(observed(line.points, {first:1,last:1}), { bins:1, missing:0, coverage:100 });
+});
+
+test("30-day renewal estimate counts due dates in UTC+8 and marks incomplete amounts", () => {
+  const start = Date.parse("2027-01-31T16:00:00Z") / 1000;
+  const monthly = {price:10,currency:"CAD",bill_cycle:"month",expires_at:"2027-02-01"};
+  const rows = [monthly, {...monthly,bill_cycle:"once"}, {...monthly,expires_at:"2027-02-31"},
+    {...monthly,access_state:3}, {...monthly,expires_at:"2027-03-03"}, {...monthly,expires_at:"2027-01-31"},
+    {...monthly,expires_at:"2027-03-02",currency:"CNY",bill_cycle:"year"}];
+  const result = renewalWindow(rows,start,{CAD:4.5});
+  assert.deepEqual(result.rows.map(r => r.due),["2027-02-01","2027-03-01","2027-03-02"]);
+  assert.equal(result.total,100);
+  const absent = renewalWindow([...rows,{...monthly,price:0,bill_cycle:"year"}],start);
+  assert.equal(absent.missing,3);
+  assert.equal(absent.total,null);
+  assert.equal(renewalWindow([],start).total,null);
 });

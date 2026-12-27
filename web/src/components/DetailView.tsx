@@ -1,3 +1,7 @@
+import { createCursor, stamp } from "./history-hooks";
+import { eventTime, metricRanges as RANGES, preferred, rangeForEvent } from "../inspection";
+import { storageGet, storageSet } from "../theme";
+import { sourcePage } from "../return-place";
 import type { ComponentChildren } from "preact";
 import { useCallback, useEffect, useMemo, useState } from "preact/hooks";
 import type { HistoryRange, HubState, NodeHistoryResponse, ThemeId } from "../types";
@@ -40,14 +44,15 @@ type HistoryState =
   | { kind: "failed"; range: HistoryRange; message: string };
 
 const Back = () => {
-  const label = detail().allNodes;
-  return <a class="bk" href="/" aria-label={label} data-tip={label} onClick={follow}><Icon name="back" size={16} /></a>;
+  const source = sourcePage() ?? "/";
+  const label = source.startsWith("/admin/") ? historyLabels().backEvent : detail().allNodes;
+  return <a class="bk" href={source} aria-label={label} data-tip={label} onClick={follow}><Icon name="back" size={16} /></a>;
 };
 
 /** The performance panels, named here so their boxes hold their place while the chart chunk loads. */
 const CHART_KEYS = ["cpu", "mem", "net"] as const;
 
-const RANGES: HistoryRange[] = ["1h", "24h", "7d", "30d", "1y"];
+const RANGE_PREF = "culse.resources.range";
 /** A range gains a point as often as the tier behind it is written: every minute, ten minutes or hour. */
 const REFRESH_MS: Record<HistoryRange, number> = { "1h": 60_000, "24h": 60_000, "7d": 600_000, "30d": 600_000, "1y": 3_600_000 };
 
@@ -58,12 +63,12 @@ function Row({ k, m, children }: { k: string; m?: boolean; children: ComponentCh
   return <div><dt>{k}</dt><dd class={m ? "detail-mono m" : "detail-mono"}>{children}</dd></div>;
 }
 
-function Gauge({ k, note, v, pct, warnAt, errAt, marker, children }: {
-  k: string; note?: string; v: ComponentChildren; pct: number; warnAt?: number; errAt?: number; marker?: number; children: ComponentChildren;
+function Gauge({ k, note, hint, v, pct, warnAt, errAt, marker, children }: {
+  k: string; note?: string; hint?: string; v: ComponentChildren; pct: number; warnAt?: number; errAt?: number; marker?: number; children: ComponentChildren;
 }) {
   return (
     <div class="gz">
-      <div class="g-k">{k}{note ? <em title={note}>{note}</em> : null}</div>
+      <div class="g-k">{k}{note ? <em title={hint || note}>{note}</em> : null}</div>
       <div class="g-v">{v}</div>
       <Meter pct={pct} warnAt={warnAt} errAt={errAt} marker={marker} label={k} />
       <div class="g-s">{children}</div>
@@ -73,8 +78,11 @@ function Gauge({ k, note, v, pct, warnAt, errAt, marker, children }: {
 
 export function DetailView({ hub, theme, trail, nodeId }: DetailViewProps) {
   const node = hub.nodes.find((n) => n.id === nodeId);
-  const [range, setRange] = useState<HistoryRange>("24h");
-  const [historyState, setHistoryState] = useState<HistoryState>({ kind: "loading", range: "24h" });
+  const clock = useMemo(createCursor, [nodeId]);
+  const [eventAt, setEventAt] = useState(() => eventTime(location.search, hub.server_ts));
+  const [initial] = useState(() => eventAt ? rangeForEvent(eventAt,hub.server_ts) : undefined);
+  const [range, setRange] = useState<HistoryRange>(() => initial ?? preferred(storageGet(RANGE_PREF), RANGES, "24h"));
+  const [historyState, setHistoryState] = useState<HistoryState>({ kind: "loading", range });
   const [chunk, retryChunk] = useLazyChunk(true, loadCharts);
   const [histTry, setHistTry] = useState(0);
 
@@ -170,6 +178,10 @@ export function DetailView({ hub, theme, trail, nodeId }: DetailViewProps) {
   const on = hasLiveMetrics(node);
   const rates = on && !node.net_invalid;
   const disk = diskPercent(node);
+  const quota = hub.is_admin && node.cpu_quota_milli && node.cores && node.cpu_quota_milli < node.cores*1000
+    ? c.cpuLimit + " " + c.cores(node.cpu_quota_milli/1000) : undefined;
+  const free = hub.is_admin && disk !== null && node.disk_free_mib != null
+    ? c.diskFree + " " + columnDigits(fmtBytes(node.disk_free_mib * 2**20),8) : undefined;
   const budget = trafficBudget(node, hub.server_ts);
   const forecast = on && budget?.remaining && node.forecast_day && node.forecast_days &&
     node.forecast_days >= 3 && node.forecast_days <= 7 &&
@@ -183,6 +195,15 @@ export function DetailView({ hub, theme, trail, nodeId }: DetailViewProps) {
 
   return (
     <div class="detail net-first v10">
+      {eventAt != null && <div class="inspect-time" role="status">
+        <span>{historyLabels().locate} · {stamp(eventAt)} UTC+8</span>
+        {hub.server_ts-eventAt >= 365*86400 ? <span>{historyLabels().expired}</span> :
+          eventAt >= Math.floor(hub.server_ts/60)*60 ? <span>{historyLabels().waitMinute}</span> : null}
+        <button type="button" class="btn ghost sm" onClick={() => {
+          history.replaceState(history.state, "", location.pathname);
+          setEventAt(null);
+        }}>{historyLabels().clearEvent} ×</button>
+      </div>}
       <div class="ph">
         <Back />
         {node.region ? <span class="tag">{node.region}</span> : null}
@@ -196,13 +217,15 @@ export function DetailView({ hub, theme, trail, nodeId }: DetailViewProps) {
       </div>
 
       <section class="pane gauges">
-        <Gauge k="CPU" note={node.cores ? c.cores(node.cores) : undefined} v={on ? <Pct value={node.cpu ?? 0} /> : <span class="i3">{NONE}</span>} pct={on ? node.cpu ?? 0 : 0}>
+        <Gauge k="CPU" note={quota || (node.cores ? c.cores(node.cores) : undefined)}
+          hint={quota && node.cores ? c.cores(node.cores) + " · " + quota : undefined} v={on ? <Pct value={node.cpu ?? 0} /> : <span class="i3">{NONE}</span>} pct={on ? node.cpu ?? 0 : 0}>
           {c.load} {on ? `${fmtLoad(node.load1)} ${fmtLoad(node.load5)} ${fmtLoad(node.load15)}` : NONE}
         </Gauge>
         <Gauge k="RAM" v={on ? <Pct value={node.ram_pct ?? 0} /> : <span class="i3">{NONE}</span>} pct={on ? node.ram_pct ?? 0 : 0}>
           {fmtMemPair(on ? node.ram_used_mb : null, node.ram_total_mb)}
         </Gauge>
-        <Gauge k={!on && disk !== null ? c.lastDisk : c.disk} v={disk === null ? NONE : <Pct value={disk} />} pct={disk ?? 0}>
+        <Gauge k={!on && disk !== null ? c.lastDisk : c.disk} note={free}
+          hint={free ? free + " · " + c.diskFreeHint : undefined} v={disk === null ? NONE : <Pct value={disk} />} pct={disk ?? 0}>
           {disk === null ? NONE : fmtDiskPair(node.disk_used_gb, node.disk_total_gb)}
         </Gauge>
         <Gauge
@@ -215,7 +238,7 @@ export function DetailView({ hub, theme, trail, nodeId }: DetailViewProps) {
           marker={node.cycle_quota_gb ? warnPct : undefined}
         >
           {node.cycle_quota_gb ? <>
-            <span class="scope-amount"><span class="scope-used">{fmtBytes(node.cycle_used_bytes)}</span> / {fmtGiB(node.cycle_quota_gb)}</span>
+            <span class="scope-amount"><span class="scope-used">{fmtBytes(node.cycle_used_bytes)}</span> / {fmtGiB(node.cycle_quota_gb, node.quota_decimal)}</span>
           </> : t.noQuota}
           {forecast ? <span class="scope-forecast warn"
             title={`${billingLabel(node.cycle_mode)} · ${historyLabels().basedOn(node.forecast_days!)}`}>
@@ -237,6 +260,8 @@ export function DetailView({ hub, theme, trail, nodeId }: DetailViewProps) {
             {hub.is_admin && node.kernel ? <Row k={t.kernel}>{node.kernel}</Row> : null}
             <Row k={t.uptime}>{on ? fmtUptime(node.uptime) : "—"}</Row>
             <Row k={t.processes} m>{on ? node.processes ?? NONE : NONE}</Row>
+            {hub.is_admin ? <Row k="CPU steal" m>{on && node.steal_permille != null
+              ? `${(node.steal_permille / 10).toFixed(1)}%` : NONE}</Row> : null}
             <Row k={t.diskRead} m>{on && node.disk_read_bps != null ? <Rate bps={node.disk_read_bps} /> : NONE}</Row>
             <Row k={t.diskWrite} m>{on && node.disk_write_bps != null ? <Rate bps={node.disk_write_bps} /> : NONE}</Row>
             <Row k="Swap" m>{node.swap_total_mb ? fmtMemPair(on ? node.swap_used_mb : null, node.swap_total_mb) : <span class="i3">{t.off}</span>}</Row>
@@ -296,17 +321,17 @@ export function DetailView({ hub, theme, trail, nodeId }: DetailViewProps) {
             </Row>
           </dl>
 
-          <LatencyPlot nodeId={node.id} key={node.id} />
+          <LatencyPlot nodeId={node.id} key={node.id} nodes={hub.nodes} clock={clock} eventAt={eventAt} initial={initial} />
         </section>
       </div>
 
       <section class="pane">
         <div class="charts-h">
           <h2>{t.history}</h2>
-          <Seg label={t.rangeLabel} value={range} onChange={setRange} options={RANGES.map((r) => ({ value: r, label: t.range[r] }))} />
+          <Seg label={t.rangeLabel} value={range} onChange={r => { setRange(r); storageSet(RANGE_PREF, r); }} options={RANGES.map((r) => ({ value: r, label: t.range[r] }))} />
         </div>
         {chunk.kind === "ready" ? (
-          <chunk.mod.ScopeCharts state={chartView} theme={theme} onRetry={retryHistory} />
+          <chunk.mod.ScopeCharts cursor={clock} eventAt={eventAt} state={chartView} theme={theme} onRetry={retryHistory} />
         ) : (
           <div class="charts">
             {CHART_KEYS.map((k) => (

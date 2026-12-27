@@ -50,6 +50,106 @@ for (const lang of languages) describe(`node monitoring [${lang}]`, () => {
     await wait(80);
   }
 
+  test("statistics opened after a minute rollover label their own window and leave the snapshot fixed", async () => {
+    hub.reset();
+    await open("/node/de-01",".t10-plot",390);
+    await click(".t10-sample-button");
+    const original = await text(".t10-samples caption");
+    for (let i=0; i<31; ++i) hub.pushTick(); // cross a whole minute at two seconds per frame
+    await click(".t10-samples > .seg button:nth-of-type(2)");
+    await find(".t10-stats");
+    assert.equal(await text(".t10-answered"),"432");
+    await find(".t10-window-note");
+    await click(".t10-samples > .seg button:first-of-type");
+    assert.equal(await text(".t10-samples caption"), original);
+  });
+
+  test("percentiles state sample size and flag estimates from very few replies", async () => {
+    hub.reset();
+    await open("/node/de-02",".t10-plot",320);
+    await click(".t10-time .seg button:first-of-type");
+    await page.waitFor("localStorage.getItem('culse.latency.range')==='1h'");
+    await click(".t10-sample-button");
+    await click(".t10-samples > .seg button:nth-of-type(2)");
+    await find(".t10-low-count");
+    assert.equal(await text(".t10-stats tbody tr:last-child .t10-answered"), "9");
+    await checkWidth();
+  });
+
+  test("inspection uses exact statistics, aligned comparisons and stable chart height", async () => {
+    hub.reset();
+    await open("/node/de-01",".t10-plot",390);
+    const height = () => page.eval("return document.querySelector('.net-pane').offsetHeight");
+    const base = await height();
+    await click(".t10-sample-button");
+    await click(".t10-samples > .seg button:nth-of-type(2)");
+    await find(".t10-stats");
+    assert.match(await text(".t10-stats"),/169\.4/);
+    assert.equal(await text(".t10-stats tbody tr:first-child .t10-answered"), "432");
+    assert.equal(await text(".t10-stats tbody tr:last-child .t10-answered"), "429");
+    assert.ok(!await page.eval("return !!document.querySelector('.t10-low-count')"));
+    assert.equal(await height(),base);
+    await click(".t10-samples > .seg button:nth-of-type(3)");
+    await find(".t10-choice");
+    await click(".t10-peers .seg button:nth-of-type(3)");
+    await page.eval(`
+      const [a,b] = document.querySelectorAll('.t10-choice select');
+      const other = [...b.options].find(o => !o.disabled && o.value && o.value !== a.value);
+      if (!other) throw Error('no third peer');
+      b.value=other.value;
+      b.dispatchEvent(new Event('change',{bubbles:true}));
+    `);
+    await click(".t10-choice .btn");
+    await expectCount(".comparing .t10-stroke",3);
+    await expectCount(".comparing .t10-loss-note span",3);
+    assert.match(await text(".comparing .t10-loss-note"), /%/);
+    assert.equal(await height(),base);
+    for (const w of [320,390,768,1024,1440]) {
+      await page.setViewport(w,870,1);
+      await checkWidth();
+      assert.ok(await page.eval("const n=document.querySelector('.t10-legend'); return n.scrollWidth <= n.clientWidth+1"));
+      assert.ok(await page.eval(`const n=document.querySelector('.comparing .t10-loss-note');
+        return n.offsetWidth > 0 && n.parentElement.scrollWidth <= n.parentElement.clientWidth + 1 &&
+          [...n.children].every(c => c.scrollWidth <= c.clientWidth+1);`), "numbered loss labels fit at "+w);
+    }
+    await click(".t10-exit");
+    await expectCount(".t10-stroke",3);
+    await click(".t10-time .seg button:first-of-type");
+    await page.waitFor("localStorage.getItem('culse.latency.range')==='1h'");
+    await click(".charts-h .seg button:nth-of-type(3)");
+    await page.waitFor("localStorage.getItem('culse.resources.range')==='7d'");
+    await page.goto(hub.url+"/node/de-02");
+    await find(".t10-time .seg button:first-of-type[aria-checked=true]");
+    await find(".charts-h .seg button:nth-of-type(3)[aria-checked=true]");
+  });
+
+  test("inspection keeps the selected board card in memory and restores the event source", async () => {
+    hub.reset();
+    await open("/",".nc");
+    await input("#culse-search","de-01");
+    await expectCount(".nc",1);
+    await click(".nc");
+    await find(".t10-plot");
+    await click(".detail .bk");
+    await find(".nc");
+    await expectCount(".nc",1);
+    assert.equal(await page.eval('return document.querySelector("#culse-search").value'),"de-01");
+    await open("/admin/nodes/de-01/alerts",".r7-event");
+    await click(".r7-event");
+    await click(".r7-story a");
+    await find(".inspect-time");
+    assert.match(await page.eval("return location.search"),/^\?at=\d+$/);
+    await click(".t10-time .seg button:nth-of-type(2)");
+    await click(".inspect-time button");
+    hub.pushTick(1);
+    await wait(170);
+    assert.equal(await page.eval("return location.search"),"");
+    await find(".t10-time .seg button:nth-of-type(2)[aria-checked=true]");
+    await click(".detail .bk");
+    await find(".r7-story");
+    await checkWidth();
+  });
+
   test("quota forecast stays on one line and disappears when metrics go stale", async () => {
     hub.reset();
     const today = Math.floor(Date.now()/86400000)*86400;
@@ -115,6 +215,37 @@ for (const lang of languages) describe(`node monitoring [${lang}]`, () => {
     await expectCount(".nc",1);
     assert.match(await text(".a5-money b"),/12\.00/);
     assert.equal(await text(".f6-rate"),undefined);
+  });
+
+  test("private addresses can be omitted from the list and decimal quotas round-trip", async () => {
+    hub.reset();
+    await open("/admin/nodes", ".p9-ident .ip",390);
+    await click(".mask-address");
+    await expectCount(".p9-ident .ip",0);
+    assert.doesNotMatch(await text(".p9-nodes"),/198\.51\.100\./);
+    await checkWidth();
+    await page.goto(hub.url + "/admin/nodes");
+    await find(".mask-address[aria-pressed=true]");
+    await expectCount(".p9-ident .ip",0);
+    await click(".mask-address");
+    await find(".p9-ident .ip");
+    await open("/admin/nodes/de-02",".quota-option",390);
+    const field = ".sheet .sec:nth-of-type(3) .combo";
+    await input(field+" input", "1000");
+    await select(field+" .sel-b", 3);
+    await click(".quota-option .sw");
+    assert.match(await text(".quota-option"),/931\.32 GiB/);
+    await click(".sheet-f .primary");
+    await find(".sheet-f .primary.is-done");
+    const body=write("/api/admin/nodes");
+    assert.equal(body.traffic_quota_gb,1000);
+    assert.equal(body.quota_decimal,true);
+    assert.equal(body.full_alert,true);
+    await page.goto(hub.url+"/admin/nodes/de-02");
+    await find(".quota-option .sw[aria-checked=true]");
+    assert.match(await text(field),/TB/);
+    assert.equal(await page.eval(`return ${el(field+" input")}.value`),"1");
+    await checkWidth();
   });
 
   test("a node can use inbound billing, two acknowledged links, selected probes and independent limits", async () => {
@@ -439,6 +570,40 @@ for (const lang of languages) describe(`node monitoring [${lang}]`, () => {
       assert.deepEqual(await layout(),opened);
       await checkWidth();
     }
+  });
+
+  test("connections share the network chart, UTC cursor and fixed panel height", async () => {
+    hub.reset();
+    await open("/node/de-01",".chart-toggle");
+    await find(".t10-plot");
+    const layout = () => page.eval("return [...document.querySelectorAll('.chart')].map(el => el.offsetHeight)");
+    const initial = await layout();
+    await click(".chart-toggle");
+    await page.waitFor("document.querySelector('.chart:nth-child(3) .lg')?.textContent.includes('TCP')");
+    assert.deepEqual(await layout(),initial);
+    for (const width of [1440,390,320]) {
+      await page.setViewport(width,900,1);
+      const pointer = async (s,ratio) => {
+        const pt = await page.eval(`const node=${el(s)}; node.scrollIntoView({block:'center'});
+          const box=node.getBoundingClientRect();return [box.left+box.width*${ratio},box.top+box.height/2]`);
+        await page.mouseMove(...pt);
+      };
+      const before = await layout();
+      await pointer(".chart:nth-child(3) canvas",.54);
+      await find(".t10-marker");
+      await expectCount(".chart-ro",3);
+      assert.match(await text(".chart:nth-child(3) .chart-ro"),/TCP.*UDP/);
+      assert.deepEqual(await layout(),before);
+      await page.mouseMove(1,1);
+      await pointer(".t10-plot",.52);
+      await expectCount(".chart-ro",3);
+      assert.match(await text(".chart:nth-child(3) .chart-ro"),/TCP.*UDP/);
+      assert.deepEqual(await layout(),before);
+      await checkWidth();
+      await page.mouseMove(1,1);
+    }
+    await click(".chart-toggle");
+    await page.waitFor("document.querySelector('.chart-toggle').textContent.includes('/s')");
   });
 
   test("hovered chart readouts fit and leave each plot in place", async () => {

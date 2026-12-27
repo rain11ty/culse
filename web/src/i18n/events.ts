@@ -10,7 +10,7 @@ export const eventLabels = defineMessages({
   resource: "资源",
   access: "管理", actions: {
     issued: "已签发注册码", revoked: "注册码已撤销", redeemed: "已兑换，等待上报", connected: "首次上报成功",
-    rotated: "已重新签发凭据", paused: "已停用 Agent", quiet: "开启维护静默", resumed: "维护结束"
+    rotated: "已重新签发凭据", archived: "已归档", restored: "已恢复，等待重新接入", paused: "已停用 Agent", quiet: "开启维护静默", resumed: "维护结束"
   },
   renewal: "续费",
   filter: "事件类型",
@@ -52,7 +52,7 @@ export const eventLabels = defineMessages({
   resource: "Resource",
   access: "Admin", actions: {
     issued: "Registration issued", revoked: "Registration revoked", redeemed: "Redeemed, awaiting metrics", connected: "First report received",
-    rotated: "Credentials replaced", paused: "Agent disabled", quiet: "Maintenance started", resumed: "Maintenance ended"
+    rotated: "Credentials replaced", archived: "Archived", restored: "Restored, awaiting reconnection", paused: "Agent disabled", quiet: "Maintenance started", resumed: "Maintenance ended"
   },
   renewal: "Renewal",
   filter: "Event type",

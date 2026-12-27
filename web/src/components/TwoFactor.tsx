@@ -126,6 +126,7 @@ export function TwoFactor({ user, disabled, onStatus, onEditing }: {
       </> : <button class="btn mfa-begin" type="button" disabled={disabled} onClick={() => switchMode("begin")}>{t.begin}</button>)}
       {status && !status.supported && <span class="i3">{t.unavailable}</span>}
     </div>
+    {status?.enabled && status.remaining <= 2 && !mode && <p class="note warn" role="status">{t.low}</p>}
     {mode && <div class="mfa-body" ref={controls}>
       {mode === "disable" && <span>{t.disableHelp}</span>}
       {mode === "renew" && <span>{t.renewHelp}</span>}

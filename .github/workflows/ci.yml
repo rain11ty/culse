@@ -115,7 +115,8 @@ jobs:
           export PKG_CONFIG_PATH="$HOME/mbedtls/lib/pkgconfig"
           pkg-config --modversion mbedtls
           make HAVE_MBEDTLS=1 all check-symbols test-asan
-          node tests/mfa_smoke.mjs
+          python3 tests/check_backup_test.py
+          CULSE_BACKUP_CHECK=scripts/check_backup.py node tests/mfa_smoke.mjs
 
   gcc-analyzer:
     name: GCC -fanalyzer (non-blocking)
@@ -185,6 +186,9 @@ jobs:
           grep -q 'mbedtls=' /tmp/hub.ver && ! grep -q 'mbedtls=disabled' /tmp/hub.ver
           grep -q 'maxminddb=' /tmp/hub.ver && ! grep -q 'maxminddb=disabled' /tmp/hub.ver
           "$AGENT" --version | tee /tmp/agent.ver
+          expected="$(awk -F '"' '/^#define CULSE_VERSION / {v=$2} /^#define CULSE_AGENT_RELEASE / {print v $2}' include/culse/version.h)"
+          test -n "$expected"
+          test "$(awk 'NR==1 {print $2}' /tmp/agent.ver)" = "$expected"
           grep -q 'mbedtls=' /tmp/agent.ver && ! grep -q 'mbedtls=disabled' /tmp/agent.ver
 
           TMPD="$(mktemp -d)"
@@ -250,3 +254,75 @@ jobs:
           node web/scripts/verify-bundle.mjs
           cd web
           node --test --test-concurrency=1 --test-timeout=60000 --test-name-pattern=E2E-AD-JOIN e2e/admin.test.mjs
+
+  paired-hub:
+    name: Paired Hub (${{ matrix.arch }})
+    needs: enrollment
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-26.04-arm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "26"
+
+      - name: Download both native builds from this run
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: culse-linux-*-musl
+          path: paired
+          merge-multiple: true
+
+      - name: Keep only the matching native Agent pair in the build context
+        run: |
+          mkdir verified-agents
+          for arch in amd64 arm64; do
+            install -m 0644 "paired/culse-agent-linux-$arch" verified-agents/
+          done
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build SSH-admin Hub with both Agents (${{ matrix.arch }})
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: packaging/Dockerfile.alpine-build
+          platforms: linux/${{ matrix.arch }}
+          build-contexts: |
+            agent-pair=./verified-agents
+          build-args: |
+            AGENT_BUNDLE=agent-pair
+            VITE_ADMIN_LOOPBACK_ONLY=1
+          outputs: type=local,dest=dist-${{ matrix.arch }}
+          cache-from: type=gha,scope=alpine-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=alpine-${{ matrix.arch }}
+
+      - name: Test both embedded downloads on a loopback-only Hub
+        run: |
+          mkdir output
+          arch="${{ matrix.arch }}"
+          hub="culse-hub-linux-$arch-paired"
+          install -m 0755 "dist-$arch/culse-hub" "output/$hub"
+          node scripts/check_paired.mjs "output/$hub" verified-agents "paired/culse-hub-linux-$arch" output/manifest.json
+          cp packaging/reverse-proxy/nginx.conf.example output/
+          (cd output && sha256sum "$hub" manifest.json nginx.conf.example > SHA256SUMS)
+          echo "No deployment or service restart is run by this workflow." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload paired Hub and checksums (${{ matrix.arch }})
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: culse-hub-linux-${{ matrix.arch }}-paired
+          path: output/
+          retention-days: 7

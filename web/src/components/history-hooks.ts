@@ -4,6 +4,36 @@ import { historyLabels } from "../i18n/history";
 import { lang } from "../i18n";
 import type { LatencyRange } from "../types";
 
+/** Shared only by the mounted detail page. Pointer moves never invalidate the board. */
+export function createCursor() {
+  type Source = "latency" | "metrics";
+  const values: Record<Source, number | null> = { latency:null, metrics:null };
+  const listeners = new Set<(at: number | null) => void>();
+  return {
+    current: () => values.metrics ?? values.latency,
+    publish(from: Source, at: number | null) {
+      if (values[from] === at) return;
+      values[from] = at;
+      listeners.forEach(fn => fn(this.current()));
+    },
+    subscribe(fn: (at: number | null) => void) {
+      listeners.add(fn);
+      fn(this.current());
+      return () => { listeners.delete(fn); };
+    }
+  };
+}
+export type ChartCursor = ReturnType<typeof createCursor>;
+
+export function useSharedTime(cursor: ChartCursor, source: "latency" | "metrics") {
+  const [ts, set] = useState(cursor.current);
+  useEffect(() => {
+    const unsubscribe = cursor.subscribe(set);
+    return () => { unsubscribe(); cursor.publish(source, null); };
+  }, [cursor, source]);
+  return ts;
+}
+
 export function rangeLabel(r: LatencyRange) {
   const t = historyLabels();
   const unit = r.endsWith("m") ? t.minute : r.endsWith("h") ? t.hour : r.endsWith("d") ? t.day : t.year;
@@ -33,7 +63,7 @@ export function useWindowData<T>(key: string, read: (signal: AbortSignal) => Pro
     }
     function load() {
       cancel();
-      if (document.hidden) return;
+      if (delay > 0 && document.hidden) return;
       const controller = new AbortController();
       ac = controller;
       timeout = window.setTimeout(() => controller.abort(), 15_000);
@@ -44,10 +74,11 @@ export function useWindowData<T>(key: string, read: (signal: AbortSignal) => Pro
       }).finally(() => {
         if (ac !== controller) return;
         clearTimeout(timeout);
-        timer = window.setTimeout(load, delay);
+        if (delay > 0) timer = window.setTimeout(load, delay);
       });
     }
-    document.addEventListener("visibilitychange", load);
+    // A zero interval is a frozen snapshot requested by an explicit user action.
+    if (delay > 0) document.addEventListener("visibilitychange", load);
     load();
     return () => {
       document.removeEventListener("visibilitychange", load);

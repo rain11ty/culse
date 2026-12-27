@@ -327,7 +327,12 @@ static void test_storage_rollup_ledger_backup(void) {
     culse_ledger_apply_sample(&roll, next_cycle + 30, 1U, "boot-3", 0x2222ULL, 9500ULL, 9500ULL);
     assert(roll.rx_bytes == 50ULL && roll.total_rx == 850ULL && roll.total_tx == 630ULL);
     /* The two admin corrections are independent of each other */
+    roll.alerted_pct = 85;
     culse_ledger_set_usage(&roll, "at-vie", next_cycle + 40, 1U, 7ULL, 9ULL);
+    assert(roll.alerted_pct == 85); /* a same-cycle edit does not re-arm a delivered alert */
+    culse_traffic_ledger_t adjusted = roll;
+    culse_ledger_set_usage(&adjusted, "at-vie", next_cycle+32*86400, 1U, 10, 20);
+    assert(!adjusted.alerted_pct);
     assert(roll.rx_bytes == 7ULL && roll.tx_bytes == 9ULL && roll.total_rx == 850ULL && roll.total_tx == 630ULL);
     culse_ledger_set_total(&roll, "at-vie", 123456789012ULL, 98765432109ULL);
     assert(roll.rx_bytes == 7ULL && roll.tx_bytes == 9ULL);
@@ -968,6 +973,31 @@ static void test_rollup_resumes(void) {
 
     /* A clock that went back finishes in one step too */
     assert(culse_storage_rollup_step(db, now - 86400LL, &more) == CULSE_OK && !more);
+
+    /* Purge a backlog in bounded turns. Fresh writes and their ledger may
+     * still commit between steps. Expiring the trace retains the minute. */
+    raw_exec(db_path, "WITH RECURSIVE r(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM r WHERE i<1199)"
+        " INSERT INTO ping_1m(node_id,target_id,ts,rtt_us,ok) SELECT 'stale',1,60*i,1000,1 FROM r;");
+    culse_ping_row_t sample = {.node_id="rs-1", .target_id=1, .ts=now-2*86400, .interval=30, .ok=1, .rtt_us=500};
+    assert(culse_storage_flush_batch(db,NULL,0,&sample,1,NULL,0)==CULSE_OK);
+    assert(culse_storage_rollup_and_prune(db,now-86400)==CULSE_OK);
+    raw_exec(db_path,"WITH RECURSIVE r(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM r WHERE i<1199)"
+        " INSERT INTO ping_1m(node_id,target_id,ts,rtt_us,ok) SELECT 'stale',1,60*i,1000,1 FROM r;");
+    sample.ts=now-2*86400+3600;
+    assert(culse_storage_flush_batch(db,NULL,0,&sample,1,NULL,0)==CULSE_OK);
+    assert(culse_storage_rollup_step(db,now-86400,&more)==CULSE_OK && more);
+    assert(raw_int(db_path,"SELECT count(*) FROM ping_1m WHERE node_id='stale'")==688);
+    culse_traffic_ledger_t bill={.node_id="rs-1",.cycle_key=202612,.rx_bytes=1234};
+    assert(culse_storage_flush_batch(db,NULL,0,NULL,0,&bill,1)==CULSE_OK);
+    assert(culse_storage_rollup_step(db,now-86400,&more)==CULSE_OK && more);
+    assert(raw_int(db_path,"SELECT count(*) FROM ping_1m WHERE node_id='stale'")==176);
+    assert(culse_storage_rollup_step(db,now-86400,&more)==CULSE_OK && !more);
+    assert(raw_int(db_path,"SELECT count(*) FROM ping_1m WHERE node_id='stale'")==0);
+    assert(raw_int(db_path,"SELECT rx_bytes FROM traffic_ledger WHERE node_id='rs-1'")==1234);
+    assert(raw_int(db_path,"SELECT count(*) FROM ping_1m WHERE trace IS NOT NULL")==1);
+    assert(culse_storage_rollup_and_prune(db,now)==CULSE_OK);
+    assert(raw_int(db_path,"SELECT count(*) FROM ping_1m WHERE trace IS NOT NULL")==0);
+    assert(raw_int(db_path,"SELECT count(*) FROM ping_1m WHERE node_id='rs-1'")==2);
     culse_storage_close(db);
     unlink_db(db_path);
 #endif
@@ -1673,7 +1703,7 @@ static void test_hub_agent_e2e_and_projection(void) {
     /* A loopback peer is never presented as the node's address */
     assert(strstr(resp, "\"ip4\":\"127.0.0.1\"") == NULL);
     /* Back-office fields: agent version from HELLO, renew flag, login name, GeoIP download state */
-    assert(strstr(resp, "\"agent_version\":\"" CULSE_VERSION "\"") != NULL);
+    assert(strstr(resp, "\"agent_version\":\"" CULSE_AGENT_RELEASE "\"") != NULL);
     assert(strstr(resp, "\"agent_version\":\"\"") != NULL); /* priv-1 never said HELLO */
     assert(strstr(resp, "\"auto_renew\":false") != NULL);
     assert(strstr(resp, "\"admin_username\":\"admin\"") != NULL);
@@ -2565,7 +2595,7 @@ static void test_mmdb_download(void) {
     for (int i = 0; i < 40 && !geo_online; i++) {
         sleep_ms(100);
         assert(http_call(port, "GET", "/api/state", sid, NULL, resp, sizeof(resp), NULL, 0U) == 200);
-        geo_online = strstr(resp, "\"online\":true") != NULL && strstr(resp, "\"agent_version\":\"" CULSE_VERSION "\"") != NULL;
+        geo_online = strstr(resp, "\"online\":true") != NULL && strstr(resp, "\"agent_version\":\"" CULSE_AGENT_RELEASE "\"") != NULL;
     }
     assert(geo_online);
     /* No database, no region, whatever the request tried to set */
@@ -5969,6 +5999,17 @@ static void test_backup_off_loop(void) {
     culse_storage_set_backup_delay_ms(0U);
     assert(http_call_raw(port, "GET", "/api/admin/backup", req.ck, NULL, req.buf, 1024U * 1024U, &req.len) == 200);
 
+    /* An export that is still being prepared must not go to a revoked session. */
+    culse_storage_set_backup_delay_ms(900U);
+    assert(pthread_create(&bth, NULL, backup_req_thread, &req) == 0);
+    sleep_ms(200);
+    assert(http_call(port, "POST", "/api/logout", sid, "{}", resp, sizeof(resp), NULL, 0U) == 200);
+    (void)pthread_join(bth, NULL);
+    assert(req.status == 401 && !dir_has_backup_file(dir));
+    assert(http_call(port, "POST", "/api/login", NULL, "{\"username\":\"admin\",\"password\":\"bkoff-admin-pass\"}",
+                     resp, sizeof(resp), sid, sizeof(sid)) == 200);
+    (void)snprintf(req.ck, sizeof(req.ck), "Cookie: culse_sid=%s\r\n", sid);
+
     /* 3. A hub stopped while a copy is being made leaves no file behind */
     culse_storage_set_backup_delay_ms(800U);
     assert(pthread_create(&bth, NULL, backup_req_thread, &req) == 0);
@@ -6012,7 +6053,7 @@ static void settle_reports(culse_hub_t *h) {
 static void settle_events(culse_hub_t *h) {
     for (int i = 0; i < 400; i++) {
         hub_poll_events(h);
-        if (!h->event_count && !h->outage_work) return;
+        if (!h->event_count && !h->outage_work && !h->recovery_count) return;
         sleep_ms(10);
     }
     assert(false);
@@ -6061,6 +6102,7 @@ static void check_shared_target(culse_hub_t *h, alert_srv_t *srv, int64_t now) {
     hub_check_resources(h, second, b, 115000);
     assert(second->resources[0].incident && !h->event_count);
     assert(hub_notify_offline(h, second, 115000, now+130) && !h->event_count);
+    second->last_metric_ms = culse_now_mono_ms();
     assert(hub_maintenance(h, b, 0, now+200));
     settle_events(h);
     expect_webhook(srv, ++wh, "maintenance_end", "CPU");
@@ -6081,6 +6123,53 @@ static void check_shared_target(culse_hub_t *h, alert_srv_t *srv, int64_t now) {
     unsigned after_tg, after_wh;
     alert_srv_counts(srv, &after_tg, &after_wh);
     assert(after_wh == wh && after_tg > tg);
+    /* When maintenance expires during a reconnect, wait for fresh evidence.
+     * A still-high metric must not disappear, or send twice. */
+    assert(hub_maintenance(h, b, now+600, now+510));
+    second->metrics.cpu_permille = 990;
+    hub_check_resources(h, second, b, 130000);
+    hub_check_resources(h, second, b, 135000);
+    assert(second->resources[0].incident);
+    second->presence = CULSE_NODE_OFFLINE_GRACE;
+    hub_operations_tick(h, now+600, 140000);
+    assert(!h->event_count && !b->mute_until);
+    second->presence = CULSE_NODE_ONLINE;
+    second->last_metric_ms = 0;
+    hub_check_resources(h, second, b, 145000);
+    settle_events(h);
+    expect_webhook(srv, ++wh, "resource_high", "beta");
+    hub_check_resources(h, second, b, 150000);
+    assert(!h->event_count);
+    assert(hub_maintenance(h, b, now+700, now+630));
+    second->presence = CULSE_NODE_OFFLINE_GRACE;
+    hub_operations_tick(h, now+700, 151000);
+    second->presence = CULSE_NODE_ONLINE;
+    second->metrics.cpu_permille = 200;
+    hub_check_resources(h, second, b, 155000);
+    hub_check_resources(h, second, b, 160000);
+    assert(!second->resources[0].incident && !h->event_count);
+    /* Stale heartbeats at expiry are not evidence of an outstanding incident.
+     * Wait for a real probe before announcing or discarding it. */
+    assert(hub_maintenance(h, b, now+880, now+710));
+    for (int i=0; i<3; ++i) hub_check_quality(h, second, &p, &fail, now+720+i*30, 160000);
+    assert(second->quality[0].since);
+    hub_operations_tick(h, now+880, 170000);
+    assert(!second->quality[0].notified && second->quality[0].resume && !h->event_count);
+    hub_check_resources(h, second, b, 175000);
+    assert(!h->event_count);
+    hub_check_quality(h, second, &p, &fail, now+900, 175000);
+    settle_events(h);
+    expect_webhook(srv, ++wh, "network_high", "beta");
+    hub_check_quality(h, second, &p, &fail, now+930, 176000);
+    assert(!h->event_count && !second->quality[0].due_ms);
+    assert(hub_maintenance(h, b, now+1050, now+950));
+    second->presence = CULSE_NODE_OFFLINE_GRACE;
+    hub_operations_tick(h, now+1050, 180000);
+    second->presence = CULSE_NODE_ONLINE;
+    hub_check_resources(h, second, b, 181000);
+    hub_check_quality(h, second, &p, &good, now+1060, 181000);
+    hub_check_quality(h, second, &p, &good, now+1090, 182000);
+    assert(!second->quality[0].since && !second->quality[0].resume && !h->event_count);
 }
 
 static void test_outage_history(void) {
@@ -6204,6 +6293,18 @@ static void test_outage_history(void) {
     hub_check_resources(h, lv, &h->cfg.nodes[0], 11000);
     assert(raw_int(path,"SELECT count(*) FROM node_events WHERE detail='CPU' AND status=1") == 1);
     assert(!raw_int(path,"SELECT count(*) FROM node_events WHERE detail='CPU' AND status=0"));
+    /* A shared alarm waiting for its grouping deadline closes even when the
+     * transport cannot accept its initial notification. */
+    h->cfg.rules.network_enabled = true;
+    h->cfg.rules.network_mask = 4;
+    h->cfg.rules.network_count = 3;
+    lv->presence = CULSE_NODE_ONLINE;
+    culse_ping_cfg_t congested = { .id=63, .carrier=3, .interval_sec=30, .enabled=true };
+    culse_ping_sample_t up = { .target_id=63, .ok=1, .rtt_us=2000 };
+    lv->quality[2] = (struct culse_quality_watch){.id=63, .since=now-60, .due_ms=15000, .good=1};
+    hub_check_quality(h, lv, &congested, &up, now, 12000);
+    assert(!lv->quality[2].since && !lv->quality[2].due_ms && !lv->quality[2].notified);
+    assert(raw_int(path,"SELECT count(*) FROM alert_events WHERE kind='network_high' AND duration=60") == 1);
     /* The worker can drain before the loop collects its receipts. Preserve
      * the report intent until there is room to record the delivery. */
     unsigned before_tg, before_wh;
@@ -6250,11 +6351,11 @@ static void test_outage_history(void) {
     lv->metrics.cpu_permille = 300;
     hub_check_resources(h, lv, &h->cfg.nodes[0], 7000);
     hub_check_resources(h, lv, &h->cfg.nodes[0], 11000);
-    assert(lv->resources[0].alerted);
+    assert(!lv->resources[0].alerted && h->recovery_count == 1);
     assert(!raw_int(path, "SELECT COUNT(*) FROM alert_events WHERE kind='resource_recovered'"));
     alert_srv_set(&srv, 403, 200, false);
     settle_events(h);
-    assert(!lv->resources[0].route.accepted[0] && lv->resources[0].route.accepted[1]);
+    assert(!h->recovery_count && !lv->resources[0].route.waiting);
     hub_check_resources(h, lv, &h->cfg.nodes[0], 13000);
     settle_events(h);
     assert(!lv->resources[0].alerted);
@@ -6279,7 +6380,29 @@ static void test_outage_history(void) {
     assert(!lv->quality[0].since && !lv->quality[0].notified);
     assert(!raw_int(path, "SELECT COUNT(*) FROM alert_events WHERE kind='network_recovered'"));
 
-    check_shared_target(h, &srv, now + 300);
+    /* Delay both receipts past the observed recovery. A second failure
+     * must open its own incident before the first receipt arrives. */
+    alert_srv_set(&srv, 403, 200, true);
+    point.ok = 0;
+    for (int i=5; i<8; ++i) hub_check_quality(h, lv, &target, &point, now+i*60, 13000);
+    assert(lv->quality[0].route.waiting);
+    point.ok = 1;
+    for (int i=8; i<10; ++i) hub_check_quality(h, lv, &target, &point, now+i*60, 13000);
+    assert(!lv->quality[0].since && !lv->quality[0].notified);
+    point.ok = 0;
+    for (int i=10; i<13; ++i) hub_check_quality(h, lv, &target, &point, now+i*60, 13000);
+    assert(lv->quality[0].since == now+720 && lv->quality[0].route.waiting);
+    alert_srv_set(&srv, 403, 200, false);
+    settle_events(h);
+    assert(lv->quality[0].route.accepted[1]);
+    assert(raw_int(path, "SELECT COUNT(*) FROM alert_events WHERE kind='network_recovered'") == 1);
+    assert(raw_int(path, "SELECT duration FROM alert_events WHERE kind='network_recovered' AND channel=1") == 120);
+    point.ok = 1;
+    for (int i=13; i<15; ++i) hub_check_quality(h, lv, &target, &point, now+i*60, 13000);
+    settle_events(h);
+    assert(raw_int(path, "SELECT COUNT(*) FROM alert_events WHERE kind='network_recovered'") == 2);
+
+    check_shared_target(h, &srv, now + 1000);
     culse_event_t e = { .ts = now, .kind = "test", .state = CULSE_EVENT_QUEUED };
     for (size_t i = 0; i < CULSE_EVENT_LIMIT + 2; i++) assert(culse_storage_event_add(h->storage, &e));
     assert(raw_int(path, "SELECT COUNT(*) FROM alert_events") == CULSE_EVENT_LIMIT);

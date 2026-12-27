@@ -403,7 +403,87 @@ for (const LANG of LANGS) describe(`culse back office [${LANG}]`, () => {
     await click(".ops-pause");
     await page.waitFor("document.querySelector('.ops-paused')");
     assert.ok(hub.requests.at(-1).body.pause);
+    await click(".ops-archive");
+    await sleep(550);
+    await click(".ops-archive");
+    await page.waitFor('location.pathname === "/admin/nodes" && document.querySelector(".archive-list .fold-b")');
+    await click(".archive-list .fold-b");
+    await click(".ops-restore");
+    await sleep(550);
+    await click(".ops-restore");
+    await page.waitFor('!document.querySelector(".archive-list")');
+    assert.equal(hub.requests.at(-1).body.archive, false);
+    assert.ok(await page.eval('return !!document.querySelector(".agent-versions")'),
+      "The separate Agent version panel stays available after restoring the last archive");
     hub.reset();
+  });
+
+  test("compact renewal plan and private capacity labels fit a narrow screen", async () => {
+    hub.reset();
+    try {
+      const soon = new Date(Date.now()+86400000*6).toISOString().slice(0,10);
+      hub.showOnly(["de-01","de-02","de-03"]);
+      hub.setNode("de-01", { price:45,currency:"CAD",bill_cycle:"year",expires_at:soon,
+        cores:4,cpu_quota_milli:1500,disk_free_mib:768,steal_permille:23,online:true,metric_age_sec:0 });
+      hub.setNode("de-02", { price:0,bill_cycle:"year",expires_at:soon });
+      hub.setNode("de-03", { access_state:3,price:500,bill_cycle:"year",expires_at:soon });
+      await open("/admin/nodes",LANG,320);
+      await page.eval("document.querySelector('.renewal-plan .fold-b').click()");
+      await page.waitFor("document.querySelectorAll('.renewal-plan .session-row').length===2");
+      const plan = await page.eval("return document.querySelector('.renewal-plan').textContent");
+      assert.match(plan,/210\.15/);
+      assert.doesNotMatch(plan,/500/);
+      assert.ok(await page.eval("return document.documentElement.scrollWidth<=innerWidth"));
+      await page.goto(hub.url+"/node/de-01");
+      await page.waitFor("document.querySelector('.gz:nth-child(3) em')");
+      assert.match(await page.eval("return document.querySelector('.gz:first-child em').textContent"), /1\.5/);
+      assert.match(await page.eval("return document.querySelector('.gz:nth-child(3) em').textContent"),/768/);
+      assert.ok(await page.eval("return document.documentElement.scrollWidth<=innerWidth"));
+    } finally { hub.reset(); }
+  });
+
+  test("E2E-AD-JOIN-VERSION: local updates use only the matching installer and no grant", async () => {
+    hub.reset();
+    await open("/admin/nodes", LANG, 390);
+    await page.eval('document.querySelector(".agent-versions .fold-b").click()');
+    await page.waitFor('document.querySelector(".agent-versions .session-row")');
+    if (!BUNDLED) return;
+    await setInput(".update-host","example.test");
+    await page.waitFor('document.querySelector(".update-show")');
+    await page.eval('document.querySelector(".update-show").click()');
+    await page.waitFor('document.querySelector(".agent-versions pre")');
+    const command = await page.eval('return document.querySelector(".agent-versions pre").textContent');
+    assert.match(command,/--upgrade-agent/);
+    assert.doesNotMatch(command,/--enroll|--token|culse_join_/);
+    assert.ok(!hub.requests.some(r=>r.path.endsWith("/enrollment")));
+    assert.ok(await page.eval("return document.documentElement.scrollWidth <= innerWidth"));
+  });
+
+  test("security inventory requires confirmation, cancels safely and revokes a single session", async () => {
+    hub.reset();
+    try {
+      await open("/admin/settings", LANG, 390);
+      const click = async (sel) => {
+        await page.waitFor(`document.querySelector(${JSON.stringify(sel)})?.disabled === false`);
+        await page.eval(`document.querySelector(${JSON.stringify(sel)}).click()`);
+      };
+      await click(".session-open");
+      await click(".session-end");
+      await click(".verify-gate button.btn[type=button]");
+      await page.waitFor('!document.querySelector(".verify-gate") && document.querySelector(".session-end")');
+      await click(".session-end");
+      await page.waitFor(`document.querySelector(".verify-gate[open] .verify-password")`);
+      await setInput(".verify-password", MOCK_PASSWORD);
+      await setInput(".verify-gate .mfa-code", "100000");
+      await click(".verify-gate button[type=submit]");
+      await page.waitFor('document.querySelector(".verify-gate [role=alert]")');
+      await setInput(".verify-gate .mfa-code", "123456");
+      await click(".verify-gate button[type=submit]");
+      await page.waitFor('!document.querySelector(".verify-gate") && !document.querySelector(".session-end")');
+      await click(".notice-pref input");
+      await page.waitFor('document.querySelector(".notice-pref input")?.checked');
+      assert.ok(await page.eval("return document.documentElement.scrollWidth <= innerWidth"));
+    } finally { hub.reset(); }
   });
 
   test("two-step setup, recovery, sign-in challenge and removal stay inside settings", async () => {

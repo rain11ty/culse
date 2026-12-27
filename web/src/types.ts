@@ -27,13 +27,32 @@ export interface AvailabilityHistory {
   utc_offset: number;
   buckets: AvailabilityBucket[];
 }
+export interface CarrierKey {
+  carrier: 1 | 2 | 3;
+  target_id?: number;
+  protocol?: "tcp" | "icmp";
+}
+export interface QualityHistory {
+  start: number;
+  end: number;
+  epoch: number;
+  series: Array<CarrierKey & {
+    complete: boolean;
+    sent?: number;
+    answered?: number;
+    p50?: number;
+    p95?: number;
+    variation?: number;
+    last_loss?: number;
+  }>;
+}
 export interface LatencyHistory {
   end?: number; // actual exclusive cutoff for an incomplete final bin
   start: number;
   step: number;
   count: number;
-  series: Array<{
-    carrier: 1 | 2 | 3;
+  epoch?: number;
+  series: Array<CarrierKey & {
     points: [index: number, sent: number, answered: number, mean: number | null][];
   }>;
 }
@@ -189,6 +208,8 @@ export interface NodeState {
   public_remark: string;
   cycle_mode: BillingMode;
   cycle_quota_gb: number;
+  quota_decimal?: boolean;
+  full_alert?: boolean;
   reset_day: number;
   cycle_used_bytes: number;
   forecast_day?: number; // Start of the projected UTC day, only before the next reset
@@ -211,9 +232,11 @@ export interface NodeState {
   arch?: string;
   virt?: string;
   cores?: number;
+  cpu_quota_milli?: number;
   kernel?: string;
 
   cpu?: number;
+  steal_permille?: number;
   ram_pct?: number;
   ram_used_mb?: number;
   ram_total_mb?: number;
@@ -229,6 +252,7 @@ export interface NodeState {
   disk_pct?: number;
   disk_used_gb?: number;
   disk_total_gb?: number;
+  disk_free_mib?: number;
   /** Optional live values. Rates are bytes per second. */
   disk_read_bps?: number;
   disk_write_bps?: number;
@@ -258,7 +282,7 @@ export interface NodeState {
   private_remark?: string;
   /** e.g. "0.1.0"; empty until the agent has said hello */
   mute_until?: number;
-  access_state?: 0 | 1 | 2;
+  access_state?: 0 | 1 | 2 | 3;
   agent_version?: string;
   /** push expires_at forward by one payment cycle when it passes while the node is still reporting */
   auto_renew?: boolean;
@@ -267,6 +291,7 @@ export interface NodeState {
 export interface HubState {
   /** Admin-only; omitted by server in Guest JSON. */
   version?: string;
+  agent_release?: string;
   is_admin: boolean;
   server_ts: number;
   site: SiteState;
@@ -276,6 +301,7 @@ export interface HubState {
 
 export interface HistoryMetricPoint {
   ts: number;
+  conns?: [tcp: number, udp: number];
   cpu: number;
   mem: number;
   zram: number;
@@ -305,6 +331,7 @@ export interface NodeHistoryResponse {
   range: HistoryRange;
   /** the hub's clock (unix seconds) when it cut the window */
   now: number;
+  step?: number;
   fine: boolean;
   metrics: HistoryMetricPoint[];
   pings: HistoryPingPoint[];

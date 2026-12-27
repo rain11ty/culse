@@ -1,4 +1,6 @@
+import { opsText } from "../i18n/operations";
 import { GuestReview, NodeOperations } from "./NodeOperations";
+import { SessionPanel, VerifyGate } from "./SessionPanel";
 import { TwoFactor, FactorCode } from "./TwoFactor";
 import { useEffect, useRef, useState } from "preact/hooks";
 import { CURRENCY_CODES } from "../types";
@@ -8,7 +10,7 @@ import { follow, navigate } from "../router";
 import { holdLeave } from "../guard";
 import { ApiError, api, downloadBackup } from "../api";
 import { fmtBytes } from "../format";
-import { LIMITS, alertNumbersOf, fieldsOf, installHost, limited, parseAlertNumbers, parseIntRange, parseOptNonNeg, parsePrice, shellQuote, validNodeId, quotaGib, sameValues, snapshotOf, type NodeFields } from "../form";
+import { LIMITS, alertNumbersOf, fieldsOf, installHost, limited, parseAlertNumbers, parseIntRange, parseOptNonNeg, parsePrice, shellQuote, validNodeId, quotaGib, quotaAmount, isDecimal, type QuotaUnit, sameValues, snapshotOf, type NodeFields } from "../form";
 import { AlertHistory } from "./AlertHistory";
 import { AgentInfo, NodesAdmin } from "./NodesAdmin";
 import { NodeEvents } from "./NodeEvents";
@@ -51,7 +53,7 @@ const GIB = 1024 ** 3;
 const gib = (bytes = 0) => (bytes / GIB).toFixed(3);
 const CURRENCIES = CURRENCY_CODES.map((code) => ({ value: code, label: code }));
 const CYCLE_KEYS: BillCycle[] = ["month", "quarter", "halfyear", "year", "2year", "3year", "once"];
-const UNITS: Array<{ value: "GiB" | "TiB"; label: string }> = [{ value: "GiB", label: "GiB" }, { value: "TiB", label: "TiB" }];
+const UNITS = (["GiB", "TiB", "GB", "TB"] as const).map(value => ({ value, label:value }));
 const MODE_KEYS: BillingMode[] = ["both", "outbound", "inbound", "max"];
 
 /** The first failure among several actions that share one note. */
@@ -101,7 +103,8 @@ function NodeEditor({ hub, node, onRefresh, onIssued, onEnroll, suspended, rules
   const [autoRenew, setAutoRenew] = useState(init.autoRenew);
 
   const [quota, setQuota] = useState(init.quota);
-  const [quotaUnit, setQuotaUnit] = useState<"GiB" | "TiB">(init.quotaUnit);
+  const [quotaUnit, setQuotaUnit] = useState<QuotaUnit>(init.quotaUnit);
+  const [fullAlert, setFullAlert] = useState(init.fullAlert);
   const [resetDay, setResetDay] = useState(init.resetDay);
   const [mode, setMode] = useState<BillingMode>(init.mode);
 
@@ -130,7 +133,7 @@ function NodeEditor({ hub, node, onRefresh, onIssued, onEnroll, suspended, rules
 
   // Unsaved changes: what the form would save now against what the saved node would fill in. A new node
   // is measured against the blank form, and its button is never quiet: adding needs nothing typed.
-  const cur: NodeFields = { id, name, priority, hidden, pubRemark, privRemark, price, currency, cycle, expires, autoRenew, quota, quotaUnit, resetDay, mode };
+  const cur: NodeFields = { id, name, priority, hidden, pubRemark, privRemark, price, currency, cycle, expires, autoRenew, quota, quotaUnit, fullAlert, resetDay, mode };
   const base = init;
   const dirty = changedOptions.length > 0 || options.manual !== baseOptions.manual || !sameValues(snapshotOf(cur), snapshotOf(base)) || (isNew && id.trim() !== "");
   const guard = useLeaveGuard(dirty && !suspended);
@@ -138,7 +141,7 @@ function NodeEditor({ hub, node, onRefresh, onIssued, onEnroll, suspended, rules
   const publicDraft = {
     id: nid, name: name.trim() || nid, priority: rankNum, hidden,
     public_remark: pubRemark.trim(), price: priceNum, currency, bill_cycle: cycle,
-    expires_at: expires, traffic_quota_gb: quotaNum, reset_day: dayNum, billing_mode: mode
+    expires_at: expires, traffic_quota_gb: quotaAmount(quota, quotaUnit), quota_decimal: isDecimal(quotaUnit), reset_day: dayNum, billing_mode: mode
   };
   const preview = !idOk || !dateValid || [priceNum, quotaNum, dayNum, rankNum].includes(null) ? null : JSON.stringify({
     ...publicDraft, if_revision: revision, ...(isNew ? {create:true} : {}),
@@ -165,7 +168,7 @@ function NodeEditor({ hub, node, onRefresh, onIssued, onEnroll, suspended, rules
         ...(isNew ? extra : Object.fromEntries(changedOptions.map(k => [k, extra[k]]))),
         ...publicDraft,
         private_remark: privRemark.trim(),
-        auto_renew: autoRenew
+        auto_renew: autoRenew, full_alert: fullAlert
       }).catch((err: unknown) => {
         if (err instanceof ApiError && err.code === "id_taken") setTakenId(nid);
         throw err;
@@ -318,6 +321,16 @@ function NodeEditor({ hub, node, onRefresh, onIssued, onEnroll, suspended, rules
             </Cell>
           </div>
 
+          <div class="ops-row quota-option">
+            <Switch label={t.fullAlert} checked={fullAlert} onChange={setFullAlert} />
+            <span>{t.fullAlert}</span>
+            {!!quotaNum && <span class="sec-help">{isDecimal(quotaUnit)
+              ? `≈ ${quotaNum.toFixed(2)} GiB` : `≈ ${(quotaNum * 2**30 / 1e9).toFixed(2)} GB`}</span>}
+            {node && !!quotaNum && (quotaUnit !== base.quotaUnit || quota !== base.quota) && <span class="sec-help num">
+              {node.cycle_quota_gb ? (100*node.cycle_used_bytes / (node.cycle_quota_gb*2**30)).toFixed(1)+"%" : "—"}
+              {" → "}{(100*node.cycle_used_bytes/(quotaNum*2**30)).toFixed(1)}%
+            </span>}
+          </div>
           {node && <TrafficSources node={node} hub={hub} form={options} change={change} mode={mode} quota={quotaNum ?? 0} />}
           {!isNew ? (
             <Fold title={t.fix} onToggle={syncTrafficOnOpen}>
@@ -336,6 +349,10 @@ function NodeEditor({ hub, node, onRefresh, onIssued, onEnroll, suspended, rules
         </Sec>
 
         <OptionFolds node={node} hub={hub} form={options} change={change} start={rules} />
+        {!hidden && !isNew && (base.hidden || (extra.public_labels && !initialOptions.public_labels)) &&
+          <p class="note warn disclosure" role="status">
+            {base.hidden && opsText().disclosure} {extra.public_labels && opsText().publishLabels}
+          </p>}
         <GuestReview hidden={hidden} draft={preview} />
         {node && <NodeOperations node={node} now={hub.server_ts} revision={revision}
           disabled={dirty || [save, del, reissue].some(a => a.phase === "busy")}
@@ -872,6 +889,7 @@ function SettingsAdmin({ hub, trail, wsLive, onRefresh, onPasswordChange }: Omit
           </div>}
           <TwoFactor user={site.admin_username || "admin"} disabled={dirty || save.phase === "busy"}
             onEditing={setSettingFactor} onStatus={setProtectedAccount} />
+          <SessionPanel />
         </Sec>
 
         <Sec title={t.data}>
@@ -880,6 +898,8 @@ function SettingsAdmin({ hub, trail, wsLive, onRefresh, onPasswordChange }: Omit
             <Cell label={t.database}><output class="calc">{fmtBytes(site.sqlite_bytes)}</output></Cell>
             <Cell>
               <ActionButton action={backup} done={t.backup} onClick={() => void backup.run(downloadBackup)}><Icon name="download" size={14} />{t.backup}</ActionButton>
+              <p class="sec-help">{opsText().inventory(hub.nodes.length,hub.ping_targets.length,hub.version ?? "—")}</p>
+              <p class="sec-help">{opsText().backup}</p>
               {backup.phase === "failed" && <p class="note err" role="alert">{backup.message}</p>}
             </Cell>
           </div>
@@ -897,7 +917,13 @@ function SettingsAdmin({ hub, trail, wsLive, onRefresh, onPasswordChange }: Omit
 
 /* --------------------------------------------------------------------- root */
 
-export function AdminView({ hub, trail, route, wsLive, onRefresh, onPasswordChange }: AdminViewProps) {
+export function AdminView(props: AdminViewProps) {
+  const r = props.route;
+  const key = r.kind === "edit" ? r.nodeId + "/" + r.sub : r.kind === "admin" ? r.tab : r.kind;
+  return <><AdminPage {...props} /><VerifyGate key={key} /></>;
+}
+
+function AdminPage({ hub, trail, route, wsLive, onRefresh, onPasswordChange }: AdminViewProps) {
   if (route.kind === "add") return <NodeFlow node={null} hub={hub} onRefresh={onRefresh} />;
   if (route.kind === "edit") {
     const node = hub.nodes.find((n) => n.id === route.nodeId);
@@ -906,6 +932,7 @@ export function AdminView({ hub, trail, route, wsLive, onRefresh, onPasswordChan
     }
     if (route.sub === "events" || route.sub === "alerts")
       return <NodeEvents key={node.id} node={node} hub={hub} fromAlerts={route.sub === "alerts"} />;
+    if (node.access_state === 3) return <div class="ph"><BackToNodes /><h1>{opsText().archived}</h1><p>{opsText().restoreHint}</p></div>;
     return <NodeFlow key={node.id} node={node} hub={hub} rules={route.sub === "rules"} onRefresh={onRefresh} />;
   }
   if (route.kind === "admin" && route.tab === "alerts") return <AlertsAdmin hub={hub} onRefresh={onRefresh} />;

@@ -60,11 +60,11 @@ export function navigate(to: Route | string, replace = false): void {
   go();
 }
 
-export function useRoute(): { route: Route; isPop: boolean } {
-  const [nav, setNav] = useState<{ path: string; isPop: boolean }>({ path: location.pathname, isPop: false });
+export function useRoute() {
+  const [nav, setNav] = useState(() => ({ path: location.pathname, search:location.search, isPop: false }));
   useEffect(() => {
-    const onPop = () => setNav({ path: location.pathname, isPop: true });
-    const onNav = () => setNav({ path: location.pathname, isPop: false });
+    const onPop = () => setNav({ path: location.pathname, search:location.search, isPop: true });
+    const onNav = () => setNav({ path: location.pathname, search:location.search, isPop: false });
     window.addEventListener("popstate", onPop);
     window.addEventListener(CHANGE, onNav);
     return () => {
@@ -73,7 +73,7 @@ export function useRoute(): { route: Route; isPop: boolean } {
     };
   }, []);
   const route = useMemo(() => parseRoute(nav.path), [nav.path]);
-  return { route, isPop: nav.isPop };
+  return { route, search: nav.search, isPop: nav.isPop };
 }
 
 /** onClick for an in-app <a href>: plain left clicks route in place, everything else stays native. */

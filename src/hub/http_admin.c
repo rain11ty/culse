@@ -69,6 +69,11 @@ void hub_poll_backup(culse_hub_t *hub) {
     hub_conn_t *c = hub_conn_from_key(hub, hub->backup_conn_key);
     hub->backup_conn_key = 0ULL;
     if (c != NULL && c->state != CONN_ST_HTTP_WAITING) c = NULL;
+    /* A queued export does not outlive its administrator session. */
+    if (c && !culse_auth_verify_session(&hub->auth, c->admin_sid)) {
+        hub_send_json(hub, c, 401, "Unauthorized", "Cache-Control: no-store\r\n", "{\"error\":\"auth_required\"}");
+        c = NULL;
+    }
     /* Opened before the job is released, which removes the file; the descriptor still reads it */
     int bfd = -1;
     if (c != NULL && res == CULSE_OK) bfd = open(culse_storage_backup_path(hub->backup_job), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
@@ -140,6 +145,12 @@ static void bind_recipients(culse_auth_t *auth, const char *chat, const char *ur
 
 /* Grants exist only on the single Hub loop. Status and cancellation use an
  * independent, non-authorizing reference, never the code or its digest. */
+static bool archived(culse_hub_t *hub, hub_conn_t *c, const culse_node_cfg_t *node) {
+    if (!node || node->access_state != CULSE_ACCESS_ARCHIVED) return false;
+    hub_send_json(hub, c, 409, "Conflict", NULL, "{\"error\":\"node_archived\"}");
+    return true;
+}
+
 static void issue_enrollment(culse_hub_t *hub, hub_conn_t *c, const char *id, bool created) {
     if (culse_node_is_online(culse_hub_find_live(hub, id, false))) {
         hub_send_json(hub, c, 409, "Conflict", NULL, "{\"error\":\"node_online\"}");
@@ -179,7 +190,8 @@ void hub_admin_enrollment(culse_hub_t *hub, hub_conn_t *c, const hub_http_ctx_t 
     id[len] = 0;
     if (!hub_find_node_cfg(hub, id)) goto missing;
     if (!strcmp(x->req->method, "POST")) {
-        if (!hub_require_private_channel(hub, c, x->req)) return;
+        if (!hub_require_recent(hub, c, x->req)) return;
+        if (archived(hub, c, hub_find_node_cfg(hub, id))) return;
         issue_enrollment(hub, c, id, false);
     } else if (!strcmp(x->req->method, "DELETE")) {
         yyjson_doc *doc = hub_read_json(x->body, x->body_len);
@@ -243,8 +255,12 @@ static void node_draft(culse_hub_t *hub, hub_conn_t *c, const hub_http_ctx_t *x,
         hub_send_json(hub, c, 409, "Conflict", NULL, "{\"error\":\"id_taken\"}");
         return;
     }
+    if (archived(hub, c, cur)) {
+        yyjson_doc_free(doc);
+        return;
+    }
     bool is_new = (cur == NULL);
-    if (is_new && !preview && !hub_require_private_channel(hub, c, x->req)) {
+    if (is_new && !preview && !hub_require_recent(hub, c, x->req)) {
         yyjson_doc_free(doc);
         return;
     }
@@ -262,7 +278,10 @@ static void node_draft(culse_hub_t *hub, hub_conn_t *c, const hub_http_ctx_t *x,
         return;
     }
     yyjson_val *qgb = yyjson_obj_get(root, "traffic_quota_gb");
-    if (qgb != NULL && !(yyjson_is_uint(qgb) && yyjson_get_uint(qgb) <= TRAFFIC_QUOTA_GB_MAX)) {
+    yyjson_val *decimal = yyjson_obj_get(root, "quota_decimal");
+    yyjson_val *full = yyjson_obj_get(root, "full_alert");
+    if ((qgb && (!yyjson_is_uint(qgb) || yyjson_get_uint(qgb) > TRAFFIC_QUOTA_GB_MAX)) ||
+        (decimal && !yyjson_is_bool(decimal)) || (full && !yyjson_is_bool(full))) {
         yyjson_doc_free(doc);
         hub_send_json(hub, c, 400, "Bad Request", NULL, "{\"error\":\"invalid_quota\"}");
         return;
@@ -285,6 +304,8 @@ static void node_draft(culse_hub_t *hub, hub_conn_t *c, const hub_http_ctx_t *x,
     const char *bm = yyjson_get_str(yyjson_obj_get(root, "billing_mode"));
     if (bm) nd.billing_mode = culse_billing_mode_from_str(bm);
     if (qgb != NULL) nd.traffic_quota_gb = yyjson_get_uint(qgb);
+    if (decimal) nd.quota_decimal = yyjson_is_true(decimal);
+    if (full) nd.full_alert = yyjson_is_true(full);
     yyjson_val *rday = yyjson_obj_get(root, "reset_day");
     yyjson_val *pr = yyjson_obj_get(root, "price");
     yyjson_val *expiry = yyjson_obj_get(root, "expires_at");
@@ -339,6 +360,13 @@ static void node_draft(culse_hub_t *hub, hub_conn_t *c, const hub_http_ctx_t *x,
         free(result);
         return;
     }
+    /* A previously private node or label becomes guest-visible on save.
+     * Keep previews and moves toward more restrictive visibility unchallenged. */
+    bool publishing = cur && !nd.hidden && (cur->hidden || (nd.public_labels && !cur->public_labels));
+    if (publishing && !hub_require_recent(hub, c, x->req)) {
+        yyjson_doc_free(doc);
+        return;
+    }
     if (is_new || strcmp(cur->interfaces, nd.interfaces) || cur->billing_mode != nd.billing_mode ||
         cur->reset_day != nd.reset_day) nd.forecast_since = culse_now_utc_sec();
     if (is_new && !enroll) nd.access_state = CULSE_ACCESS_WAITING;
@@ -370,13 +398,14 @@ static void node_draft(culse_hub_t *hub, hub_conn_t *c, const hub_http_ctx_t *x,
         (void)culse_auth_set_node_token(&hub->auth, nd.id, token_hash);
         culse_wipe(token_hash, sizeof(token_hash));
     }
-    if (!is_new && (nd.forecast_since != cur->forecast_since || nd.traffic_quota_gb != cur->traffic_quota_gb ||
+    if (!is_new && (nd.forecast_since != cur->forecast_since || hub_quota_bytes(&nd) != hub_quota_bytes(cur) ||
                     nd.billing_mode != cur->billing_mode || nd.reset_day != cur->reset_day)) {
         culse_node_live_t *live = culse_hub_find_live(hub, nd.id, false);
         if (live) live->forecast_day = live->forecast_after = 0;
     }
     *cur = nd;
     ++hub->nodes_revision;
+    if (publishing) hub_security_record(hub, x->req, "publish");
     if (changed) {
         hub_forget_unknown_ping_samples(hub);
         hub_push_ping_config_node(hub, nd.id);
@@ -468,7 +497,7 @@ void hub_admin_node_traffic(culse_hub_t *hub, hub_conn_t *c, const hub_http_ctx_
  * settings and history. The new token is shown once, like the one given at creation.
  */
 void hub_admin_node_token(culse_hub_t *hub, hub_conn_t *c, const hub_http_ctx_t *x) {
-    if (!hub_require_private_channel(hub, c, x->req)) return;
+    if (!hub_require_recent(hub, c, x->req)) return;
     const culse_http_req_t *req = x->req;
     size_t plen_path = strlen(req->path);
     char nid[32];
@@ -484,6 +513,7 @@ void hub_admin_node_token(culse_hub_t *hub, hub_conn_t *c, const hub_http_ctx_t 
         return;
     }
     char token_plain[128];
+    if (archived(hub, c, nc)) return;
     if (!hub_rotate_node_token(hub, nc, token_plain)) {
         culse_wipe(token_plain, sizeof(token_plain));
         hub_send_json(hub, c, 500, "Internal Server Error", NULL, "{\"error\":\"token_failed\"}");
@@ -510,6 +540,7 @@ void hub_admin_node_token(culse_hub_t *hub, hub_conn_t *c, const hub_http_ctx_t 
 
 /* DELETE /api/admin/nodes/<id> */
 void hub_admin_node_delete(culse_hub_t *hub, hub_conn_t *c, const hub_http_ctx_t *x) {
+    if (!hub_require_recent(hub, c, x->req)) return;
     const culse_http_req_t *req = x->req;
     const char *id = req->path + 17U;
     for (size_t i = 0; i < hub->cfg.node_count; i++) {
@@ -668,7 +699,13 @@ void hub_admin_settings(culse_hub_t *hub, hub_conn_t *c, const hub_http_ctx_t *x
             &hub->auth, client_ip, yyjson_get_str(yyjson_obj_get(root, "current_password")));
         hub_kdf_note(hub, kdf_runs);
         bool step_up = verr == CULSE_OK && hub->auth.factor.enabled;
-        if (step_up) verr = culse_mfa_prove(&hub->auth, yyjson_get_str(yyjson_obj_get(root, "code")), culse_now_utc_sec());
+        if (step_up) {
+            const char *proof = yyjson_get_str(yyjson_obj_get(root, "code"));
+            verr = culse_mfa_prove(&hub->auth, proof, culse_now_utc_sec());
+            if (verr == CULSE_OK && proof && strlen(proof) == CULSE_RECOVERY_HEX_LEN)
+                hub_security_record(hub, req, "recovery");
+        }
+        if (verr == CULSE_ERR_AUTH) hub_security_record(hub, req, "failed");
         if (verr != CULSE_OK) {
             yyjson_doc_free(doc);
             if (verr == CULSE_ERR_LIMIT) {
@@ -695,6 +732,13 @@ void hub_admin_settings(culse_hub_t *hub, hub_conn_t *c, const hub_http_ctx_t *x
     bool recipient_change = strcmp(ac.tg_chat_id, hub->cfg.telegram_chat_id) != 0 ||
                             strcmp(ac.webhook_url, hub->cfg.webhook_url) != 0;
     bool has_secrets = hub->auth.telegram_bot_token[0] || hub->auth.webhook_secret[0];
+    bool target_change = recipient_change || strcmp(ac.tg_bot_token, hub->auth.telegram_bot_token) ||
+                         strcmp(ac.webhook_secret, hub->auth.webhook_secret);
+    if (target_change && !user_change && !pw_change && !hub_require_recent(hub, c, req)) {
+        culse_wipe(&ac, sizeof(ac));
+        yyjson_doc_free(doc);
+        return;
+    }
     if (user_change || pw_change || (has_secrets && recipient_change) ||
         strcmp(ac.tg_bot_token, hub->auth.telegram_bot_token) != 0 ||
         strcmp(ac.webhook_secret, hub->auth.webhook_secret) != 0) {
@@ -770,6 +814,11 @@ void hub_admin_settings(culse_hub_t *hub, hub_conn_t *c, const hub_http_ctx_t *x
         culse_wipe(next, sizeof(*next));
         free(next);
     }
+    if (user_change || pw_change) {
+        culse_wipe(hub->browsers, sizeof(hub->browsers));
+        hub_security_record(hub, req, "password");
+    }
+    if (target_change) hub_security_record(hub, req, "channel");
     culse_wipe(&ac, sizeof(ac));
     yyjson_doc_free(doc);
     char result[96];
@@ -921,7 +970,7 @@ void hub_admin_alert_history(culse_hub_t *hub, hub_conn_t *c, const hub_http_ctx
 
 /* GET /api/admin/backup: a consistent copy of the database, made off the loop */
 void hub_admin_backup(culse_hub_t *hub, hub_conn_t *c, const hub_http_ctx_t *x) {
-    (void)x;
+    if (!hub_require_recent(hub, c, x->req)) return;
     hub_poll_backup(hub); /* settle one that finished since the last tick */
     if (hub->backup_job != NULL) {
         hub_send_json(hub, c, 409, "Conflict", NULL, "{\"error\":\"backup_running\"}");
@@ -939,12 +988,18 @@ void hub_admin_backup(culse_hub_t *hub, hub_conn_t *c, const hub_http_ctx_t *x) 
         hub_send_json(hub, c, 500, "Internal Server Error", NULL, "{\"error\":\"backup_failed\"}");
         return;
     }
+    if (!culse_http_cookie_get(x->req->headers, x->req->num_headers, "culse_sid",
+                               c->admin_sid, sizeof(c->admin_sid))) {
+        hub_send_json(hub, c, 401, "Unauthorized", NULL, "{\"error\":\"auth_required\"}");
+        return;
+    }
     /* VACUUM INTO takes as long as the database is big: it runs in a worker, and the answer follows */
     culse_backup_job_t *job = NULL;
     if (hub->storage == NULL || culse_storage_backup_start(hub->storage, bpath, &job) != CULSE_OK) {
         hub_send_json(hub, c, 500, "Internal Server Error", NULL, "{\"error\":\"backup_failed\"}");
         return;
     }
+    hub_security_record(hub, x->req, "backup");
     hub->backup_job = job;
     hub->backup_conn_key = hub_conn_key(hub, c);
     hub_conn_transition(hub, c, CONN_ST_HTTP_WAITING);

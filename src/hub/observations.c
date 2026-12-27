@@ -39,12 +39,15 @@ void hub_observe(culse_hub_t *hub, culse_node_live_t *lv, int64_t now, uint64_t 
     lv->observation.wall = now;
     lv->observation.mono = ms;
     if (disconnect && last && !lv->observation.down) {
+        /* A socket without metrics may reset the outage grace clock, never
+         * the last witnessed end of an online interval. */
+        if (!lv->observation.witnessed_end) lv->observation.witnessed_end = now;
         lv->observation.disconnected = now;
         lv->observation.reconnected = 0;
     }
     int64_t edge = last + 10;
-    if (lv->observation.disconnected && lv->observation.disconnected < edge)
-        edge = lv->observation.disconnected;
+    if (lv->observation.witnessed_end && lv->observation.witnessed_end < edge)
+        edge = lv->observation.witnessed_end;
     /* Group rapid changes of an unstable boot identity. Do not open a
      * database row (or split the current segment) for every bad sample. */
     bool changed = boot && *boot && lv->observation.boot[0] && strcmp(boot, lv->observation.boot);
@@ -94,6 +97,7 @@ void hub_observe(culse_hub_t *hub, culse_node_live_t *lv, int64_t now, uint64_t 
             lv->observation.down = false;
         }
         lv->observation.sample = now;
+        lv->observation.witnessed_end = 0;
         lv->observation.disconnected = 0;
         lv->observation.reconnected = 0;
         culse_strlcpy(lv->observation.boot, sizeof(lv->observation.boot), boot);
@@ -132,8 +136,8 @@ char *hub_uptime_json(culse_hub_t *hub, const char *id, const char *range, int64
         bool down = lv->observation.down;
         int64_t stop = now;
         if (!down && stop > lv->observation.sample+10) stop = lv->observation.sample+10;
-        if (!down && lv->observation.disconnected && lv->observation.disconnected < stop)
-            stop = lv->observation.disconnected;
+        if (!down && lv->observation.witnessed_end && lv->observation.witnessed_end < stop)
+            stop = lv->observation.witnessed_end;
         int64_t from = lv->observation.start;
         if (hub->storage && lv->observation.saved > from) from = lv->observation.saved;
         for (size_t i = 0; i < n; ++i) {
@@ -234,7 +238,7 @@ int64_t hub_forecast(culse_hub_t *hub, const culse_node_cfg_t *node, culse_node_
     lv->forecast_days = 0;
     if (!hub->storage || !node->traffic_quota_gb || !lv->ledger.cycle_key ||
         lv->metrics.net_invalid || lv->net_baseline_pending) return 0;
-    const double quota = (double)node->traffic_quota_gb * 1073741824.0;
+    const double quota = (double)hub_quota_bytes(node);
     double billed = (double)culse_ledger_billed_bytes(&lv->ledger, node->billing_mode);
     if (billed >= quota) return 0;
     struct tm calendar;
@@ -297,7 +301,7 @@ void hub_forecast_tick(culse_hub_t *hub, int64_t now) {
     if (!hub->storage || now%86400 < 120) return;
     for (size_t i=0; i<hub->cfg.node_count; ++i) {
         const culse_node_cfg_t *n = &hub->cfg.nodes[i];
-        if (!n->traffic_quota_gb) continue;
+        if (!n->traffic_quota_gb || n->access_state == CULSE_ACCESS_ARCHIVED) continue;
         culse_node_live_t *lv = culse_hub_live_for_cfg_idx(hub, i);
         if (!culse_node_is_online(lv) || !lv->has_metrics || !lv->last_metric_ms || lv->forecast_after > now) continue;
         lv->forecast_day = hub_forecast(hub, n, lv, now);

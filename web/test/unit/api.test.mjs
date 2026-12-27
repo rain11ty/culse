@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
-import { api, jsonReq, isHubState, downloadBackup, connectLiveStream } from "../../src/api.ts";
+import { api, installVerifier, jsonReq, isHubState, downloadBackup, connectLiveStream } from "../../src/api.ts";
 
 const realFetch = globalThis.fetch;
 afterEach(() => { globalThis.fetch = realFetch; });
@@ -301,4 +301,49 @@ test("session changes clear chart revisions including pending responses", async 
   await api.getHistory("private", "1h");
   assert.match(urls[1], /since=/);
   assert.equal(urls[0], urls[2]);
+});
+
+test("enrollment grants a fresh request timeout after the administrator finishes verification", async () => {
+  const original = AbortSignal.timeout;
+  const timers = [];
+  const unbind = installVerifier(async () => { timers[0].abort(); return true; });
+  try {
+    AbortSignal.timeout = ms => {
+      assert.equal(ms, 15000);
+      const c = new AbortController();
+      timers.push(c);
+      return c.signal;
+    };
+    let calls = 0;
+    globalThis.fetch = async (_url, init) => {
+      assert.ok(!init.signal.aborted);
+      return ++calls === 1
+        ? Response.json({ error:"verify_required", factor:true }, { status:403 })
+        : Response.json({ expires_in:600 });
+    };
+    assert.equal((await api.issueEnrollment("test")).expires_in, 600);
+    assert.deepEqual([calls,timers.length], [2,2]);
+  } finally { unbind(); AbortSignal.timeout = original; }
+});
+
+test("reverification may replay only one rejected operation, never the challenge or an expired view", async () => {
+  const challenge = () => Response.json({error:"verify_required",factor:true}, {status:403});
+  const request = () => api.securityAction({ action:"others" });
+  let prompts = 0, calls = 0;
+  let unbind = installVerifier(async factor => { assert.ok(factor); ++prompts; return true; });
+  try {
+    globalThis.fetch = async () => { ++calls; return challenge(); };
+    await assert.rejects(request, {code:"verify_required"});
+    assert.deepEqual([calls,prompts],[2,1]);
+    await assert.rejects(api.securityAction({action:"verify",password:"dummy"}), {code:"verify_required"});
+    assert.deepEqual([calls,prompts],[3,1]);
+    unbind();
+    unbind = installVerifier(async () => { unbind(); return true; });
+    await assert.rejects(request,{code:"verification_cancelled"});
+    assert.equal(calls,4);
+    unbind = installVerifier(async () => { ++prompts; return true; });
+    globalThis.fetch = async () => { ++calls; throw new Error("offline"); };
+    await assert.rejects(request,/offline/);
+    assert.deepEqual([calls,prompts],[5,1]);
+  } finally { unbind(); }
 });

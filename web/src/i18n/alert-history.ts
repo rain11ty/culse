@@ -11,7 +11,7 @@ export const alertHistory = defineMessages({
     interrupted: "结果未知", unconfigured: "未发送", retrying: "待重试"
   },
   kind: {
-    node_offline: "节点离线", node_recovered: "恢复上线", node_expiry: "临近到期",
+    security: "账号安全", node_offline: "节点离线", node_recovered: "恢复上线", node_expiry: "临近到期",
     traffic_threshold: "周期流量预警", traffic_daily_limit: "当日流量超限",
     maintenance_end: "维护结束仍有异常",
     network_high: "网络质量异常", network_recovered: "网络质量恢复",
@@ -31,7 +31,7 @@ export const alertHistory = defineMessages({
     interrupted: "Unknown", unconfigured: "Not sent", retrying: "Retry scheduled"
   },
   kind: {
-    node_offline: "Node offline", node_recovered: "Back online", node_expiry: "Expiring soon",
+    security: "Account security", node_offline: "Node offline", node_recovered: "Back online", node_expiry: "Expiring soon",
     traffic_threshold: "Cycle usage alert", traffic_daily_limit: "Daily limit exceeded",
     maintenance_end: "Still affected after maintenance",
     network_high: "Network degraded", network_recovered: "Network recovered",

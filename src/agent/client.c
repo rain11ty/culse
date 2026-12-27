@@ -126,7 +126,7 @@ static culse_err_t send_ws_frame(culse_conn_t *conn, uint8_t opcode,
 }
 
 static culse_err_t ws_handshake(culse_conn_t *conn, const culse_url_t *u, const char *token,
-                                uint8_t *extra_buf, size_t extra_cap, size_t *extra_len, bool *metrics_io) {
+                                uint8_t *extra_buf, size_t extra_cap, size_t *extra_len, bool *metrics_io, bool *steal) {
     char ckey[CULSE_WS_KEY_B64_LEN + 1U];
     char expected_accept[CULSE_WS_ACCEPT_B64_LEN + 1U];
     culse_err_t err = culse_ws_make_client_key(ckey, sizeof(ckey));
@@ -210,6 +210,9 @@ static culse_err_t ws_handshake(culse_conn_t *conn, const culse_url_t *u, const 
     *metrics_io = culse_http_header_get(resp.headers, resp.num_headers, CULSE_METRICS_HEADER, &feature, &feature_len)
                   && feature_len == sizeof(CULSE_METRICS_IO_V1) - 1U
                   && memcmp(feature, CULSE_METRICS_IO_V1, feature_len) == 0;
+    *steal = culse_http_header_get(resp.headers, resp.num_headers, CULSE_STEAL_HEADER, &feature, &feature_len)
+             && feature_len == sizeof(CULSE_STEAL_V1) - 1U
+             && memcmp(feature, CULSE_STEAL_V1, feature_len) == 0;
     size_t rem = rlen - resp.head_len;
     if (rem > extra_cap) return CULSE_ERR_LIMIT;
     if (rem > 0U) {
@@ -322,8 +325,8 @@ culse_err_t culse_agent_run_session(const culse_agent_opts_t *opts,
     }
     size_t rxlen = 0;
 
-    bool metrics_io = false;
-    err = ws_handshake(conn, &url, opts->token, rxbuf, rxcap, &rxlen, &metrics_io);
+    bool metrics_io = false, steal = false;
+    err = ws_handshake(conn, &url, opts->token, rxbuf, rxcap, &rxlen, &metrics_io, &steal);
     if (err != CULSE_OK) {
         free(rxbuf);
         culse_conn_close(conn);
@@ -412,6 +415,7 @@ culse_err_t culse_agent_run_session(const culse_agent_opts_t *opts,
         if (now >= next_metrics_ms) {
             culse_msg_metrics_t metrics;
             (void)culse_collect_metrics(&collector, &metrics);
+            if (!steal) metrics.has_steal = false; /* legacy hubs reject unknown flags */
             err = culse_wire_encode_metrics(seq++, &metrics, wbuf, sizeof(wbuf), &wlen);
             if (err == CULSE_OK) {
                 err = send_ws_frame(conn, CULSE_WS_OP_BINARY, wbuf, wlen);

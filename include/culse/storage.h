@@ -89,7 +89,19 @@ typedef struct {
     int64_t  ts;
     uint32_t rtt_us;
     uint8_t  ok;
+    uint16_t interval; /* only assigned carrier samples retain short-lived detail */
 } culse_ping_row_t;
+
+typedef struct {
+    uint32_t sent, answered, pairs, p50_us, p95_us;
+    uint64_t change_us; /* sum of absolute differences between successive valid replies */
+    int64_t last_loss;
+    bool complete;
+} culse_quality_t;
+
+bool culse_storage_quality(culse_storage_t *db, const char *node, uint16_t id,
+                           int64_t start, int64_t end, const culse_ping_row_t *pending,
+                           size_t count, culse_quality_t *out);
 
 typedef struct {
     int64_t  ts;
@@ -99,6 +111,8 @@ typedef struct {
     uint64_t rx_avg, rx_max;
     uint64_t tx_avg, tx_max;
     bool net_missing;
+    bool has_connections;
+    uint32_t tcp_avg, udp_avg;
 } culse_hist_point_t;
 
 typedef struct {
@@ -133,7 +147,7 @@ typedef struct {
 } culse_traffic_ledger_t;
 
 /* The schema this build writes, kept in the file as PRAGMA user_version */
-#define CULSE_STORAGE_SCHEMA_VERSION 9
+#define CULSE_STORAGE_SCHEMA_VERSION 10
 
 /* Notification history holds only structured, non-secret metadata. */
 #define CULSE_EVENT_LIMIT 500U
@@ -266,6 +280,7 @@ void culse_ledger_set_total(culse_traffic_ledger_t *ledger, const char *node_id,
 uint64_t culse_ledger_billed_bytes(const culse_traffic_ledger_t *ledger, culse_billing_mode_t mode);
 
 /* Query time-series metrics for range ("1h","24h","7d","30d","1y") */
+int64_t culse_storage_metric_step(const char *range, size_t cap);
 culse_err_t culse_storage_query_metrics(culse_storage_t *db, const char *node_id,
                                         const char *range, int64_t now_utc,
                                         culse_hist_point_t *out_pts, size_t cap, size_t *out_cnt);

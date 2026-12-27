@@ -31,7 +31,7 @@ static void test_collector_and_zram_parser(void) {
 
     culse_msg_hello_t h;
     assert(culse_collect_hello(&h) == CULSE_OK);
-    assert(strcmp(h.agent_ver, CULSE_VERSION) == 0);
+    assert(strcmp(h.agent_ver, CULSE_AGENT_RELEASE) == 0);
     assert(h.cpu_cores >= 1U);
     assert(h.cpu_quota_milli >= 1U);
     assert(h.mem_total_bytes > 0ULL);
@@ -47,6 +47,7 @@ static void test_collector_and_zram_parser(void) {
     assert(m2.cpu_permille <= 1000U);
     assert(m2.has_processes && m2.procs > 0U);
     assert(!m1.has_disk_io);
+    assert(!m1.has_steal && (!m2.has_steal || m2.steal_permille <= m2.cpu_permille));
     assert(m2.ts_mono_ms >= m1.ts_mono_ms);
     culse_collector_destroy(&c);
 }

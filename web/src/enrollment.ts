@@ -29,16 +29,25 @@ export function timeLabel(seconds: number): string {
 // Only the short-lived code crosses stdin. In particular it is never part
 // of the privileged shell's argument vector, download URL or request logs.
 export function enrollmentCommand(endpoint: string, sha: string, code: string, prompt = false): string {
+  if (!validCode(code)) return "";
+  return installCommand(endpoint, sha, prompt ? "--enroll-prompt" : "--enroll-stdin", prompt ? "" : code);
+}
+
+export function upgradeCommand(endpoint: string, sha: string): string {
+  return installCommand(endpoint, sha, "--upgrade-agent", "");
+}
+
+function installCommand(endpoint: string, sha: string, mode: "--enroll-prompt" | "--enroll-stdin" | "--upgrade-agent", code: string) {
   const host = installHost(endpoint);
-  if (!host || !/^[a-f0-9]{64}$/.test(sha) || !validCode(code)) return "";
+  if (!host || !/^[a-f0-9]{64}$/.test(sha)) return "";
   const script = [
     'set -eu; umask 077; f=$(mktemp); trap \'rm -f "$f"\' EXIT;',
     's=$(curl -q --proto =https --tlsv1.2 --compressed -fsS --connect-timeout 10 --max-time 45',
     '--max-filesize 131072 -o "$f" -w "%{http_code}" "https://' + host + '/assets/install-' + sha + '.txt" </dev/null);',
     '[ "$s" = 200 ] || { echo "Installer download refused" >&2; exit 1; };',
     'printf "%s  %s\\n" ' + sha + ' "$f" | sha256sum -c -;',
-    'sh "$f" --role agent --hub "wss://' + host + '/ws/agent" --init auto ' + (prompt ? '--enroll-prompt' : '--enroll-stdin')
+    'sh "$f" --role agent --hub "wss://' + host + '/ws/agent" --init auto ' + mode
   ].join(" ");
   return '(set +x; set -eu; if [ "$(id -u)" = 0 ]; then set --; else sudo -v; set -- sudo -n; fi; ' +
-    (prompt ? '' : 'printf "%s\\n" ' + shellQuote(code) + ' | ') + '"$@" sh -c ' + shellQuote(script) + ')';
+    (!code ? '' : 'printf "%s\\n" ' + shellQuote(code) + ' | ') + '"$@" sh -c ' + shellQuote(script) + ')';
 }

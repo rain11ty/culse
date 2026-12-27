@@ -37,6 +37,7 @@ export const common = defineMessages({
   disk: "硬盘",
   lastDisk: "上次硬盘占用",
   load: "负载",
+  cpuLimit: "配额", diskFree: "空闲", diskFreeHint: "包含系统预留块",
   cores: (n: number) => `${n} 核`,
   billMode: { both: "上传 + 下载", max: "取较大值", outbound: "仅上传", inbound: "仅下载" } as Record<BillingMode, string>,
 
@@ -158,6 +159,7 @@ export const common = defineMessages({
   disk: "Disk",
   lastDisk: "Last disk use",
   load: "Load",
+  cpuLimit: "Limit", diskFree: "Free", diskFreeHint: "Includes reserved blocks",
   cores: (n) => plural(n, "core", "cores"),
   billMode: { both: "Up + down", max: "Larger side", outbound: "Upload only", inbound: "Download only" },
 

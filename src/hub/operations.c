@@ -12,7 +12,8 @@ void hub_access_event(culse_hub_t *hub, const char *id, const char *action) {
 static bool replace_token(culse_hub_t *hub, culse_node_cfg_t *nc, char token[128], culse_access_state_t state) {
     culse_node_cfg_t next = *nc;
     next.access_state = state;
-    if (state == CULSE_ACCESS_PAUSED) next.mute_until = 0;
+    if (state == CULSE_ACCESS_PAUSED || state == CULSE_ACCESS_ARCHIVED) next.mute_until = 0;
+    if (state == CULSE_ACCESS_ARCHIVED || nc->access_state == CULSE_ACCESS_ARCHIVED) next.hidden = true;
     uint8_t hash[CULSE_HASH_BYTES];
     /* Always store the new hash and access state in the same durable row. */
     bool ok = culse_auth_new_node_token(token, 128, hash) == CULSE_OK &&
@@ -24,12 +25,28 @@ static bool replace_token(culse_hub_t *hub, culse_node_cfg_t *nc, char token[128
 }
 
 bool hub_rotate_node_token(culse_hub_t *hub, culse_node_cfg_t *nc, char token[128]) {
-    return replace_token(hub, nc, token, CULSE_ACCESS_WAITING);
+    return nc->access_state != CULSE_ACCESS_ARCHIVED && replace_token(hub, nc, token, CULSE_ACCESS_WAITING);
 }
 
-bool hub_pause_agent(culse_hub_t *hub, culse_node_cfg_t *node) {
+/* An offline summary cannot attest to an open resource or carrier issue.
+ * Retain its timeline, and re-arm delivery on the first valid observation. */
+static void await_samples(culse_node_live_t *lv) {
+    for (size_t i = 0; i < 5; ++i) {
+        culse_resource_watch_t *w = &lv->resources[i];
+        w->resume = w->incident;
+        w->alerted = w->pending = false;
+    }
+    for (size_t k = 0; k < 3; ++k) {
+        struct culse_quality_watch *w = &lv->quality[k];
+        w->resume = w->since != 0;
+        w->notified = false;
+        w->good = w->slow = w->lost = 0;
+    }
+}
+
+static bool stop_agent(culse_hub_t *hub, culse_node_cfg_t *node, bool archive, const char *action) {
     char discarded[128];
-    bool ok = replace_token(hub, node, discarded, CULSE_ACCESS_PAUSED);
+    bool ok = replace_token(hub, node, discarded, archive ? CULSE_ACCESS_ARCHIVED : CULSE_ACCESS_PAUSED);
     culse_wipe(discarded, sizeof(discarded));
     if (!ok) return false;
     for (size_t k = 0; k < CULSE_MAX_CONNS; k++) {
@@ -39,13 +56,29 @@ bool hub_pause_agent(culse_hub_t *hub, culse_node_cfg_t *node) {
     culse_node_live_t *lv = culse_hub_find_live(hub, node->id, false);
     if (lv) {
         hub_clear_alarm_routes(hub, lv);
+        if (archive) {
+            memset(&lv->observation, 0, sizeof(lv->observation));
+            memset(lv->quality, 0, sizeof(lv->quality));
+            memset(lv->resources, 0, sizeof(lv->resources));
+        } else await_samples(lv);
         lv->net_baseline_pending = true;
         lv->forecast_day = lv->forecast_after = 0;
         lv->summary_queued = false;
     }
     ++hub->nodes_revision;
-    hub_access_event(hub, node->id, "paused");
+    if (archive) hub_drop_deliveries(hub, node->id);
+    hub_access_event(hub, node->id, action);
     return true;
+}
+
+bool hub_pause_agent(culse_hub_t *hub, culse_node_cfg_t *node) {
+    return node->access_state != CULSE_ACCESS_ARCHIVED && stop_agent(hub, node, false, "paused");
+}
+
+bool hub_archive_node(culse_hub_t *hub, culse_node_cfg_t *node, bool archive) {
+    if (archive == (node->access_state == CULSE_ACCESS_ARCHIVED)) return false;
+    /* Restore to hidden and paused. Never resurrect the old credential or publish a node implicitly. */
+    return stop_agent(hub, node, archive, archive ? "archived" : "restored");
 }
 
 void hub_first_report(culse_hub_t *hub, culse_node_cfg_t *node) {
@@ -58,7 +91,7 @@ void hub_first_report(culse_hub_t *hub, culse_node_cfg_t *node) {
 }
 
 /* A quiet period does not alter presence, incident tracking or metering. */
-static bool summarize(culse_hub_t *hub, culse_node_cfg_t *n, culse_node_live_t *lv, int64_t now) {
+static bool summarize(culse_hub_t *hub, culse_node_cfg_t *n, culse_node_live_t *lv, int64_t now, bool fresh) {
     if (!lv || lv->summary_queued) return true;
     bool offline = lv->presence == CULSE_NODE_OFFLINE_ALERTED;
     char msg[384];
@@ -66,7 +99,7 @@ static bool summarize(culse_hub_t *hub, culse_node_cfg_t *n, culse_node_live_t *
     const size_t prefix = used;
     if (offline) {
         used += (size_t)snprintf(msg+used, sizeof(msg)-used, " · 节点离线");
-    } else if (culse_node_is_online(lv)) {
+    } else if (fresh) {
         static const char *const resources[] = { "CPU", "内存", "磁盘", "下载", "上传" };
         static const char *const carriers[] = { "电信", "联通", "移动" };
         for (size_t i = 0; i < 5; ++i) {
@@ -84,18 +117,20 @@ static bool summarize(culse_hub_t *hub, culse_node_cfg_t *n, culse_node_live_t *
     return true;
 }
 
-bool hub_maintenance(culse_hub_t *hub, culse_node_cfg_t *node, int64_t until, int64_t now) {
-    if (node->access_state == CULSE_ACCESS_PAUSED || (until && (until <= now || until-now > 7*86400)))
+static bool maintenance_at(culse_hub_t *hub, culse_node_cfg_t *node, int64_t until, int64_t now, uint64_t ms) {
+    if (node->access_state == CULSE_ACCESS_ARCHIVED || node->access_state == CULSE_ACCESS_PAUSED || (until && (until <= now || until-now > 7*86400)))
         return false;
     if (node->mute_until == until) return true;
     culse_node_live_t *lv = culse_hub_find_live(hub, node->id, false);
-    if (!until && !summarize(hub, node, lv, now)) return false;
+    bool fresh = lv && culse_node_is_online(lv) && lv->last_metric_ms && ms - lv->last_metric_ms < 10000;
+    if (!until && !summarize(hub, node, lv, now, fresh)) return false;
     culse_node_cfg_t next = *node;
     next.mute_until = until;
     if (!hub_store_node(hub, &next, NULL)) return false;
     *node = next;
     if (lv) {
         if (until) hub_clear_alarm_routes(hub, lv);
+        else if (!fresh) await_samples(lv);
         lv->summary_queued = false;
     }
     ++hub->nodes_revision;
@@ -103,12 +138,16 @@ bool hub_maintenance(culse_hub_t *hub, culse_node_cfg_t *node, int64_t until, in
     return true;
 }
 
+bool hub_maintenance(culse_hub_t *hub, culse_node_cfg_t *node, int64_t until, int64_t now) {
+    return maintenance_at(hub, node, until, now, culse_now_mono_ms());
+}
+
 void hub_operations_tick(culse_hub_t *hub, int64_t now, uint64_t ms) {
     if (ms-hub->last_ops_ms < 1000U) return;
     hub->last_ops_ms = ms;
     for (size_t i = 0; i < hub->cfg.node_count; ++i) {
         culse_node_cfg_t *n = &hub->cfg.nodes[i];
-        if (n->mute_until && now >= n->mute_until) (void)hub_maintenance(hub, n, 0, now);
+        if (n->mute_until && now >= n->mute_until) (void)maintenance_at(hub, n, 0, now, ms);
     }
     hub_flush_quality(hub, ms);
     hub_forecast_tick(hub, now);
@@ -130,16 +169,22 @@ void hub_admin_operations(culse_hub_t *hub, hub_conn_t *c, const hub_http_ctx_t 
         return;
     }
     yyjson_val *until = yyjson_obj_get(root, "mute_until");
+    yyjson_val *archive = yyjson_obj_get(root, "archive");
     bool pause = yyjson_is_true(yyjson_obj_get(root, "pause"));
+    bool archived = node->access_state == CULSE_ACCESS_ARCHIVED;
+    bool set_archive = yyjson_is_bool(archive), want_archive = yyjson_is_true(archive);
     int64_t now = culse_now_utc_sec(), end = yyjson_get_sint(until);
-    bool valid = (pause && !until) || (!pause && yyjson_is_uint(until) &&
-        node->access_state != CULSE_ACCESS_PAUSED && (!end || (end > now && end <= now+7*86400)));
+    bool valid = archive ? set_archive && archived != want_archive && !pause && !until :
+        !archived && ((pause && !until) || (!pause && yyjson_is_uint(until) &&
+        node->access_state != CULSE_ACCESS_PAUSED && (!end || (end > now && end <= now+7*86400))));
     if (doc) yyjson_doc_free(doc);
     if (!valid) {
         hub_send_json(hub, c, 400, "Bad Request", NULL, "{\"error\":\"invalid_operation\"}");
         return;
     }
-    bool ok = pause ? hub_pause_agent(hub, node) : hub_maintenance(hub, node, end, now);
+    if ((pause || set_archive) && !hub_require_recent(hub, c, x->req)) return;
+    bool ok = set_archive ? hub_archive_node(hub, node, want_archive) :
+        pause ? hub_pause_agent(hub, node) : hub_maintenance(hub, node, end, now);
     if (ok) {
         char result[80];
         (void)snprintf(result, sizeof(result), "{\"ok\":true,\"revision\":%llu}",

@@ -273,11 +273,25 @@ static void observations(culse_hub_t *h, culse_node_live_t *lv) {
     assert(!hub_icmp_compatible(h, &h->cfg, &draft));
     lv->pings[0].rtt_us = CULSE_PING_DNS;
     assert(hub_icmp_compatible(h, &h->cfg, &draft));
+    const culse_msg_metrics_t saved_metrics = lv->metrics;
+    const bool sampled = lv->has_metrics;
+    lv->hello.cpu_cores = 4;
+    lv->hello.cpu_quota_milli = 1500;
+    lv->has_metrics = true;
+    lv->metrics.has_steal = true;
+    lv->metrics.steal_permille = 34;
+    lv->metrics.disk_total_bytes = 11ULL << 30;
+    lv->metrics.disk_used_bytes = (10ULL << 30) + (256ULL << 20);
     char *state = culse_proj_state_json(h, true);
     assert(state && strstr(state, "\"error\":\"dns\""));
+    assert(strstr(state,"\"disk_free_mib\":768") && strstr(state,"\"cpu_quota_milli\":1500"));
+    assert(strstr(state,"\"steal_permille\":34"));
     free(state);
     state = culse_proj_state_json(h, false);
     assert(state && !strstr(state, "\"error\":\"dns\"") && !strstr(state, "\"target_id\":2"));
+    assert(!strstr(state,"disk_free_mib") && !strstr(state,"cpu_quota_milli") && !strstr(state,"steal_permille"));
+    lv->metrics = saved_metrics;
+    lv->has_metrics = sampled;
     free(state);
     lv->ping_count = 0;
     h->cfg.pings[0].icmp = false;
@@ -354,6 +368,31 @@ static void disconnect_clock(culse_hub_t *h) {
     lv->presence = CULSE_NODE_ONLINE;
     hub_observe(h, lv, t+153, 154000, "boot", false, true);
     assert(lv->observation.start == t+153); /* no metrics for 15 seconds after the handshake */
+    /* A handshake without a sample cannot move the end of the last observed
+     * interval, but the second disconnect still gets its own grace clock. */
+    lv->presence = CULSE_NODE_OFFLINE_GRACE;
+    hub_observe(h, lv, t+155, 156000, NULL, true, true);
+    hub_observe_reconnect(h, lv, t+158, 159000);
+    lv->presence = CULSE_NODE_OFFLINE_GRACE;
+    hub_observe(h, lv, t+159, 160000, NULL, true, true);
+    assert(lv->observation.saved == t+155);
+    hub_observe(h, lv, t+185, 186000, NULL, false, false);
+    assert(!lv->observation.down);
+    hub_observe(h, lv, t+189, 190000, NULL, false, true);
+    assert(lv->observation.down && lv->observation.start == t+159);
+    assert(culse_hub_flush_now(h) == CULSE_OK);
+    b = (culse_uptime_bucket_t){.start=t+153, .stop=t+189};
+    assert(culse_storage_buckets(h->storage, "clock", &b, 1));
+    assert(b.up == 2 && b.down == 30);
+    hub_observe_reconnect(h, lv, t+190, 191000);
+    lv->presence = CULSE_NODE_ONLINE;
+    hub_observe(h, lv, t+190, 191000, "boot", false, true);
+    lv->presence = CULSE_NODE_OFFLINE_GRACE;
+    hub_observe(h, lv, t+192, 193000, NULL, true, true);
+    hub_observe_reconnect(h, lv, t+205, 206000);
+    lv->presence = CULSE_NODE_ONLINE;
+    hub_observe(h, lv, t+206, 207000, "boot", false, true);
+    assert(lv->observation.start == t+190);
 }
 
 static void pending_intervals(culse_hub_t *h, const char *file) {
@@ -551,6 +590,11 @@ static void series(culse_hub_t *h) {
     assert(culse_storage_latency(h->storage,"node",2,t,t+360,120,b,3));
     assert(b[0].sent == 3 && b[0].answered == 2 && b[0].sum_us == 12000);
     assert(b[1].sent == 1 && !b[1].answered && !b[2].sent);
+    assert(culse_storage_metric_step("1h",360) == 60);
+    assert(culse_storage_metric_step("24h",360) == 240);
+    assert(culse_storage_metric_step("7d",360) == 1800);
+    assert(culse_storage_metric_step("30d",360) == 7200);
+    assert(culse_storage_metric_step("1y",360) == 90000);
     /* The current bucket ends at the last complete minute, never at a future boundary. */
     memset(b, 0, sizeof(b));
     assert(culse_storage_latency(h->storage, "node", 2, t, t+60, 120, b, 3));
@@ -587,14 +631,45 @@ static void series(culse_hub_t *h) {
     }
 }
 
-static void missing_network(culse_hub_t *h) {
+static void exact_quality(culse_hub_t *h) {
+    int64_t end = culse_now_utc_sec()/60*60, t = end-420;
+    const uint16_t id = h->cfg.pings[1].id; /* the assigned carrier only */
+    culse_ping_row_t rows[8] = {0};
+    const int offset[] = {0,30,60,90,120,255,285,315};
+    const uint32_t rtt[] = {1000, 3000, 0, 9000, 5000, 7000, 21000, 4000};
+    for (unsigned i=0; i<8; ++i) {
+        rows[i] = (culse_ping_row_t){.node_id="node", .ts=t+offset[i], .target_id=id,
+            .rtt_us=rtt[i], .ok=i != 2, .interval=i==6 ? 60 : 30};
+    }
+    assert(culse_storage_flush_batch(h->storage,NULL,0,rows,7,NULL,0) == CULSE_OK);
+    culse_quality_t q;
+    assert(culse_storage_quality(h->storage,"node",id,t,end,rows+7,1,&q));
+    assert(q.complete && q.sent==8 && q.answered==7 && q.p50_us==5000 && q.p95_us==21000);
+    assert(q.pairs==2 && q.change_us==6000 && q.last_loss==t+60);
+    assert(!culse_storage_quality(h->storage,"node",id,t-86400,end,NULL,0,&q));
+    assert(culse_storage_quality(h->storage,"node",id,t+60,t+120,NULL,0,&q));
+    assert(q.sent==2 && q.answered==1 && !q.pairs && q.p50_us==9000);
+    assert(culse_proj_history_check(h, "node", "q2d", false) == CULSE_ERR_INVAL);
+    culse_err_t err;
+    char *v = culse_proj_history_json(h,"node","q10m",false,&err);
+    assert(v && err == CULSE_OK && strstr(v,"\"p95\":21") && strstr(v,"\"variation\":3"));
+    assert(!strstr(v,"host") && !strstr(v,"points") && !strstr(v,"127.0.0.1") && !strstr(v,"\"target_id\":1"));
+    free(v);
+    rows[7].interval = 0; /* upgraded historical minute without individual replies */
+    assert(culse_storage_flush_batch(h->storage,NULL,0,rows+7,1,NULL,0) == CULSE_OK);
+    assert(culse_storage_quality(h->storage,"node",id,t,end,NULL,0,&q));
+    assert(!q.complete && !q.p95_us);
+}
+
+static void missing_network(culse_hub_t *h, const char *file) {
     /* A missing interface is not a measured zero. Keep CPU, exclude bad rates
      * and do not mark an hour with just missing samples as traffic coverage. */
     int64_t t = 1800000000;
-    culse_msg_metrics_t m = {.cpu_permille=400, .net_rx_bps=120, .net_tx_bps=30};
+    culse_msg_metrics_t m = {.cpu_permille=400, .net_rx_bps=120, .net_tx_bps=30, .tcp_conns=18};
     assert(hub_coalesce_metric_sample(h, "node", t, &m, 300, 100));
     m.cpu_permille = 600;
     m.net_invalid = true;
+    m.tcp_conns = 30;
     assert(hub_coalesce_metric_sample(h, "node", t+2, &m, 50, 25));
     assert(culse_hub_flush_now(h) == CULSE_OK);
     assert(hub_coalesce_metric_sample(h, "node", t+4, &m, 50, 25));
@@ -621,11 +696,22 @@ static void missing_network(culse_hub_t *h) {
     for (unsigned i = 0; i < 3; ++i) {
         assert(culse_storage_query_metrics(h->storage, "node", ranges[i], t+7200, pts, 360, &count) == CULSE_OK);
         assert(count && !pts[0].net_missing && pts[0].rx_avg == 120 && pts[0].tx_avg == 30);
+        assert(pts[0].has_connections && pts[0].udp_avg == 0);
+        assert(pts[0].tcp_avg == (i == 2 ? 27U : 26U));
         if (i != 2) {
             assert(count == 2 && pts[1].net_missing && pts[1].cpu_avg == 600);
+            assert(pts[1].has_connections && pts[1].tcp_avg == 30);
             assert(pts[0].cpu_avg >= 533 && pts[0].cpu_avg <= 534);
         }
     }
+    /* A pre-upgrade hourly row must remain an explicit gap, not 0 TCP/UDP. */
+    sqlite3 *control = NULL;
+    assert(sqlite3_open(file, &control) == SQLITE_OK);
+    assert(sqlite3_exec(control, "UPDATE metrics_1h SET tcp_sum=NULL,udp_sum=NULL,conn_samples=NULL "
+                         "WHERE node_id='node'", NULL, NULL, NULL) == SQLITE_OK);
+    assert(sqlite3_close(control) == SQLITE_OK);
+    assert(culse_storage_query_metrics(h->storage, "node", "1y", t+7200, pts, 360, &count) == CULSE_OK);
+    assert(count && !pts[0].has_connections && pts[0].rx_avg == 120);
 }
 
 static void renewals(culse_hub_t *h) {
@@ -676,7 +762,8 @@ int main(void) {
     quality(h,lv);
     serial_probes(h);
     series(h);
-    missing_network(h);
+    exact_quality(h);
+    missing_network(h, file);
     renewals(h);
     assert(culse_storage_node_delete(h->storage,"node") == CULSE_OK);
     culse_storage_close(h->storage);

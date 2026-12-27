@@ -1,3 +1,6 @@
+import { savedPlace, useReturnPlace } from "../return-place";
+import { follow } from "../router";
+import { historyLabels } from "../i18n/history";
 import { useEffect, useMemo, useState } from "preact/hooks";
 import { api } from "../api";
 import type { AlertEvent, NodeState } from "../types";
@@ -10,7 +13,7 @@ const describe = (labels: Record<string, string>, key: string) => Object.hasOwn(
 export function AlertHistory({ nodes, testPhase }: { nodes: NodeState[]; testPhase: string }) {
   const t = alertHistory();
   const [entries, setEntries] = useState<AlertEvent[]>([]);
-  const [page, setPage] = useState(0);
+  const [page, setPage] = useState(() => savedPlace<{page:number}>()?.page ?? 0);
   const [revision, setRevision] = useState(0);
   const [status, setStatus] = useState<"loading" | "ready" | "error">("loading");
 
@@ -56,6 +59,7 @@ export function AlertHistory({ nodes, testPhase }: { nodes: NodeState[]; testPha
 
   const pages = Math.ceil(entries.length / PAGE_SIZE);
   const current = Math.max(0, Math.min(page, pages - 1));
+  useReturnPlace({page:current}, status === "ready");
   const names = new Map(nodes.map((n) => [n.id, n.name]));
   const locale = langTag();
   const time = useMemo(() => new Intl.DateTimeFormat(locale, {
@@ -90,7 +94,10 @@ export function AlertHistory({ nodes, testPhase }: { nodes: NodeState[]; testPha
             return (
               <div class="event-row" key={row.id}>
                 <time dateTime={validDate ? date.toISOString() : undefined} class="i3 num">{validDate ? time.format(date) : "—"}</time>
-                <span class="event-node" title={name}>{name}</span>
+                {row.node && names.has(row.node) && validDate && row.ts > 0 ?
+                  <a class="event-node inspect-link" data-place={row.id} title={historyLabels().locate + " · " + name}
+                    href={`/node/${encodeURIComponent(row.node)}?at=${row.ts}`} onClick={follow}>{name}</a> :
+                  <span class="event-node" title={name}>{name}</span>}
                 <span class="event-kind">
                   {describe(t.kind, row.kind)}
                   {row.detail && <span class="i3"> · {describe(t.metric, row.detail)}</span>}

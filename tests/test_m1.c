@@ -108,6 +108,19 @@ static void test_wire_roundtrip_and_fuzz(void) {
     buf[3] |= 0x80U;
     assert(culse_wire_decode_metrics(buf, len, NULL, &m_out) == CULSE_ERR_PROTO);
 
+    assert(!m_out.has_steal);
+    m_in.has_steal = true;
+    m_in.steal_permille = 17U;
+    assert(culse_wire_encode_metrics(102U, &m_in, buf, sizeof(buf), &len) == CULSE_OK);
+    assert(len == 182U && culse_wire_decode_metrics(buf, len, NULL, &m_out) == CULSE_OK);
+    assert(m_out.has_steal && m_out.steal_permille == 17U);
+    assert(culse_wire_decode_metrics(buf, len-1, NULL, &m_out) == CULSE_ERR_PROTO);
+    buf[len-2] = 0x04;
+    assert(culse_wire_decode_metrics(buf, len, NULL, &m_out) == CULSE_ERR_PROTO);
+    m_in.steal_permille = 1001U;
+    assert(culse_wire_encode_metrics(102U, &m_in, buf, sizeof(buf), &len) == CULSE_ERR_INVAL);
+    m_in.has_steal = false;
+
     /* Reject out-of-range cpu_permille */
     m_in.cpu_permille = 1001U;
     assert(culse_wire_encode_metrics(100U, &m_in, buf, sizeof(buf), &len) == CULSE_ERR_INVAL);

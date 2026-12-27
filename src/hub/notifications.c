@@ -48,19 +48,21 @@ void hub_check_resources(culse_hub_t *hub, culse_node_live_t *lv, const culse_no
         }
         if (gap || lv->resource_hold_sec != r->resource_hold_sec) w->pending = false;
         bool high = checks[i].value >= limit;
+        bool resumed = w->resume && checks[i].valid && high && w->incident;
+        if (checks[i].valid) w->resume = false;
         if (!limit || !checks[i].valid || (high == w->incident && high == w->alerted)) {
             w->pending = false;
             continue;
         }
         /* Apply the same hold to the local timeline when there is no channel.
          * A short dip must not close an incident or borrow the rising timer. */
-        if (!w->pending || w->rising != high) {
+        if (!resumed && (!w->pending || w->rising != high)) {
             w->pending = true;
             w->rising = high;
             w->since_ms = now_ms;
             continue;
         }
-        if (now_ms - w->since_ms < 1000ULL * r->resource_hold_sec) continue;
+        if (!resumed && now_ms - w->since_ms < 1000ULL * r->resource_hold_sec) continue;
         if (w->incident != high) {
             /* The first five override keys follow checks[]; the last is the shared hold time. */
             _Static_assert(CULSE_OVERRIDE_COUNT == sizeof(checks)/sizeof(checks[0]) + 1, "override keys");
@@ -100,7 +102,7 @@ void hub_check_resources(culse_hub_t *hub, culse_node_live_t *lv, const culse_no
                        nc->name, checks[i].name, high ? "超限" : "恢复正常",
                        checks[i].value, checks[i].unit, (unsigned)limit, checks[i].unit, (unsigned)r->resource_hold_sec);
         if (hub_notify_alarm(hub, &w->route, !high, &ac, high ? "resource_high" : "resource_recovered",
-                             nc->id, checks[i].label, msg)) {
+                             nc->id, checks[i].label, msg, 0)) {
             w->alerted = high;
             w->unconfigured = false;
             w->pending = false;
@@ -214,13 +216,15 @@ void hub_check_quality(culse_hub_t *hub, culse_node_live_t *lv, const culse_ping
     w->last = now;
     bool slow = sample->ok && r->network_ms && sample->rtt_us > (uint32_t)r->network_ms * 1000U;
     bool good = sample->ok && !slow;
+    bool resumed = w->resume && !good && w->since;
+    w->resume = false;
     w->lost = !sample->ok ? (uint8_t)(w->lost < 10 ? w->lost+1 : 10) : 0;
     w->slow = slow ? (uint8_t)(w->slow < 10 ? w->slow+1 : 10) : 0;
     w->good = good ? (uint8_t)(w->good < 2 ? w->good+1 : 2) : 0;
     if (w->since && w->good < 2 && w->notified) return;
     if (!w->since && w->good >= 2) return;
     bool recovery = w->since && w->good >= 2;
-    if (!recovery && w->lost < r->network_count && w->slow < r->network_count) return;
+    if (!recovery && !resumed && w->lost < r->network_count && w->slow < r->network_count) return;
     if (!w->since) {
         w->since = now;
         const culse_event_rule_t snapshot = {
@@ -234,7 +238,12 @@ void hub_check_quality(culse_hub_t *hub, culse_node_live_t *lv, const culse_ping
         /* A short incident must not vanish during the grouping window. */
         w->due_ms = ms;
         hub_flush_quality(hub, ms);
-        if (w->due_ms) return;
+        if (w->due_ms) {
+            /* Delivery congestion must not keep an observed incident open or
+             * attach its delayed alarm to a subsequent failure. */
+            hub_record_unsent_network(hub, node->id, carriers[k], now - w->since);
+            w->due_ms = 0;
+        }
     }
     if (recovery) {
         (void)culse_storage_incident(hub->storage, lv->node_id, now, "network", carriers[k], "", 1);
@@ -250,6 +259,7 @@ void hub_check_quality(culse_hub_t *hub, culse_node_live_t *lv, const culse_ping
     if (w->due_ms) return;
     char reason[128], msg[320];
     if (recovery) (void)snprintf(reason, sizeof(reason), "已恢复，异常持续 %lld 秒", (long long)(now-w->since));
+    else if (resumed) (void)snprintf(reason, sizeof(reason), "恢复监测后线路仍异常");
     else if (slow) (void)snprintf(reason, sizeof(reason), "连续 %u 次延迟超过 %u ms",
                                   (unsigned)r->network_count, (unsigned)r->network_ms);
     else (void)snprintf(reason, sizeof(reason), "连续 %u 次探测失败", (unsigned)r->network_count);
@@ -264,7 +274,7 @@ void hub_check_quality(culse_hub_t *hub, culse_node_live_t *lv, const culse_ping
         culse_wipe(&ac, sizeof(ac));
         return;
     }
-    if (!recovery && shared_target(hub, p, node->id)) {
+    if (!recovery && !resumed && shared_target(hub, p, node->id)) {
         w->due_ms = ms + 30000;
         w->attempts = r->network_count;
         w->limit = r->network_ms;
@@ -273,7 +283,7 @@ void hub_check_quality(culse_hub_t *hub, culse_node_live_t *lv, const culse_ping
         return;
     }
     bool ok = hub_notify_alarm(hub, &w->route, recovery, &ac, recovery ? "network_recovered" : "network_high",
-                               node->id, carriers[k], msg);
+                               node->id, carriers[k], msg, recovery ? now-w->since : 0);
     culse_wipe(&ac, sizeof(ac));
     if (!ok) return;
     w->notified = !recovery;
@@ -402,6 +412,7 @@ static void check_daily_limit(culse_hub_t *hub, const culse_alert_cfg_t *ac,
     const uint64_t limit = (uint64_t)r->daily_warn_gib << 30;
     for (size_t i = 0; i < hub->cfg.node_count; ++i) {
         const culse_node_cfg_t *node = &hub->cfg.nodes[i];
+        if (node->access_state == CULSE_ACCESS_ARCHIVED) continue;
         char key[48];
         (void)snprintf(key, sizeof(key), "daily_limit:%s", node->id);
         progress_t p;
@@ -456,7 +467,10 @@ static void send_report(culse_hub_t *hub, const culse_alert_cfg_t *ac, const cha
         days = month.tm_mday;
     }
     size_t page = cursor > base ? (size_t)(cursor - base) : 0U;
-    size_t pages = (hub->cfg.node_count + REPORT_PAGE_SIZE - 1U) / REPORT_PAGE_SIZE;
+    size_t active[CULSE_MAX_NODES], count = 0;
+    for (size_t i = 0; i < hub->cfg.node_count; ++i)
+        if (hub->cfg.nodes[i].access_state != CULSE_ACCESS_ARCHIVED) active[count++] = i;
+    size_t pages = (count + REPORT_PAGE_SIZE - 1U) / REPORT_PAGE_SIZE;
     if (page >= pages) {
         /* The remaining nodes may have been removed after an earlier page was sent. */
         int64_t complete = base + REPORT_COMPLETE, clear = 0;
@@ -474,8 +488,8 @@ static void send_report(culse_hub_t *hub, const culse_alert_cfg_t *ac, const cha
     if (hub->flush_failures || ((hub->flush_acc_cnt || hub->hourly_count) && culse_hub_flush_now(hub) != CULSE_OK)) return;
     culse_period_bytes_t rows[CULSE_MAX_NODES];
     double rx = 0, tx = 0;
-    for (size_t i = 0; i < hub->cfg.node_count; i++) {
-        if (!culse_storage_period_bytes(hub->storage, hub->cfg.nodes[i].id, start, end, &rows[i])) return;
+    for (size_t i = 0; i < count; i++) {
+        if (!culse_storage_period_bytes(hub->storage, hub->cfg.nodes[active[i]].id, start, end, &rows[i])) return;
         rx += (double)rows[i].rx;
         tx += (double)rows[i].tx;
     }
@@ -492,8 +506,8 @@ static void send_report(culse_hub_t *hub, const culse_alert_cfg_t *ac, const cha
     if (n < 0 || (size_t)n >= sizeof(msg)) return;
     size_t used = (size_t)n;
     size_t next = (page + 1U) * REPORT_PAGE_SIZE;
-    for (size_t i = page * REPORT_PAGE_SIZE; i < next && i < hub->cfg.node_count; ++i) {
-        const char *node = hub->cfg.nodes[i].name;
+    for (size_t i = page * REPORT_PAGE_SIZE; i < next && i < count; ++i) {
+        const char *node = hub->cfg.nodes[active[i]].name;
         if (rows[i].hours == 0U) {
             n = snprintf(msg + used, sizeof(msg) - used, "\n%s · 无数据", node);
         } else {

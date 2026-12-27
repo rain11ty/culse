@@ -1,3 +1,4 @@
+import { clearPlace } from "./return-place";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import type { HubState, SiteTheme, ThemeId } from "./types";
 import { api, connectLiveStream, type LiveSocketStatus } from "./api";
@@ -81,7 +82,7 @@ const loadDetail = () => import("./components/DetailView");
 const loadLogin = () => import("./components/LoginView");
 
 export function App() {
-  const { route, isPop } = useRoute();
+  const { route, search, isPop } = useRoute();
   const path = hrefOf(route);
   const [boot, setBoot] = useState<HubBoot>(() => ({
     kind: "booting",
@@ -112,7 +113,7 @@ export function App() {
 
   const accept = useCallback((st: HubState) => {
     // Drop hidden nodes from client trail immediately when leaving an admin session.
-    if (prevAdmin.current !== st.is_admin) api.clearHistory();
+    if (prevAdmin.current !== st.is_admin) { api.clearHistory(); clearPlace(); }
     if (prevAdmin.current && !st.is_admin) resetTrail(trail);
     prevAdmin.current = st.is_admin;
     recordState(trail, st);
@@ -294,6 +295,7 @@ export function App() {
       setSignOutError(false);
       await api.logout();
       api.clearHistory();
+      clearPlace();
       resetTrail(trail);
       const gen = ++reqGen.current;
       fetchAc.current?.abort();
@@ -322,10 +324,10 @@ export function App() {
 
   let page = null;
   if (hub) {
-    if (route.kind === "board") page = <BoardView hub={hub} theme={theme} trail={trail} />;
+    if (route.kind === "board") page = <BoardView key={hub.is_admin ? "admin" : "public"} hub={hub} theme={theme} trail={trail} />;
     else if (route.kind === "detail") {
       page = detailChunk.kind === "ready"
-        ? <detailChunk.mod.DetailView hub={hub} theme={theme} trail={trail} nodeId={route.nodeId} />
+        ? <detailChunk.mod.DetailView key={path + search + (hub.is_admin ? ":admin" : "")} hub={hub} theme={theme} trail={trail} nodeId={route.nodeId} />
         : detailChunk.kind === "failed" ? chunkFail(t.chunkDetail, retryDetail) : <div class="ph" />;
     } else if (route.kind === "login") {
       page = !adminEntry || hub.is_admin ? <div class="ph" />

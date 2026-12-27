@@ -407,6 +407,10 @@ hist_cache_t *hub_hist_cache_put(culse_hub_t *hub, const char *node_id, const ch
     const char *window = *range == 'm' || *range == 'p' ? range+1 : range;
     if (!strcmp(window, "7d") || !strcmp(window, "30d")) ttl_ms = 300000ULL;
     else if (!strcmp(window, "1y")) ttl_ms = 1800000ULL;
+    else if (*range == 'p' || *range == 'q') {
+        /* These ranges never include the current, incomplete minute. */
+        ttl_ms = (uint64_t)(60 - culse_now_utc_sec()%60) * 1000ULL;
+    }
     hist_cache_t *slot = &hub->hist_cache[0];
     bool match = false;
     for (size_t i = 0; i < CULSE_HIST_CACHE_SLOTS; i++) {
@@ -893,6 +897,7 @@ static void prune_live_pings(culse_hub_t *hub, culse_node_live_t *lv) {
 
 /* Samples waiting for the next batch and live node state must drop any target that is gone */
 void hub_forget_unknown_ping_samples(culse_hub_t *hub) {
+    ++hub->probe_epoch;
     hub_refresh_quality(hub, false);
     hist_cache_drop(hub, NULL);
     size_t keep = 0;
@@ -913,9 +918,7 @@ void hub_forget_unknown_ping_samples(culse_hub_t *hub) {
 void hub_forget_node(culse_hub_t *hub, const char *node_id) {
     hist_cache_drop(hub, node_id);
     hub_drop_deliveries(hub, node_id);
-    for (size_t i = 0; i < hub->event_count; ++i) {
-        if (!strcmp(hub->events[i].node_id, node_id)) hub->events[i].node_id[0] = '\0';
-    }
+    hub_forget_alarms(hub, node_id);
     for (size_t i = 0; i < hub->live_count; i++) {
         if (strcmp(hub->live[i].node_id, node_id) != 0) continue;
         if (i + 1U < hub->live_count) {
@@ -943,16 +946,19 @@ void hub_forget_node(culse_hub_t *hub, const char *node_id) {
     hub->flush_ping_cnt = keep;
 }
 
-/*
- * Billed bytes as a percentage of a quota in GiB, not capped at 100. Safe for any stored quota: a
- * database from an older version may hold one so large that quota_gb << 30 wraps (to 0 for
- * multiples of 2^34), which the hub now refuses to store (TRAFFIC_QUOTA_GB_MAX).
- */
-static uint64_t quota_used_pct(uint64_t billed, uint64_t quota_gb) {
-    if (quota_gb == 0ULL) return 0ULL;
-    uint64_t quota_b = (quota_gb > (UINT64_MAX >> 30U)) ? UINT64_MAX : (quota_gb << 30U);
-    if (billed <= UINT64_MAX / 100ULL) return (billed * 100ULL) / quota_b;
-    return billed / (quota_b / 100ULL); /* quota_b >= 2^30, so the divisor is never 0 */
+uint64_t hub_quota_bytes(const culse_node_cfg_t *n) {
+    uint64_t unit = n->quota_decimal ? 1000000000ULL : (1ULL << 30);
+    return n->traffic_quota_gb > UINT64_MAX / unit ? UINT64_MAX : n->traffic_quota_gb * unit;
+}
+
+/* Select the highest newly reached threshold. Jumping over both sends one message. */
+uint8_t hub_quota_due(const culse_node_cfg_t *n, uint8_t warn, uint8_t alerted, uint64_t billed) {
+    uint64_t quota = hub_quota_bytes(n);
+    if (!quota) return 0;
+    if (n->full_alert && alerted < 100 && billed >= quota) return 100;
+    if (!warn || warn > 100 || alerted >= warn) return 0;
+    uint64_t threshold = (quota / 100) * warn + ((quota % 100) * warn + 99) / 100;
+    return billed >= threshold ? warn : 0;
 }
 
 static uint64_t sat_add_u64(uint64_t a, uint64_t b) {
@@ -1240,22 +1246,21 @@ static void handle_agent_binary(culse_hub_t *hub, hub_conn_t *c, const uint8_t *
             lv->ledger_dirty = true;
         }
 
-        /* Check cycle traffic threshold alert once per cycle */
-        if (can_bill && nc != NULL && nc->traffic_quota_gb > 0ULL && hub->cfg.traffic_warn_pct > 0U) {
+        if (can_bill && nc && nc->traffic_quota_gb && (hub->cfg.traffic_warn_pct || nc->full_alert)) {
             uint64_t billed = culse_ledger_billed_bytes(&lv->ledger, nc->billing_mode);
-            uint64_t pct = quota_used_pct(billed, nc->traffic_quota_gb);
-            if (pct >= hub->cfg.traffic_warn_pct && lv->ledger.alerted_pct < hub->cfg.traffic_warn_pct) {
+            uint8_t due = hub_quota_due(nc, hub->cfg.traffic_warn_pct, lv->ledger.alerted_pct, billed);
+            if (due) {
                 char msg[256];
+                uint64_t quota = hub_quota_bytes(nc);
+                uint64_t pct = billed <= UINT64_MAX/100 ? billed*100/quota : billed/(quota/100);
                 (void)snprintf(msg, sizeof(msg),
-                               "[culse] 周期流量预警 · %s · 已用 %llu%%，额度 %llu GiB（%s）",
-                               nc->name, (unsigned long long)pct,
-                               (unsigned long long)nc->traffic_quota_gb,
-                               hub_billing_label(nc->billing_mode));
+                               "[culse] %s · %s · 已用 %llu%%，额度 %llu %s（%s）",
+                               due == 100 ? "周期流量已用尽" : "周期流量预警", nc->name,
+                               (unsigned long long)pct, (unsigned long long)nc->traffic_quota_gb,
+                               nc->quota_decimal ? "GB" : "GiB", hub_billing_label(nc->billing_mode));
                 culse_alert_cfg_t ac = hub_build_alert_cfg(hub);
-                /* Not taken (queue full): the next sample offers it again */
-                if (hub_notify(hub, &ac, "traffic_threshold", nc->id, "", msg)) {
-                    lv->ledger.alerted_pct = hub->cfg.traffic_warn_pct;
-                }
+                if (hub_notify(hub, &ac, "traffic_threshold", nc->id, due == 100 ? "full" : "", msg))
+                    lv->ledger.alerted_pct = due;
                 culse_wipe(&ac, sizeof(ac));
             }
         }
@@ -1285,6 +1290,7 @@ static void handle_agent_binary(culse_hub_t *hub, hub_conn_t *c, const uint8_t *
                 prow->ts = now;
                 prow->rtt_us = pr.items[i].rtt_us;
                 prow->ok = pr.items[i].ok;
+                prow->interval = target->carrier ? target->interval_sec : 0;
             } else if (!hub->skipped_pings++) {
                 CULSE_LOGW("hub", "ping buffer full, some samples will be missing");
             }
@@ -1384,6 +1390,7 @@ size_t culse_hub_auto_renew(culse_hub_t *hub, const char *today) {
     size_t changed = 0;
     for (size_t i = 0; i < hub->cfg.node_count; i++) {
         culse_node_cfg_t *nd = &hub->cfg.nodes[i];
+        if (nd->access_state == CULSE_ACCESS_ARCHIVED) continue;
         if (!nd->auto_renew || nd->expires_at[0] == '\0' || nd->bill_cycle == CULSE_CYCLE_ONCE) continue;
         /* A node that is still reporting is evidently still paid for; a silent one keeps its date */
         const culse_node_live_t *lv = culse_hub_live_for_cfg_idx(hub, i);
@@ -1409,6 +1416,7 @@ size_t culse_hub_check_expiry_alerts(culse_hub_t *hub, const char *today) {
     int warn_days = (int)hub->cfg.expiry_warn_days;
     for (size_t i = 0; i < hub->cfg.node_count; i++) {
         const culse_node_cfg_t *nd = &hub->cfg.nodes[i];
+        if (nd->access_state == CULSE_ACCESS_ARCHIVED) continue;
         if (nd->expires_at[0] == '\0') continue;
         int days = 0;
         if (!culse_ymd_days_until(nd->expires_at, today, &days)) continue;
@@ -1463,7 +1471,7 @@ void hub_ws_upgrade_agent(culse_hub_t *hub, hub_conn_t *c, const culse_http_req_
     culse_wipe(bearer, sizeof(bearer));
 
     const culse_node_cfg_t *authorized = hub_find_node_cfg(hub, node_id);
-    if (authorized && authorized->access_state == CULSE_ACCESS_PAUSED) {
+    if (authorized && (authorized->access_state == CULSE_ACCESS_PAUSED || authorized->access_state == CULSE_ACCESS_ARCHIVED)) {
         hub_send_json(hub, c, 401, "Unauthorized", NULL, "{\"error\":\"invalid_token\"}");
         return;
     }
@@ -1490,6 +1498,7 @@ void hub_ws_upgrade_agent(culse_hub_t *hub, hub_conn_t *c, const culse_http_req_
                      "Upgrade: websocket\r\n"
                      "Connection: Upgrade\r\n"
                      CULSE_METRICS_HEADER ": " CULSE_METRICS_IO_V1 "\r\n"
+                     CULSE_STEAL_HEADER ": " CULSE_STEAL_V1 "\r\n"
                      "Sec-WebSocket-Accept: %s\r\n\r\n",
                      accept_key);
     culse_strlcpy(c->node_id, sizeof(c->node_id), node_id);
@@ -2069,6 +2078,7 @@ static void periodic_housekeeping(culse_hub_t *hub) {
     if (hub->auth.pending.factor.enabled) culse_mfa_expire(&hub->auth, now_ms);
     hub_poll_events(hub);
     hub_operations_tick(hub, now_utc, now_ms);
+    hub_security_flush(hub, now_ms);
     if (now_ms - hub->last_renew_ms >= 60000ULL) {
         hub->last_renew_ms = now_ms;
         hub_check_reports(hub, now_utc);
@@ -2091,11 +2101,10 @@ static void periodic_housekeeping(culse_hub_t *hub) {
     }
 
     if (now_utc - hub->last_rollup_utc >= 3600LL && hub->storage != NULL) {
-        (void)culse_storage_events_prune(hub->storage, now_utc);
-        (void)culse_storage_monitor_prune(hub->storage, now_utc);
         bool more = false;
         hub->last_rollup_utc = now_utc;
         if (culse_storage_rollup_step(hub->storage, now_utc, &more) == CULSE_OK) {
+            if (!more) (void)culse_storage_events_prune(hub->storage, now_utc);
             hub_refresh_sqlite_bytes(hub);
         }
         if (more) hub->last_rollup_utc = now_utc - 3600LL; /* a backlog takes one step per tick */
@@ -2260,6 +2269,7 @@ culse_err_t culse_hub_create(const char *config_path, culse_hub_t **out_hub) {
      */
     int64_t start_utc = culse_now_utc_sec();
     (void)culse_storage_fx(hub->storage, &hub->fx, false);
+    (void)culse_random_bytes((uint8_t *)&hub->probe_epoch, sizeof(hub->probe_epoch));
     hub->last_rollup_utc = culse_storage_last_rollup_utc(hub->storage);
     if (hub->last_rollup_utc <= 0 || hub->last_rollup_utc > start_utc) hub->last_rollup_utc = start_utc;
 
@@ -2300,6 +2310,7 @@ void culse_hub_destroy(culse_hub_t *hub) {
     hub_poll_deliveries(hub);
     hub_drop_deliveries(hub, NULL);
     culse_fetch_release(hub->fx_job);
+    hub_security_flush(hub, UINT64_MAX);
     hub_release_events(hub);
     culse_alert_test_release(hub->alert_test);
     hub->alert_test = NULL;

@@ -141,9 +141,10 @@ bool hub_req_is_admin(culse_hub_t *hub, const culse_http_req_t *req) {
     if (!culse_http_cookie_get(req->headers, req->num_headers, "culse_sid", sid, sizeof(sid))) {
         return false;
     }
-    bool verified = culse_auth_verify_session(&hub->auth, sid);
+    culse_session_t *session = culse_auth_session(&hub->auth, sid);
+    if (session) session->last_seen = culse_now_utc_sec();
     culse_wipe(sid, sizeof(sid));
-    return verified;
+    return session != NULL;
 }
 
 /*
@@ -273,7 +274,7 @@ static void route_agent_enroll(culse_hub_t *hub, hub_conn_t *c, const hub_http_c
               culse_auth_enroll_take(&hub->auth, code, now, id);
     culse_wipe(code, sizeof(code));
     culse_node_cfg_t *node = ok ? hub_find_node_cfg(hub, id) : NULL;
-    if (!node || culse_node_is_online(culse_hub_find_live(hub, id, false))) {
+    if (!node || node->access_state == CULSE_ACCESS_ARCHIVED || culse_node_is_online(culse_hub_find_live(hub, id, false))) {
         limit->failures++;
         hub_send_json(hub, c, 401, "Unauthorized", NULL, "{\"error\":\"invalid_enrollment\"}");
         return;
@@ -490,6 +491,15 @@ static void route_mfa(culse_hub_t *hub, hub_conn_t *c, const hub_http_ctx_t *x) 
             }
         }
     }
+    if (err == CULSE_OK && action && (!strcmp(action,"enable") || !strcmp(action,"renew") || !strcmp(action,"disable"))) {
+        culse_session_t *session = culse_auth_session(&hub->auth, sid);
+        if (session) session->verified_ms = culse_now_mono_ms();
+        /* A successful reset or disable can consume the previous recovery set.
+         * Its size afterwards cannot tell us how the challenge was satisfied. */
+        if (strcmp(action, "enable") && code && strlen(code) == CULSE_RECOVERY_HEX_LEN)
+            hub_security_record(hub, req, "recovery");
+        hub_security_record(hub, req, action);
+    } else if (err == CULSE_ERR_AUTH) hub_security_record(hub, req, "failed");
     if (doc) yyjson_doc_free(doc);
     culse_wipe(sid, sizeof(sid));
     if (err == CULSE_OK && out.codes[0][0]) {
@@ -537,11 +547,13 @@ static void route_login(culse_hub_t *hub, hub_conn_t *c, const hub_http_ctx_t *x
         yyjson_doc_free(doc);
         return;
     }
+    unsigned remaining = culse_mfa_remaining(&hub->auth);
     bool challenge = false;
     culse_err_t err = culse_auth_login_code(&hub->auth, client_ip, user_str ? user_str : "",
         pw_str ? pw_str : "", yyjson_get_str(yyjson_obj_get(lroot, "code")), sid, &challenge);
     hub_kdf_note(hub, kdf_runs);
     yyjson_doc_free(doc);
+    if (err == CULSE_ERR_AUTH && !challenge) hub_security_record(hub, req, "failed");
 
     if (err == CULSE_ERR_LIMIT) {
         hub_send_json(hub, c, 429, "Too Many Requests", NULL, "{\"error\":\"rate_limited\"}");
@@ -556,11 +568,16 @@ static void route_login(culse_hub_t *hub, hub_conn_t *c, const hub_http_ctx_t *x
             "{\"error\":\"factor_required\"}" : "{\"error\":\"invalid_credentials\"}");
         return;
     }
-    char cookie_hdr[224];
+    char cookie_hdr[400];
+    char extra[152] = {0};
+    hub_security_login(hub, req, sid, remaining > culse_mfa_remaining(&hub->auth),
+                       extra, sizeof(extra), req_is_https(c, req));
     const char *sec = req_is_https(c, req) ? "; Secure" : "";
     (void)snprintf(cookie_hdr, sizeof(cookie_hdr),
                    "Cache-Control: no-store\r\nSet-Cookie: culse_sid=%s; HttpOnly; SameSite=Strict%s; Path=/; Max-Age=86400\r\n",
                    sid, sec);
+    culse_strlcpy(cookie_hdr + strlen(cookie_hdr), sizeof(cookie_hdr) - strlen(cookie_hdr), extra);
+    culse_wipe(extra, sizeof(extra));
     culse_wipe(sid, sizeof(sid));
     hub_send_json(hub, c, 200, "OK", cookie_hdr, "{\"ok\":true}");
     culse_wipe(cookie_hdr, sizeof(cookie_hdr));
@@ -570,6 +587,7 @@ static void route_logout(culse_hub_t *hub, hub_conn_t *c, const hub_http_ctx_t *
     const culse_http_req_t *req = x->req;
     char sid[CULSE_SID_HEX_LEN + 8U];
     if (culse_http_cookie_get(req->headers, req->num_headers, "culse_sid", sid, sizeof(sid))) {
+        if (x->is_admin) hub_security_record(hub, req, "logout");
         culse_auth_logout(&hub->auth, sid);
     }
     culse_wipe(sid, sizeof(sid));
@@ -638,6 +656,8 @@ static const route_t k_routes[] = {
     { "DELETE", "/api/admin/nodes/",         "/enrollment", MATCH_SEGMENT, ACCESS_ADMIN, hub_admin_enrollment },
     { "POST",   "/api/admin/nodes/",         "/token",    MATCH_ID_SUFFIX, ACCESS_ADMIN, hub_admin_node_token },
     { "DELETE", "/api/admin/nodes/",         NULL,        MATCH_PREFIX,    ACCESS_ADMIN, hub_admin_node_delete },
+    { "GET",    "/api/admin/security",       NULL,        MATCH_EXACT,     ACCESS_ADMIN, hub_admin_security },
+    { "POST",   "/api/admin/security",       NULL,        MATCH_EXACT,     ACCESS_ADMIN, hub_admin_security },
     { "GET",    "/api/admin/mfa",            NULL,        MATCH_EXACT,     ACCESS_ADMIN, route_mfa },
     { "POST",   "/api/admin/mfa",            NULL,        MATCH_EXACT,     ACCESS_ADMIN, route_mfa },
     { "POST",   "/api/admin/settings",       NULL,        MATCH_EXACT,     ACCESS_ADMIN, hub_admin_settings },

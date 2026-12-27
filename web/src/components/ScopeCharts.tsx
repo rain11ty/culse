@@ -1,8 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
+import { metricAt, metricStep } from "../inspection";
+import { useSharedTime, type ChartCursor } from "./history-hooks";
 import { getCanvasPalette, syncCanvasSize, withAlpha, type CanvasPalette } from "../canvas";
 import type { HistoryRange, NodeHistoryResponse, ThemeId } from "../types";
 import {
-  axisTicks, pctAxis, pickTicks, rateAxis, rateTickLabel, timeTickSets, type ValueAxis
+  axisTicks, decimalAxis, pctAxis, pickTicks, rateAxis, rateTickLabel, timeTickSets, type ValueAxis
 } from "../axis";
 import { rateDigits, rateUnit, rateUnitLabel } from "../format";
 import { RANGE_SPAN } from "../latency";
@@ -17,6 +19,8 @@ export type ChartViewState =
   | { kind: "failed"; message: string };
 
 interface ScopeChartsProps {
+  cursor: ChartCursor;
+  eventAt: number | null;
   state: ChartViewState;
   theme: ThemeId;
   onRetry: () => void;
@@ -74,30 +78,13 @@ function fmtHoverTime(ts: number, span: number): string {
   return `${p2(d.getMonth() + 1)}-${p2(d.getDate())} ${hm}`;
 }
 
-function nearestIdx(ts: number[], target: number): number {
-  let lo = 0, hi = ts.length - 1;
-  while (lo < hi) {
-    const mid = (lo + hi) >> 1;
-    if (ts[mid] < target) lo = mid + 1;
-    else hi = mid;
-  }
-  if (lo > 0 && Math.abs(ts[lo - 1] - target) <= Math.abs(ts[lo] - target)) return lo - 1;
-  return lo;
-}
-
-/** The typical distance between neighbouring points (their median), 0 with fewer than two. */
-function typicalStep(ts: number[]): number {
-  if (ts.length < 2) return 0;
-  const d = ts.slice(1).map((t, i) => t - ts[i]).sort((a, b) => a - b);
-  return d[d.length >> 1];
-}
-
 function tokColor(p: CanvasPalette, tok: Tok): string {
   return p[tok];
 }
 
-function Chart({ title, ts, series, bands = [], y, range, domain, theme, viewState, hoverTs, onHover, onRetry }: {
+function Chart({ title, swap, ts, series, bands = [], y, range, domain, theme, viewState, hoverTs, onHover, onRetry }: {
   title: string;
+  swap?: { label: string; change: () => void };
   ts: number[];
   series: SeriesSpec[];
   bands?: BandSpec[];
@@ -113,16 +100,11 @@ function Chart({ title, ts, series, bands = [], y, range, domain, theme, viewSta
 }) {
   const cvRef = useRef<HTMLCanvasElement | null>(null);
   const sizeRef = useRef({ w: 0, h: 0, dpr: 1 });
-  const hasPoints = viewState.kind === "ready" && ts.length >= 2 && series.length > 0;
+  const hasPoints = viewState.kind === "ready" && ts.length > 0 && series.length > 0;
   const legend = useMemo(() => series.filter((s) => !s.bound), [series]);
-  const step = useMemo(() => typicalStep(ts), [ts]);
-
-  // The point nearest the pointer, if one lies within a step of it (none inside a gap)
-  let hoverIdx = -1;
-  if (hasPoints && hoverTs !== null) {
-    const i = nearestIdx(ts, hoverTs);
-    if (Math.abs(ts[i] - hoverTs) <= step) hoverIdx = i;
-  }
+  const step = (viewState.kind === "ready" && viewState.history.step) || metricStep(range);
+  const hoverIdx = hasPoints && hoverTs !== null && hoverTs >= domain[0]
+    ? metricAt(ts, hoverTs, step, domain[1]) : -1;
 
   const drawRef = useRef<() => void>(() => {});
   drawRef.current = () => {
@@ -244,6 +226,13 @@ function Chart({ title, ts, series, bands = [], y, range, domain, theme, viewSta
 
       ctx.beginPath();
       for (const [a, e] of segs) {
+        // A newly observed node or an isolated sample is a point, not a line across a gap.
+        if (e === a + 1) {
+          const x = xOf(ts[a]), y = yOf(vals[a]!);
+          ctx.moveTo(x + 1.15, y);
+          ctx.arc(x, y, 1.15, 0, Math.PI * 2);
+          continue;
+        }
         ctx.moveTo(xOf(ts[a]), yOf(vals[a]!));
         for (let k = a + 1; k < e; k++) ctx.lineTo(xOf(ts[k]), yOf(vals[k]!));
       }
@@ -304,7 +293,7 @@ function Chart({ title, ts, series, bands = [], y, range, domain, theme, viewSta
     const rc = cv.getBoundingClientRect();
     const pw = Math.max(1, rc.width - PAD_L - PAD_R);
     const ratio = Math.max(0, Math.min(1, (e.clientX - rc.left - PAD_L) / pw));
-    onHover(domain[0] + ratio * (domain[1] - domain[0]));
+    onHover(Math.min(domain[1]-1, Math.floor(domain[0] + ratio * (domain[1] - domain[0]))));
   };
 
   let readout = null;
@@ -324,7 +313,8 @@ function Chart({ title, ts, series, bands = [], y, range, domain, theme, viewSta
   return (
     <div class="chart">
       <div class="chart-h">
-        <span class="t">{title}</span>
+        {swap ? <button type="button" class="t chart-toggle" title={swap.label} aria-label={swap.label}
+          onClick={swap.change}>{title}</button> : <span class="t">{title}</span>}
         {readout ?? (
           <span class="lg">
             {legend.map((s) => (
@@ -368,14 +358,22 @@ function rateScale(series: SeriesSpec[]): YScale & { unit: number } {
   };
 }
 
+const connectionScale = (lines: SeriesSpec[]): YScale => ({
+  axis: decimalAxis(Math.max(4,peak(lines))),
+  tick: v => v >= 1e6 ? `${v/1e6}M` : v >= 1000 ? `${v/1000}k` : String(v),
+  read: v => String(v)
+});
+
 const EMPTY_TS: number[] = [];
 
-export function ScopeCharts({ state, theme, onRetry }: ScopeChartsProps) {
-  const [hoverTs, setHoverTs] = useState<number | null>(null);
+export function ScopeCharts({ state, theme, onRetry, cursor, eventAt }: ScopeChartsProps) {
+  const hoverTs = useSharedTime(cursor, "metrics") ?? eventAt;
+  const setHoverTs = (t: number | null) => cursor.publish("metrics", t);
   const history = state.kind === "ready" ? state.history : null;
   const curLang = lang();
   const L = detail();
   const S = L.series;
+  const [connections, setConnections] = useState(false);
 
   const d = useMemo(() => {
     if (!history) {
@@ -394,6 +392,8 @@ export function ScopeCharts({ state, theme, onRetry }: ScopeChartsProps) {
         ],
         memBands: [] as BandSpec[],
         memY: pctScale(none),
+        connectionSeries: none,
+        connectionY: connectionScale(none),
         netSeries: [
           { label: S.down, tok: "rx" as Tok, values: [], fill: true },
           { label: S.up, tok: "tx" as Tok, values: [], dash: true }
@@ -434,6 +434,10 @@ export function ScopeCharts({ state, theme, onRetry }: ScopeChartsProps) {
     ];
     const memBands: BandSpec[] = hasMemEnv ? [{ high: 3, low: 4, tok: "bar", alpha: 0.08 }] : [];
 
+    const connectionSeries: SeriesSpec[] = pts.some(p => p.conns) ? [
+      { label:"TCP", tok:"rx", values:pts.map(p => p.conns?.[0] ?? null), fill:true },
+      { label:"UDP", tok:"tx", values:pts.map(p => p.conns?.[1] ?? null), dash:true }
+    ] : [];
     const hasNetEnv = pts.some((p) => p.rx_max !== undefined || p.tx_max !== undefined);
     const netSeries: SeriesSpec[] = [
       { label: S.down, tok: "rx", values: pts.map((p) => p.rx), fill: true },
@@ -453,16 +457,22 @@ export function ScopeCharts({ state, theme, onRetry }: ScopeChartsProps) {
       range, domain, ts,
       cpuSeries, cpuBands, cpuY: pctScale(cpuSeries),
       memSeries, memBands, memY: pctScale(memSeries),
+      connectionSeries, connectionY: connectionScale(connectionSeries),
       netSeries, netBands, netY: rateScale(netSeries)
     };
   }, [history, curLang]);
 
+  const swap = d.connectionSeries.length || connections ? {
+    label:connections ? L.showThroughput : L.showConnections, change:() => setConnections(!connections)
+  } : undefined;
   const shared = { theme, viewState: state, hoverTs, onHover: setHoverTs, onRetry, range: d.range, domain: d.domain };
   return (
     <div class="charts">
       <Chart title={L.charts.cpu} {...shared} y={d.cpuY} ts={d.ts} series={d.cpuSeries} bands={d.cpuBands} />
       <Chart title={L.charts.mem} {...shared} y={d.memY} ts={d.ts} series={d.memSeries} bands={d.memBands} />
-      <Chart title={history ? L.netIn(rateUnitLabel(d.netY.unit)) : L.charts.net} {...shared} y={d.netY} ts={d.ts} series={d.netSeries} bands={d.netBands} />
+      <Chart title={connections ? L.conns : history ? L.netIn(rateUnitLabel(d.netY.unit)) : L.charts.net}
+        {...shared} swap={swap} ts={d.ts} y={connections ? d.connectionY : d.netY}
+        series={connections ? d.connectionSeries : d.netSeries} bands={connections ? undefined : d.netBands} />
     </div>
   );
 }

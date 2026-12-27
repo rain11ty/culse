@@ -1,6 +1,8 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
+import { follow, navigate } from "../router";
 import { api } from "../api";
 import type { HubState, NodeState } from "../types";
+import { nodeLabels } from "../i18n/node-options";
 import { opsText } from "../i18n/operations";
 import { common } from "../i18n/common";
 import { langTag } from "../i18n";
@@ -113,10 +115,12 @@ export function NodeOperations({ node, now, revision, disabled, changed }: {
   const status = paused ? t.paused : until ? t.until + " " + new Date(until*1000).toLocaleString(langTag(),
     { month:"short", day:"numeric", hour:"2-digit", minute:"2-digit", hourCycle:"h23" }) :
     node.access_state === 2 ? t.pending : "";
-  const send = (value: number | "pause") => act.run(async () => {
-    const result = await api.nodeOperation(node.id, revision, value === "pause" ? { pause:true } : { mute_until:value });
+  const send = (value: number | "pause" | "archive") => act.run(async () => {
+    const result = await api.nodeOperation(node.id, revision, value === "archive" ? { archive:true } :
+      value === "pause" ? { pause:true } : { mute_until:value });
     choose(false);
     await changed(result.revision);
+    if (value === "archive") navigate("/admin/nodes", true);
   });
   return <div class="node-operations">
     <Fold title={[t.title, status].filter(Boolean).join(" · ")} onToggle={setOpen}>
@@ -138,7 +142,33 @@ export function NodeOperations({ node, now, revision, disabled, changed }: {
         </div>
         {disabled && <p class="sec-help">{t.saveFirst}</p>}
       </>)}
+      {open && <div class="ops-row">
+        <ArmedButton class="btn ops-archive" label={t.archive} confirm={t.confirmArchive} disabled={locked} onConfirm={() => send("archive")} />
+        <span class="sec-help">{t.archiveHint}</span>
+      </div>}
       {open && <ActionNote action={act} />}
+    </Fold>
+  </div>;
+}
+
+export function Archive({ nodes, revision, changed }: {
+  nodes: NodeState[]; revision?: number; changed: () => Promise<unknown>
+}) {
+  const t = opsText(), act = useAction();
+  if (!nodes.length) return null;
+  return <div class="archive-list">
+    <Fold title={`${t.archived} · ${nodes.length}`}>
+      <p class="sec-help">{t.restoreHint}</p>
+      {nodes.map(n => <div class="session-row" key={n.id}>
+        <a href={`/node/${encodeURIComponent(n.id)}`} onClick={follow}>{n.name}</a>
+        <a href={`/admin/nodes/${encodeURIComponent(n.id)}/events`} onClick={follow}>{nodeLabels().events}</a>
+        <ArmedButton class="btn ops-restore" label={t.restore} confirm={t.confirmRestore} disabled={act.phase === "busy"}
+          onConfirm={() => act.run(async () => {
+            await api.nodeOperation(n.id, revision, {archive:false});
+            await changed();
+          })} />
+      </div>)}
+      <ActionNote action={act} />
     </Fold>
   </div>;
 }

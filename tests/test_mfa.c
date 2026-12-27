@@ -17,6 +17,13 @@ int main(void) {
     assert(culse_auth_load_or_bootstrap(&a, pw, NULL, 0) == CULSE_OK);
     char sid[65];
     assert(culse_auth_login(&a, "local", a.admin_user, pw, sid) == CULSE_OK);
+    culse_session_t *current = culse_auth_session(&a, sid);
+    assert(current && current->ref && current->verified_ms);
+    assert(culse_auth_recent(current, current->verified_ms + 299999));
+    assert(!culse_auth_recent(current, current->verified_ms + 300000));
+    assert(!culse_auth_recent(current, current->verified_ms - 1));
+    assert(!culse_auth_recent(NULL, current->verified_ms));
+    assert(!culse_auth_session(&a, "unknown"));
     culse_setup_codes_t out;
 #if CULSE_HAVE_MBEDTLS
     /* RFC 6238 appendix B, SHA-1 truncated to the usual 6 digits. */

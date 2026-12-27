@@ -52,7 +52,8 @@ typedef struct {
 typedef enum {
     CULSE_ACCESS_ACTIVE = 0,
     CULSE_ACCESS_PAUSED = 1,   /* token revoked; the retained history still belongs to this node */
-    CULSE_ACCESS_WAITING = 2   /* new credential issued, awaiting a metric after HELLO */
+    CULSE_ACCESS_WAITING = 2,  /* new credential issued, awaiting a metric after HELLO */
+    CULSE_ACCESS_ARCHIVED = 3  /* paused, admin history only; explicitly restore before issuing credentials */
 } culse_access_state_t;
 
 typedef struct {
@@ -67,6 +68,8 @@ typedef struct {
     bool                 has_coords;
     culse_billing_mode_t billing_mode;
     uint64_t             traffic_quota_gb;
+    bool                 quota_decimal; /* false: legacy GiB, true: GB */
+    bool                 full_alert;
     uint8_t              reset_day;       /* 1..28 */
     double               price;           /* per bill_cycle, 0 => free / unset */
     char                 currency[4];     /* USD | CNY | EUR | GBP | JPY | CAD */

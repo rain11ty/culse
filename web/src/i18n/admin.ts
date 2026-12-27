@@ -49,7 +49,8 @@ export const admin = defineMessages({
     errId: "ID 限 1 到 31 个字母、数字、点、下划线或短横线，不能是 . 或 ..",
     errPrice: "价格填 0 到 1,000,000,000 的数字",
     errDate: "到期日格式不正确（YYYY-MM-DD）",
-    errQuota: "每期额度填 0 到 1048576 GiB",
+    fullAlert: "用尽额度时提醒一次",
+    errQuota: "每期额度填 0 到 1048576 GiB 或 GB，十进制需折合整数 GB",
     errResetDay: "重置日填 1 到 28",
     errFixAll: "四项都填不小于 0 的数字",
     errFixTotal: "累计不能小于本期"
@@ -281,7 +282,8 @@ export const admin = defineMessages({
     errId: "Use 1 to 31 letters, digits, dots, underscores or hyphens. A lone dot or two dots are invalid.",
     errPrice: "Price must be between 0 and 1,000,000,000",
     errDate: "Expiry date must be YYYY-MM-DD",
-    errQuota: "Quota must be 0 to 1048576 GiB",
+    fullAlert: "Alert once at 100%",
+    errQuota: "Enter 0 to 1048576 GiB or GB. Decimal plans must be whole GB.",
     errResetDay: "Reset day must be 1 to 28",
     errFixAll: "All four must be numbers of 0 or more",
     errFixTotal: "A total cannot be less than this cycle"

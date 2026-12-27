@@ -31,6 +31,31 @@ export function summarizeCosts(nodes: NodeState[], now: number, fx?: FxRates) {
     monthly: recurring && monthlyKnown ? monthly : null };
 }
 
+/** Next 30 calendar dates in UTC+8, including today. Estimate scheduled renewals from
+ * listed prices, not automatic date extension or actual payment activity. */
+export function renewalWindow(nodes: NodeState[], now: number, fx?: FxRates) {
+  const today = beijingDay(now), end = beijingDay(now + 30*86400);
+  const rows: { node: NodeState; due: string; value: number | null }[] = [];
+  for (const node of nodes) {
+    const due = node.expires_at;
+    if (node.access_state === 3 || !due || !months[node.bill_cycle] || due < today || due >= end) continue;
+    const date = new Date(due + "T00:00:00Z");
+    if (!Number.isFinite(date.getTime()) || date.toISOString().slice(0,10) !== due) continue;
+    const { total:value } = summarizeCosts([node], now, fx);
+    rows.push({node,due,value});
+    if (node.bill_cycle === "month") {
+      // A short month can produce a second renewal inside a 30-day window.
+      const next = new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth()+2, 0));
+      next.setUTCDate(Math.min(date.getUTCDate(),next.getUTCDate()));
+      const again = next.toISOString().slice(0,10);
+      if (again < end) rows.push({node,due:again,value});
+    }
+  }
+  rows.sort((a,b) => a.due < b.due ? -1 : a.due > b.due ? 1 : 0);
+  const missing = rows.filter(r => r.value === null).length;
+  return { rows, missing, total:missing || !rows.length ? null : rows.reduce((sum,r) => sum + r.value!,0) };
+}
+
 export function trafficPair(nodes: NodeState[], period: "today" | "cycle" | "total") {
   let tx = 0, rx = 0, count = 0, partial = false;
   for (const node of nodes) {

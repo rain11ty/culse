@@ -30,7 +30,11 @@ export function bytesParts(bytes = 0): [string, string] {
   return [compactDigits(v), BYTE_UNITS[i]];
 }
 
-export function fmtGiB(gb = 0): string {
+export function fmtGiB(gb = 0, decimal = false): string {
+  if (decimal) {
+    const amount = Math.round(gb * 2 ** 30 / 1e9);
+    return amount >= 1000 && amount % 1000 === 0 ? `${amount / 1000} TB` : `${amount} GB`;
+  }
   if (gb >= 1024) return `${(gb / 1024).toFixed(1)} TiB`;
   return `${gb.toFixed(gb >= 100 ? 0 : 1)} GiB`;
 }

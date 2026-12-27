@@ -513,6 +513,12 @@ culse_err_t culse_auth_login_code(culse_auth_t *auth, const char *client_ip, con
             slot = i;
         }
     }
+    culse_session_t *s = &auth->sessions[slot];
+    culse_wipe(s, sizeof(*s));
+    s->verified_ms = now_ms;
+    s->created_at = s->last_seen = culse_now_utc_sec();
+    if (++auth->next_session_ref == 0) ++auth->next_session_ref;
+    s->ref = auth->next_session_ref;
     auth->sessions[slot].active = true;
     memcpy(auth->sessions[slot].sid, raw, sizeof(auth->sessions[slot].sid));
     auth->sessions[slot].expires_at_ms = now_ms + (uint64_t)CULSE_SESSION_TTL * 1000ULL;
@@ -549,24 +555,33 @@ culse_err_t culse_auth_verify_password(culse_auth_t *auth, const char *client_ip
     return CULSE_OK;
 }
 
-bool culse_auth_verify_session(culse_auth_t *auth, const char *sid) {
-    if (auth == NULL || sid == NULL || strlen(sid) != CULSE_SID_HEX_LEN) return false;
+culse_session_t *culse_auth_session(culse_auth_t *auth, const char *sid) {
+    if (auth == NULL || sid == NULL || strlen(sid) != CULSE_SID_HEX_LEN) return NULL;
     uint64_t now_ms = culse_now_mono_ms();
     uint8_t cand[32];
     size_t dl = 0;
     if (culse_hex_decode(sid, CULSE_SID_HEX_LEN, cand, sizeof(cand), &dl) != CULSE_OK || dl != 32U) {
-        return false;
+        return NULL;
     }
-    bool matched = false;
+    culse_session_t *matched = NULL;
     for (size_t i = 0; i < CULSE_MAX_SESSIONS; i++) {
         bool live = auth->sessions[i].active && auth->sessions[i].expires_at_ms > now_ms;
         bool eq = culse_consttime_eq32(cand, auth->sessions[i].sid);
         if (live && eq) {
-            matched = true;
+            matched = &auth->sessions[i];
         }
     }
     culse_wipe(cand, sizeof(cand));
     return matched;
+}
+
+bool culse_auth_verify_session(culse_auth_t *auth, const char *sid) {
+    return culse_auth_session(auth, sid) != NULL;
+}
+
+bool culse_auth_recent(const culse_session_t *s, uint64_t now_ms) {
+    return s && s->active && s->verified_ms && s->verified_ms <= now_ms &&
+           now_ms < s->expires_at_ms && now_ms - s->verified_ms < 300000U;
 }
 
 void culse_auth_logout(culse_auth_t *auth, const char *sid) {
@@ -719,10 +734,16 @@ void culse_auth_enroll_clear(culse_auth_t *auth) {
         culse_wipe(&auth->node_secrets[i].enrollment, sizeof(culse_enrollment_t));
 }
 
+/* Validate the public envelope independently of the secret digest match. */
+static bool enrollment_format(const char *code, size_t len) {
+    const size_t prefix = sizeof(CULSE_ENROLL_PREFIX) - 1U;
+    return code && strnlen(code, len + 1U) == len &&
+           strncmp(code, CULSE_ENROLL_PREFIX, prefix) == 0;
+}
+
 bool culse_auth_enroll_take(culse_auth_t *auth, const char *code, uint64_t now_ms, char id[32]) {
     const size_t len = sizeof(CULSE_ENROLL_PREFIX) - 1U + 2U * CULSE_TOKEN_BYTES;
-    if (!auth || !code || !id || strnlen(code, len + 1U) != len ||
-        strncmp(code, CULSE_ENROLL_PREFIX, sizeof(CULSE_ENROLL_PREFIX) - 1U)) return false;
+    if (!auth || !id || !enrollment_format(code, len)) return false;
     uint8_t digest[CULSE_HASH_BYTES];
     culse_token_hash((const uint8_t *)code, len, digest);
     bool matched = false;

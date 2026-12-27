@@ -302,6 +302,31 @@ export function Select<T extends string>({ value, options, onChange, label, trig
   );
 }
 
+/** Keep the browser's focus trap, Escape handling and return focus. */
+export function Modal({ labelledBy, class: cls, children, onCancel }: {
+  labelledBy: string; class: string; children: ComponentChildren; onCancel: () => void;
+}) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  useLayoutEffect(() => {
+    const el = dialog.current!;
+    el.showModal();
+    return () => el.close();
+  }, []);
+  return <dialog class={cls} ref={dialog} aria-labelledby={labelledBy}
+    onCancel={e => { e.preventDefault(); onCancel(); }}>{children}</dialog>;
+}
+
+/** A native popup can escape the clipped viewport of a fixed-height chart. */
+export function CompactSelect({ value, label, options, onChange }: {
+  value: string; label: string; options: { value: string; label: string; disabled?: boolean }[];
+  onChange: (value: string) => void;
+}) {
+  return <select class="compact-select" aria-label={label} value={value}
+    onChange={e => onChange(e.currentTarget.value)}>
+    {options.map(o => <option key={o.value} value={o.value} disabled={o.disabled}>{o.label}</option>)}
+  </select>;
+}
+
 /* ---------------------------------------------------------- password input */
 
 /**

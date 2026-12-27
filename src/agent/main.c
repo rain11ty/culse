@@ -27,7 +27,7 @@ static void on_signal(int sig) {
 
 static void print_version(void) {
     printf("culse-agent %s (wire=%u, ua=%s, control_plane=none)\n",
-           CULSE_VERSION, CULSE_WIRE_VERSION, CULSE_USER_AGENT);
+           CULSE_AGENT_RELEASE, CULSE_WIRE_VERSION, CULSE_USER_AGENT);
 #if CULSE_HAVE_MBEDTLS
     printf("tls: mbedtls=%s\n", mbedtls_version_get_string());
 #else
@@ -192,7 +192,7 @@ int main(int argc, char **argv) {
         .connect_timeout_ms = 10000U
     };
 
-    CULSE_LOGI("agent", "starting culse-agent %s (ua=%s)", CULSE_VERSION, CULSE_USER_AGENT);
+    CULSE_LOGI("agent", "starting culse-agent %s (ua=%s)", CULSE_AGENT_RELEASE, CULSE_USER_AGENT);
     culse_agent_run_forever(&opts, &g_stop);
     culse_wipe(token_buf, sizeof(token_buf));
     CULSE_LOGI("agent", "culse-agent stopped cleanly");

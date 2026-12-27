@@ -46,7 +46,7 @@ typedef struct {
     uint32_t threshold;
     bool     pending, rising;
     bool     incident; /* local timeline, independent of delivery capacity */
-    bool     alerted, unconfigured;
+    bool     alerted, unconfigured, resume;
     culse_alarm_route_t route;
 } culse_resource_watch_t;
 
@@ -71,7 +71,7 @@ typedef struct {
     bool                   net_v1;
     bool                   net_baseline_pending;
     struct {
-        int64_t start, sample, disconnected, reconnected, saved, wall;
+        int64_t start, sample, witnessed_end, disconnected, reconnected, saved, wall;
         uint64_t mono;
         bool down;
         char boot[48];
@@ -98,7 +98,7 @@ typedef struct {
         uint16_t id;
         uint8_t slow, lost, good;
         int64_t last, since;
-        bool notified, unconfigured;
+        bool notified, unconfigured, resume;
         culse_alarm_route_t route;
     } quality[3];
     culse_resource_watch_t resources[5];  /* CPU, memory, disk, inbound, outbound */

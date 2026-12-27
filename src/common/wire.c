@@ -5,6 +5,7 @@
 #define METRICS_PID_COUNT 0x0001U /* procs counts PIDs, legacy frames counted threads */
 #define METRICS_DISK_IO   0x0002U /* two extra big-endian u64 byte rates */
 
+#define METRICS_STEAL     0x0004U /* optional big-endian u16 after all other extensions */
 #define NETWORK_V1 0x0010U
 
 bool culse_iface_valid(const char *name) {
@@ -196,7 +197,7 @@ culse_err_t culse_wire_peek_header(const uint8_t *buf, size_t len, culse_wire_hd
         r_u32(&r, &out_hdr->seq) != CULSE_OK) {
         return CULSE_ERR_PROTO;
     }
-    unsigned allowed = out_hdr->type == CULSE_MSG_METRICS ? METRICS_PID_COUNT | METRICS_DISK_IO | NETWORK_V1 :
+    unsigned allowed = out_hdr->type == CULSE_MSG_METRICS ? METRICS_PID_COUNT | METRICS_DISK_IO | METRICS_STEAL | NETWORK_V1 :
                        out_hdr->type == CULSE_MSG_PING_CONFIG ? NETWORK_V1 : 0U;
     if (out_hdr->version != CULSE_WIRE_VERSION || (out_hdr->flags & ~allowed) != 0U) {
         return CULSE_ERR_PROTO;
@@ -270,8 +271,10 @@ culse_err_t culse_wire_encode_metrics(uint32_t seq, const culse_msg_metrics_t *m
                                       uint8_t *out, size_t cap, size_t *out_len) {
     if (msg == NULL || out == NULL || out_len == NULL) return CULSE_ERR_INVAL;
     if (msg->cpu_permille > 1000U) return CULSE_ERR_INVAL;
+    if (msg->has_steal && msg->steal_permille > 1000U) return CULSE_ERR_INVAL;
     wire_writer_t w = { .buf = out, .cap = cap > CULSE_MAX_FRAME_BYTES ? CULSE_MAX_FRAME_BYTES : cap, .pos = 0 };
     uint16_t flags = (msg->has_processes ? METRICS_PID_COUNT : 0U) | (msg->has_disk_io ? METRICS_DISK_IO : 0U);
+    if (msg->has_steal) flags |= METRICS_STEAL;
     if (msg->net_v1) flags |= NETWORK_V1;
     culse_err_t err = w_hdr(&w, CULSE_MSG_METRICS, flags, seq);
     if (err == CULSE_OK) err = w_u64(&w, msg->ts_mono_ms);
@@ -307,6 +310,7 @@ culse_err_t culse_wire_encode_metrics(uint32_t seq, const culse_msg_metrics_t *m
         if (err == CULSE_OK) err = w_str(&w, msg->effective, sizeof(msg->effective));
         if (err == CULSE_OK) err = w_str(&w, msg->available, sizeof(msg->available));
     }
+    if (err == CULSE_OK && msg->has_steal) err = w_u16(&w, msg->steal_permille);
     if (err == CULSE_OK) *out_len = w.pos;
     return err;
 }
@@ -358,6 +362,11 @@ culse_err_t culse_wire_decode_metrics(const uint8_t *buf, size_t len,
         if (err == CULSE_OK) err = r_str(&r, out_msg->effective, sizeof(out_msg->effective));
         if (err == CULSE_OK) err = r_str(&r, out_msg->available, sizeof(out_msg->available));
         if (err == CULSE_OK && !culse_iface_list_valid(out_msg->selected)) return CULSE_ERR_PROTO;
+    }
+    if (err == CULSE_OK && (hdr.flags & METRICS_STEAL)) {
+        out_msg->has_steal = true;
+        err = r_u16(&r, &out_msg->steal_permille);
+        if (out_msg->steal_permille > 1000U) return CULSE_ERR_PROTO;
     }
     if (err == CULSE_OK && (r.pos != r.len || out_msg->cpu_permille > 1000U)) {
         return CULSE_ERR_PROTO;

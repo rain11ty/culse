@@ -13,6 +13,8 @@
 /* Agent 101 response capability. Without it the Agent sends the original METRICS layout. */
 #define CULSE_METRICS_HEADER "X-Culse-Metrics"
 #define CULSE_METRICS_IO_V1  "io-v1"
+#define CULSE_STEAL_HEADER "X-Culse-CPU"
+#define CULSE_STEAL_V1 "steal-v1"
 
 /* Optional upgrade request, confirmed by an extended read-only probe configuration. */
 #define CULSE_NET_HEADER "X-Culse-Network"
@@ -59,6 +61,8 @@ typedef struct {
     uint64_t ts_mono_ms;
     uint64_t uptime_sec;
     uint16_t cpu_permille;    /* 0..1000 (0.1% steps) */
+    bool     has_steal;
+    uint16_t steal_permille;  /* optional component of busy CPU, not extra usage */
     uint16_t load1_x100;
     uint16_t load5_x100;
     uint16_t load15_x100;

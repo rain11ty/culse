@@ -115,6 +115,15 @@ static void stop_agent(culse_hub_t *h, culse_node_cfg_t *n) {
     assert(culse_auth_verify_node_token(&h->auth, replacement, id, sizeof(id)));
     hub_first_report(h, n);
     assert(!n->access_state);
+    assert(hub_archive_node(h, n, true));
+    assert(n->access_state == CULSE_ACCESS_ARCHIVED && n->hidden);
+    assert(!culse_auth_verify_node_token(&h->auth, replacement, id, sizeof(id)));
+    assert(!hub_rotate_node_token(h, n, replacement));
+    assert(!hub_pause_agent(h, n));
+    assert(!hub_archive_node(h, n, true));
+    assert(hub_archive_node(h, n, false));
+    assert(n->access_state == CULSE_ACCESS_PAUSED && n->hidden);
+    assert(!culse_auth_verify_node_token(&h->auth, old, id, sizeof(id)));
 }
 #endif
 
@@ -131,6 +140,18 @@ int main(void) {
     culse_node_cfg_init(n, "demo");
     culse_node_live_t *lv = culse_hub_find_live(h, n->id, true);
     assert(lv);
+    n->traffic_quota_gb = 1000;
+    assert(hub_quota_bytes(n) == 1073741824000ULL);
+    n->quota_decimal = true;
+    n->full_alert = true;
+    assert(hub_quota_bytes(n) == 1000000000000ULL);
+    assert(hub_quota_due(n, 85, 0, 849999999999ULL) == 0);
+    assert(hub_quota_due(n, 85, 0, 850000000000ULL) == 85);
+    assert(hub_quota_due(n, 85, 85, 999999999999ULL) == 0);
+    assert(hub_quota_due(n, 85, 85, 1000000000000ULL) == 100);
+    assert(hub_quota_due(n, 85, 0, 1050000000000ULL) == 100);
+    assert(!hub_quota_due(n, 85, 100, 1100000000000ULL));
+    n->full_alert = n->quota_decimal = false;
     forecast(h, n, lv);
     quiet_hours(h, n, lv);
     stop_agent(h, n);

@@ -1,3 +1,4 @@
+import { savedPlace, useReturnPlace } from "../return-place";
 import { useRef, useState } from "preact/hooks";
 import { api } from "../api";
 import { follow } from "../router";
@@ -15,6 +16,7 @@ import { Icon } from "./Icon";
 import { Seg, Select } from "./ui";
 
 type Filter = NodeEvent["kind"] | "";
+interface JournalPlace { range: DurationRange; kind: Filter; previous: NodeEvent[]; open: number }
 const kinds: Filter[] = ["", "presence", "network", "resource", "renewal", "access"];
 
 function resourceUnit(e: NodeEvent) {
@@ -60,10 +62,11 @@ function describe(e: NodeEvent) {
 function Journal({ node, now, zone, range, kind }: {
   node: NodeState; now: number; zone: number; range: DurationRange; kind: Filter;
 }) {
-  const [previous, store] = useState<NodeEvent[]>([]);
+  const saved = savedPlace<JournalPlace>();
+  const [previous, store] = useState<NodeEvent[]>(saved?.previous ?? []);
   const loaded = useRef(previous);
   loaded.current = previous;
-  const [open, expand] = useState(0);
+  const [open, expand] = useState(saved?.open ?? 0);
   const before = previous.at(-1)?.id ?? 0;
   const { value, failed, retry } = useWindowData(String(before), async signal => {
     const page = await api.getEvents(node.id, range, kind, before, signal);
@@ -86,6 +89,7 @@ function Journal({ node, now, zone, range, kind }: {
   const start = range === "24h" ? now - 86400 :
     (Math.floor((now + zone * 3600) / 86400) - (range === "7d" ? 6 : 29)) * 86400 - zone * 3600;
   const rows = [...previous, ...(value?.events ?? [])];
+  useReturnPlace({range, kind, previous, open}, !!value);
   const when = (v: number) => stamp(v, "full", zone);
   const day = (v: number) => Math.floor((v + zone * 3600) / 86400);
   const date = (v: number) => day(now) === day(v) ? t.today :
@@ -98,7 +102,7 @@ function Journal({ node, now, zone, range, kind }: {
         const elapsed = single ? "" : duration(Math.max(0, (active ? now : e.stop) - e.start));
         const state = e.kind === "renewal" ? t.triggered : [t.status0, t.status1, t.status2, t.status3][e.status];
         const tone = e.kind === "renewal" || e.kind === "access" ? "notice" : active ? "bad" : e.kind === "presence" ? "down" : "warn";
-        return <li class={"r7-item type-" + tone} key={e.id}>
+        return <li class={"r7-item type-" + tone} key={e.id} data-place={e.id}>
           <button type="button" class="r7-event" aria-expanded={open === e.id} onClick={() => expand(open === e.id ? 0 : e.id)}>
             <time>{date(e.start)} <span>{stamp(e.start, "time", zone)}</span></time>
             <i aria-hidden="true" /><strong title={label}>{label}</strong><span class="r7-detail">{detail}</span>
@@ -112,6 +116,9 @@ function Journal({ node, now, zone, range, kind }: {
             {e.observed != null && <span>{measurement(e)}</span>}
             {e.status === 2 && <span>{t.ended}</span>}
             {e.start < start && <span>{t.since}</span>}
+            {(e.kind === "network" || e.kind === "resource" || e.kind === "presence") &&
+              <a class="inspect-link" onClick={follow}
+                href={`/node/${encodeURIComponent(node.id)}?at=${e.start}`}>{h.locate} ↗</a>}
           </div>}
         </li>;
       })}
@@ -131,7 +138,8 @@ function Journal({ node, now, zone, range, kind }: {
 }
 
 export function NodeEvents({ node, hub, fromAlerts }: { node: NodeState; hub: HubState; fromAlerts: boolean }) {
-  const [range, setRange] = useState<DurationRange>("30d"), [kind, filter] = useState<Filter>("");
+  const saved = savedPlace<JournalPlace>();
+  const [range, setRange] = useState<DurationRange>(saved?.range ?? "30d"), [kind, filter] = useState<Filter>(saved?.kind ?? "");
   const t = eventLabels(), title = nodeLabels().timeline;
   const options = kinds.map(value => ({ value, label: value ? t[value] : t.all }));
   const tab = fromAlerts ? "alerts" : "nodes";
@@ -144,7 +152,7 @@ export function NodeEvents({ node, hub, fromAlerts }: { node: NodeState; hub: Hu
       <div class="r"><a class="btn" href={"/admin/nodes/" + encodeURIComponent(node.id)} onClick={follow}>{common().edit}</a></div>
     </div>
     <div class="pane r7-history">
-      <HistoryBand nodeId={node.id} adminNode={node} onRange={setRange} />
+      <HistoryBand initial={range} nodeId={node.id} adminNode={node} onRange={setRange} />
       <section class="r7-journal" aria-label={title}>
         <div class="r7-jhead">
           <h2>{title}</h2>

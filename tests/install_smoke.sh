@@ -95,6 +95,23 @@ test "$(stat -c '%a:%U:%G' /etc/culse-agent/agent.token)" = '640:root:culse-agen
 if grep -Eq 'culse_join_|culse_tk_' /tmp/join.log /tmp/ops /etc/culse-agent/agent.env; then exit 1; fi
 if join_node; then exit 1; fi
 test "$(wc -l </tmp/exchanges)" -eq 4
+# An upgrade never redeems a code, rewrites a service, or changes credentials.
+upgrade() { sh /joined.sh --init systemd --role agent --hub wss://probe.invalid/ws/agent --upgrade-agent; }
+sha256sum /etc/culse-agent/agent.token /etc/culse-agent/agent.env /etc/systemd/system/culse-agent.service > /tmp/before.sha
+echo '# old' >> /usr/local/bin/culse-agent
+cp /usr/local/bin/culse-agent /tmp/original-agent
+touch /tmp/tamper
+if upgrade >/dev/null 2>&1; then exit 1; fi
+rm /tmp/tamper
+cmp /tmp/original-agent /usr/local/bin/culse-agent
+touch /tmp/fail
+if upgrade >/dev/null 2>&1; then exit 1; fi
+cmp /tmp/original-agent /usr/local/bin/culse-agent
+upgrade
+cmp /tmp/bin/agent /usr/local/bin/culse-agent
+sha256sum -c /tmp/before.sha
+test "$(wc -l </tmp/exchanges)" -eq 4
+echo "PASS manual binary-only upgrade and rollback without credential changes"
 # If activation fails after redemption the old file is restored locally.
 # The Hub can never be asked to resurrect or replay a spent code.
 rm /tmp/started

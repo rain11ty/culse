@@ -1,4 +1,11 @@
 import { useState } from "preact/hooks";
+import { renewalText, releaseText } from "../i18n/operations";
+import { storageGet, storageSet } from "../theme";
+import { renewalWindow } from "../overview";
+import { fmtMoney, fmtPrice } from "../format";
+import { overview } from "../i18n/overview";
+import { AgentVersions } from "./AgentVersions";
+import { Archive } from "./NodeOperations";
 import { api } from "../api";
 import { nodeMatches } from "../form";
 import { admin } from "../i18n/admin";
@@ -9,7 +16,7 @@ import { agentIdentity, badGroup, badTags, normalized, parseTags, previewLabels 
 import { toggle } from "../probes";
 import { follow, navigate } from "../router";
 import type { HubState, NodeState } from "../types";
-import { CopyIcon, Field, Sec, SheetNote, useLeaveGuard } from "./admin-ui";
+import { CopyIcon, Field, Fold, Sec, SheetNote, useLeaveGuard } from "./admin-ui";
 import { byRank } from "./BoardView";
 import { Icon } from "./Icon";
 import { GroupInput } from "./NodeOptions";
@@ -30,17 +37,44 @@ export function AgentInfo({ node: n, full }: { node: NodeState; full?: boolean }
   </p> : <small title={hint || undefined}>{label}</small>;
 }
 
-function Identity({ node: n }: { node: NodeState }) {
+const MASK = "culse.hide.addresses";
+function Identity({ node: n, masked }: { node: NodeState; masked: boolean }) {
   return <div class="p9-ident">
-    {n.ip4 && <div class="ip"><span>{n.ip4}</span><CopyIcon text={n.ip4} label="IPv4" /></div>}
-    {n.ip6 && <div class="ip"><span>{n.ip6}</span><CopyIcon text={n.ip6} label="IPv6" /></div>}
+    {masked && (n.ip4 || n.ip6) && <span class="i3" aria-label={releaseText().private}>••••••</span>}
+    {!masked && n.ip4 && <div class="ip"><span>{n.ip4}</span><CopyIcon text={n.ip4} label="IPv4" /></div>}
+    {!masked && n.ip6 && <div class="ip"><span>{n.ip6}</span><CopyIcon text={n.ip6} label="IPv6" /></div>}
     {!n.ip4 && !n.ip6 && <span class="i3">{agentIdentity(n).seen ? nodeLabels().noAddress : admin().nodes.neverConnected}</span>}
     <AgentInfo node={n} />
   </div>;
 }
 
+function RenewalPlan({ nodes, hub }: { nodes: NodeState[]; hub: HubState }) {
+  const { fx } = hub.site, t = renewalText(), o = overview();
+  const [open, toggle] = useState(false);
+  const {rows,total,missing} = renewalWindow(nodes,hub.server_ts,fx);
+  if (!rows.length) return null;
+  const amount = (value:number) => fmtMoney(value, "CNY");
+  const converted = fx && rows.some(r => r.node.price && r.node.currency !== "CNY" && r.value !== null);
+  return <div class="renewal-plan">
+    <Fold onToggle={toggle} title={`${t.title} · ${total === null ? t.incomplete(missing) : amount(total)}`}>
+      {open && <>
+        <p class="sec-help">{t.help}{converted && ` ${fx.cached ? o.cached : o.rates} ${fx.date}`}</p>
+        {rows.map(({node:n,due,value}) => <div class="session-row" key={n.id + due}>
+          <time dateTime={due}>{due.slice(5).replace("-","/")}</time>
+          <a href={`/admin/nodes/${encodeURIComponent(n.id)}`} onClick={follow}>{n.name}</a>
+          <span>{fmtPrice(n.price,n.currency,n.bill_cycle) || t.unpriced}</span>
+          <span>{value !== null ? amount(value) : n.price ? t.rate : "—"}</span>
+        </div>)}
+      </>}
+    </Fold>
+  </div>;
+}
+
 export function NodesAdmin({ hub, onRefresh }: { hub: HubState; onRefresh: () => Promise<unknown> }) {
   const a = admin(), t = nodeLabels(), c = common(), b = board();
+  const archived = hub.nodes.filter(n => n.access_state === 3);
+  const active = hub.nodes.filter(n => n.access_state !== 3);
+  const [masked, mask] = useState(() => storageGet(MASK) === "1");
   const [group, choose] = useState(""), [query, search] = useState("");
   const [batch, bulk] = useState(false), [picked, select] = useState<string[]>([]);
   const [next, move] = useState(""), [ungroup, clearGroup] = useState(false);
@@ -48,7 +82,7 @@ export function NodesAdmin({ hub, onRefresh }: { hub: HubState; onRefresh: () =>
   const [review, preview] = useState("");
   const action = useAction();
   const busy = action.phase === "busy";
-  const rows = [...hub.nodes].sort(byRank).filter(n => (!group || n.group?.toLowerCase() === group.toLowerCase()) && nodeMatches(n, query));
+  const rows = [...active].sort(byRank).filter(n => (!group || n.group?.toLowerCase() === group.toLowerCase()) && nodeMatches(n, query));
   const selected = rows.filter(n => picked.includes(n.id));
   const dest = ungroup ? "" : next.trim() || undefined;
   const plus = parseTags(add), minus = parseTags(remove);
@@ -79,14 +113,14 @@ export function NodesAdmin({ hub, onRefresh }: { hub: HubState; onRefresh: () =>
   };
   return <>
     <div class="ph x-heading">
-      <h1>{c.nav.nodes}<span class="num">{hub.nodes.length}</span></h1>
+      <h1>{c.nav.nodes}<span class="num">{active.length}</span></h1>
       <div class="r">
-        {hub.nodes.length > 0 && <button type="button" class="btn" disabled={busy}
+        {active.length > 0 && <button type="button" class="btn" disabled={busy}
           onClick={() => { action.reset(); if (batch) reset(); else bulk(true); }}>{batch ? t.exit : t.batch}</button>}
         {!batch && <a class="btn primary" href="/admin/add" onClick={follow}><Icon name="plus" size={14} />{a.editor.addNode}</a>}
       </div>
     </div>
-    {!!hub.nodes.length && !review && <div class="x-filter">
+    {!!active.length && !review && <div class="x-filter">
       <label class="search">
         <Icon name="search" size={14} />
         <input type="text" class="input" id="culse-search" placeholder={b.search} aria-label={b.searchLabel} value={query}
@@ -94,7 +128,10 @@ export function NodesAdmin({ hub, onRefresh }: { hub: HubState; onRefresh: () =>
           onKeyDown={e => { if (e.key === "Escape") { search(""); select([]); e.currentTarget.blur(); } }} />
         {!query && <kbd>/</kbd>}
       </label>
-      <GroupPicker value={group} nodes={hub.nodes} change={v => { choose(v); select([]); }} />
+      <GroupPicker value={group} nodes={active} change={v => { choose(v); select([]); }} />
+      {!batch && <button class="btn ghost mask-address" type="button" aria-pressed={masked}
+        onClick={() => { mask(!masked); storageSet(MASK,masked ? "0" : "1"); }}>
+        {masked ? releaseText().reveal : releaseText().private}</button>}
       {batch && <label class="x-check"><Checkbox checked={rows.length > 0 && selected.length === rows.length}
         disabled={!rows.length} onChange={e => select(e.currentTarget.checked ? rows.map(n => n.id) : [])} />
         {t.selectAll} · {selected.length}/{rows.length}</label>}
@@ -107,7 +144,7 @@ export function NodesAdmin({ hub, onRefresh }: { hub: HubState; onRefresh: () =>
           {n.region && <span class="tag">{n.region}</span>}
           <div><b title={n.id}>{n.name}</b><span title={display(n.group, n.tags)}>{display(n.group, n.tags)}</span></div>
         </div>
-        <Identity node={n} />
+        <Identity node={n} masked={masked} />
         <StatusText node={n} />
         {batch ? <span class="i3">{visibility(n)}</span> : <span class="p9-actions">
           <a class="btn ghost" href={`/admin/nodes/${encodeURIComponent(n.id)}/events`} aria-label={n.name + " " + t.timeline}
@@ -115,7 +152,7 @@ export function NodesAdmin({ hub, onRefresh }: { hub: HubState; onRefresh: () =>
           <a class="btn ghost" href={`/admin/nodes/${encodeURIComponent(n.id)}`} onClick={follow}>{c.edit}</a>
         </span>}
       </div>)}
-      {!rows.length && <div class="empty">{hub.nodes.length ? b.none : a.nodes.empty}</div>}
+      {!rows.length && <div class="empty">{active.length ? b.none : a.nodes.empty}</div>}
     </section>}
     {batch && <div class="pane sheet">
       <Sec title={review ? t.preview : t.batch}>
@@ -127,7 +164,7 @@ export function NodesAdmin({ hub, onRefresh }: { hub: HubState; onRefresh: () =>
           </div>)}
         </> : <>
           <div class="fg n3">
-            <GroupInput nodes={hub.nodes} batch value={next} set={move} disabled={ungroup} />
+            <GroupInput nodes={active} batch value={next} set={move} disabled={ungroup} />
             <Field label={t.addTags}><input class="input" placeholder={t.tagPh} value={add} onInput={e => append(e.currentTarget.value)} /></Field>
             <Field label={t.removeTags}><input class="input" placeholder={t.tagPh} value={remove} onInput={e => drop(e.currentTarget.value)} /></Field>
           </div>
@@ -145,6 +182,9 @@ export function NodesAdmin({ hub, onRefresh }: { hub: HubState; onRefresh: () =>
         </> : <button type="button" class="btn primary" disabled={!!error || !touched} onClick={() => preview(signature)}>{t.preview}</button>}
       </div>
     </div>}
+    {!batch && <RenewalPlan nodes={active} hub={hub} />}
+    {!batch && <AgentVersions release={hub.agent_release} nodes={active} />}
+    {!batch && <Archive nodes={archived} revision={hub.site.nodes_revision} changed={onRefresh} />}
     {!batch && action.phase === "done" && <p role="status" class="x-caption">{a.saved}</p>}
   </>;
 }

@@ -57,8 +57,8 @@
 
 /* Use the existing network chart, metrics, and protocol colors. */
 
-.net-first .gz:nth-child(4) .g-k { display: flex; align-items: baseline; justify-content: space-between; gap: 4px; }
-.net-first .gz:nth-child(4) em { flex: 1; text-align: right; min-width: 0; margin-left: 0; overflow: hidden; text-overflow: ellipsis; }
+.net-first .gz:is(:nth-child(3),:nth-child(4)) .g-k { display: flex; align-items: baseline; justify-content: space-between; gap: 4px; }
+.net-first .gz:is(:nth-child(3),:nth-child(4)) em { flex: 1; text-align: right; min-width: 0; margin-left: 0; overflow: hidden; text-overflow: ellipsis; }
 .net-first .scope-used { display: inline-block; min-width: 8ch; }
 .net-first .g-s:has(.scope-forecast) {
   display: flex; align-items: baseline; justify-content: space-between; gap: 4px;
@@ -326,6 +326,8 @@
 .t10-samples~* {visibility:hidden}
 .t10-samples table {border-collapse:collapse;width:100%;line-height:1.4;font-size:clamp(10.5px,3.6cqi,12px)}
 .t10-samples th,.t10-samples td {text-align:right;padding:4px 0 4px 3px;overflow-wrap:anywhere;font-weight:400;border-bottom:1px solid var(--line)}
+.t10-csv {float:right;cursor:pointer;font:500 11px var(--mono);padding:1px 2px;border:none;color:var(--ink-2);background:none;border-radius:3px}
+.t10-csv:hover,.t10-csv:focus-visible {text-decoration:underline;color:var(--ink)}
 .t10-samples th:first-child,.t10-samples caption {text-align:left;padding-left:0}
 .t10-samples caption {margin-bottom:4px;font-size:12px;font-weight:500}
 .t10-samples p,.t10-samples thead {color:var(--ink-3)}
@@ -333,3 +335,39 @@
 @container (max-width:340px) {
   .v10 .t10-head h2:has(.t10-sample-button) small {display:none}
 }
+
+/* Secondary views fit inside the same chart box. */
+.t10-samples>.seg,.t10-peers>.seg {justify-self:start;max-width:100%}
+.t10-samples .seg>button {font-size:11.5px;padding-inline:8px;min-width:0}
+.t10-samples th,.t10-samples td {padding-block:2px;font-variant-numeric:tabular-nums}
+.t10-peers {display:grid;gap:10px;min-width:0}
+.t10-choice {display:grid;gap:6px;grid-template-columns:minmax(0,1fr) minmax(0,1fr) auto}
+.comparing .t10-legend {gap:8px}
+.comparing .t10-legend-key {flex:1;min-width:0;justify-content:space-between;gap:3px}
+.comparing .t10-name,.comparing .t10-loss-note span {min-width:0}
+.comparing .t10-name span,.comparing .t10-loss-note span {overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+/* Match the numbered keys, including with monochrome or reduced contrast. */
+.comparing .t10-name small,.comparing .t10-loss-note span b {font:500 10px var(--mono);color:var(--ink-2)}
+.comparing .t10-loss .t10-loss-note {grid-auto-columns:minmax(0,5em);gap:5px;font-variant-numeric:tabular-nums}
+.comparing .t10-loss .t10-loss-note span b {display:inline;background:none;text-indent:0;vertical-align:baseline}
+.comparing .t10-name {gap:4px}
+@container (max-width:320px) {
+  .comparing .t10-loss .t10-loss-note {font-size:10px;gap:2px}
+  .comparing .t10-jump i,.comparing .t10-jump svg {display:none}
+}
+.t10-miss::after {content:"";position:absolute;bottom:0;left:50%;transform:translateX(-50%);border:3px solid transparent;border-bottom:4px solid var(--err)}
+@media (forced-colors:active) {
+  .t10-miss {border-bottom-color:CanvasText}
+  .t10-miss::after {border-bottom-color:CanvasText}
+}
+.comparing .t10-name i {width:8px}
+@container (max-width:470px) {
+  .comparing .t10-legend-key {display:grid;gap:0;text-align:left;line-height:1.15;grid-template-columns:minmax(0,1fr)}
+  .comparing .t10-name,.comparing .t10-ms {font-size:11px}
+  .t10-samples .seg>button {padding-inline:5px;font-size:11px}
+}
+
+.inspect-link {color:inherit;text-decoration:underline;text-decoration-color:var(--line);text-underline-offset:3px}
+.inspect-link:hover,.inspect-link:focus-visible {text-decoration-color:currentColor}
+.inspect-time {display:flex;flex-wrap:wrap;gap:5px 12px;align-items:center;font-size:12px;color:var(--ink-2);font-variant-numeric:tabular-nums}
+.inspect-time button {margin-left:auto}

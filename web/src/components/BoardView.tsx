@@ -1,3 +1,4 @@
+import { savedPlace, useReturnPlace } from "../return-place";
 import { useEffect, useMemo, useState } from "preact/hooks";
 import type { HubState, NodeState, PingTarget, ThemeId } from "../types";
 import {
@@ -223,7 +224,7 @@ export const NodeCard = memo(function NodeCard({ n, today, warnPct, targetMap, t
 
   const Frame = preview ? "article" : "a";
   const link = preview ? {} : {
-    href: `/node/${encodeURIComponent(n.id)}`, "aria-label": L.openNode(n.name) + " · " + labelFor(n), onClick: follow
+    "data-place": n.id, href: `/node/${encodeURIComponent(n.id)}`, "aria-label": L.openNode(n.name) + " · " + labelFor(n), onClick: follow
   };
   return (
     <Frame class={`nc${n.online ? "" : " off"}`} {...link}>
@@ -261,7 +262,7 @@ export const NodeCard = memo(function NodeCard({ n, today, warnPct, targetMap, t
           </div>
           <Meter pct={n.cycle_quota_gb ? cp : 0} warnAt={warnPct} errAt={Math.max(warnPct, 97)} marker={n.cycle_quota_gb ? warnPct : undefined} label={L.traffic} />
           <div class="m-s">
-            <span>{n.cycle_quota_gb ? `${fmtBytes(n.cycle_used_bytes)} / ${fmtGiB(n.cycle_quota_gb)}` : fmtBytes(n.cycle_used_bytes)}</span>
+            <span>{n.cycle_quota_gb ? `${fmtBytes(n.cycle_used_bytes)} / ${fmtGiB(n.cycle_quota_gb, n.quota_decimal)}` : fmtBytes(n.cycle_used_bytes)}</span>
           </div>
         </div>
       </div>
@@ -282,23 +283,38 @@ export const NodeCard = memo(function NodeCard({ n, today, warnPct, targetMap, t
 
 /* --------------------------------------------------------------------- list */
 
-function NodeTable({ list, hub }: { list: NodeState[]; hub: HubState }) {
+type ColumnKey = Extract<SortKey, "cpu" | "ram" | "quota" | "uptime">;
+
+function NodeTable({ list, hub, sortBy, ascending, sort }: {
+  list: NodeState[]; hub: HubState; sortBy: SortKey; ascending: boolean;
+  sort: (key: SortKey, ascending?: boolean) => void;
+}) {
   const warnPct = (hub.site.traffic_warn_pct ?? 85) || Infinity;
   const t = board();
   const c = common();
+  const column = (key: ColumnKey, cls: string, label: string) => {
+    const active = sortBy === key;
+    const reset = active && ascending;
+    return (
+      <th class={cls} aria-sort={active ? ascending ? "ascending" : "descending" : undefined}>
+        <button type="button" data-sort={key} title={reset ? t.sort.rank : t.sort[key] + (active ? " ↑" : " ↓")}
+          onClick={() => sort(reset ? "rank" : key, active && !ascending)}>{label}</button>
+      </th>
+    );
+  };
   return (
     <div class="tbl nodes">
       <table>
         <thead>
           <tr>
             <th>{t.colNode}</th>
-            <th class="r c-m">CPU</th>
-            <th class="r c-m">RAM</th>
+            {column("cpu", "r c-m", "CPU")}
+            {column("ram", "r c-m", "RAM")}
             <th class="r c-m c-d">{c.disk}</th>
-            <th class="r c-m c-x">{t.traffic}</th>
+            {column("quota", "r c-m c-x", t.traffic)}
             <th class="r c-r c-x">{t.colUp}</th>
             <th class="r c-r c-x">{t.colDown}</th>
-            <th class="r c-u c-x">{t.colUptime}</th>
+            {column("uptime", "r c-u c-x", t.colUptime)}
           </tr>
         </thead>
         <tbody>
@@ -314,7 +330,7 @@ function NodeTable({ list, hub }: { list: NodeState[]; hub: HubState }) {
             const bar = (v: number, lbl: string) => <span class="mb"><Meter pct={v} label={lbl} /><Pct column value={v} class="num" /></span>;
             const mb = (v: number, lbl: string) => (fresh ? bar(v, lbl) : none);
             return (
-              <tr key={n.id} class="click" onClick={() => navigate({ kind: "detail", nodeId: n.id })}>
+              <tr key={n.id} data-place={n.id} class="click" onClick={() => navigate({ kind: "detail", nodeId: n.id })}>
                 <td>
                   <div class="nm">
                     <span class={`sd${stale ? " stale" : n.online ? "" : " off"}`} role="img" title={stale ? waiting : undefined} aria-label={stale ? waiting : n.online ? c.online : c.offline} />
@@ -348,14 +364,19 @@ function NodeTable({ list, hub }: { list: NodeState[]; hub: HubState }) {
 /* -------------------------------------------------------------------- board */
 
 export function BoardView({ hub, theme, trail }: BoardViewProps) {
-  const [region, setRegion] = useState<string | null>(null);
-  const [search, setSearch] = useState("");
-  const [group, setGroup] = useState("");
-  const [sortBy, setSortBy] = useState<SortKey>("rank");
-  const [filter, setFilter] = useState<NodeFilter>("all");
+  if (hub.is_admin) hub = { ...hub, nodes: hub.nodes.filter(n => n.access_state !== 3) };
+  const saved = savedPlace<{ region: string|null; search: string; group: string; sortBy: SortKey; ascending: boolean; filter: NodeFilter; view: ViewKind }>();
+  const [region, setRegion] = useState<string | null>(saved?.region ?? null);
+  const [search, setSearch] = useState(saved?.search ?? "");
+  const [group, setGroup] = useState(saved?.group ?? "");
+  const [sortBy, setSortBy] = useState<SortKey>(saved?.sortBy ?? "rank");
+  const [ascending, setAscending] = useState(saved?.ascending ?? false);
+  const sort = (key: SortKey, asc = false) => { setSortBy(key); setAscending(asc); };
+  const [filter, setFilter] = useState<NodeFilter>(saved?.filter ?? "all");
   const [view, setView] = useState<ViewKind>(() =>
-    storageGet(VIEW_KEY) === "table" ? "table" : "cards"
+    saved?.view ?? (storageGet(VIEW_KEY) === "table" ? "table" : "cards")
   );
+  useReturnPlace({ region, search, group, sortBy, ascending, filter, view });
 
   const curLang = lang();
   const regions = useMemo(() => summariseRegions(hub.nodes), [hub.nodes, curLang]);
@@ -387,16 +408,21 @@ export function BoardView({ hub, theme, trail }: BoardViewProps) {
     return candidates.filter((n) => matchesFilter(n, filter, warnPct, today))
       .sort((a, b) => {
         if (sortBy === "rank") return byRank(a, b);
-        if (sortBy === "quota") return compareQuota(a, b) || byRank(a, b);
+        const direction = ascending ? -1 : 1;
+        if (sortBy === "quota") {
+          const missing = Number(!(a.cycle_quota_gb > 0)) - Number(!(b.cycle_quota_gb > 0));
+          return missing || direction * compareQuota(a, b) || byRank(a, b);
+        }
         if (sortBy === "expiry") return compareExpiry(a, b, today) || byRank(a, b);
         if (a.online !== b.online) return a.online ? -1 : 1;
         if (sortBy !== "traffic" && hasLiveMetrics(a) !== hasLiveMetrics(b)) return hasLiveMetrics(a) ? -1 : 1;
-        if (sortBy === "cpu") return (b.cpu ?? 0) - (a.cpu ?? 0) || byRank(a, b);
-        if (sortBy === "ram") return (b.ram_pct ?? 0) - (a.ram_pct ?? 0) || byRank(a, b);
+        if (sortBy !== "traffic" && !hasLiveMetrics(a)) return byRank(a, b);
+        if (sortBy === "cpu") return direction * ((b.cpu ?? 0) - (a.cpu ?? 0)) || byRank(a, b);
+        if (sortBy === "ram") return direction * ((b.ram_pct ?? 0) - (a.ram_pct ?? 0)) || byRank(a, b);
         if (sortBy === "traffic") return b.cycle_used_bytes - a.cycle_used_bytes || byRank(a, b);
-        return (b.online_sec ?? 0) - (a.online_sec ?? 0) || byRank(a, b);
+        return direction * ((b.online_sec ?? 0) - (a.online_sec ?? 0)) || byRank(a, b);
       });
-  }, [candidates, filter, warnPct, sortBy, today]);
+  }, [candidates, filter, warnPct, sortBy, ascending, today]);
 
   const pickView = (v: ViewKind) => { setView(v); storageSet(VIEW_KEY, v); };
   const t = board();
@@ -405,7 +431,7 @@ export function BoardView({ hub, theme, trail }: BoardViewProps) {
     list, active: !!filters.length, label: filters.length > 1 ? overview().result : filters[0] || overview().all,
     clear: () => { setRegion(null); setSearch(""); setGroup(""); setFilter("all"); }
   };
-  const sorts = SORT_KEYS.map((k) => ({ value: k, label: t.sort[k] }));
+  const sorts = SORT_KEYS.map((k) => ({ value: k, label: t.sort[k] + (ascending && sortBy === k ? " ↑" : "") }));
 
   return (
     <>
@@ -436,8 +462,8 @@ export function BoardView({ hub, theme, trail }: BoardViewProps) {
         </div>
         <div class="r">
           <BoardTools group={group} nodes={hub.nodes} change={setGroup} sorted={sortBy !== "rank"}
-            reset={() => { setGroup(""); setSortBy("rank"); }}>
-            <Select label={t.sortLabel} value={sortBy} options={sorts} onChange={setSortBy} />
+            reset={() => { setGroup(""); sort("rank"); }}>
+            <Select label={t.sortLabel} value={sortBy} options={sorts} onChange={k => sort(k)} />
           </BoardTools>
           <Seg label={t.viewLabel} value={view} onChange={pickView} options={viewOpts()} />
         </div>
@@ -455,7 +481,7 @@ export function BoardView({ hub, theme, trail }: BoardViewProps) {
           })}
         </div>
       ) : (
-        <NodeTable list={list} hub={hub} />
+        <NodeTable list={list} hub={hub} sortBy={sortBy} ascending={ascending} sort={sort} />
       )}
     </>
   );

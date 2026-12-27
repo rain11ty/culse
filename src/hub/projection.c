@@ -41,6 +41,10 @@ static void add_list(yyjson_mut_doc *doc, yyjson_mut_val *obj, const char *key, 
 }
 
 /* Only the three published carrier slots may link a target to a public node. */
+static bool visible_node(const culse_node_cfg_t *n) {
+    return !n->hidden && n->access_state != CULSE_ACCESS_ARCHIVED;
+}
+
 static bool visible_probe(const culse_ping_cfg_t *p, bool admin) {
     return p && (admin || (p->enabled && p->carrier >= 1 && p->carrier <= 3));
 }
@@ -112,7 +116,8 @@ static const latency_window_t *latency_window(const char *range) {
         {"p4d", 2400, 144}, {"p7d", 3600, 168}, {"p30d", 14400, 180}, {"p1y", 86400, 365}
     };
     for (size_t i = 0; i < sizeof(windows)/sizeof(windows[0]); ++i)
-        if (!strcmp(range, windows[i].key)) return &windows[i];
+        if (!strcmp(range, windows[i].key) ||
+            (*range == 'q' && windows[i].step <= 600 && !strcmp(range+1, windows[i].key+1))) return &windows[i];
     return NULL;
 }
 
@@ -124,9 +129,29 @@ int64_t hub_latency_start(int64_t end, int step, size_t count) {
     return end-(int64_t)count*step;
 }
 
+/* The detail view requests this aggregate only while its statistics panel
+ * is open. Raw samples and endpoint addresses never cross the HTTP boundary. */
+static bool add_quality(yyjson_mut_doc *d, yyjson_mut_val *line, culse_hub_t *hub,
+                        const char *id, uint16_t target, int64_t start, int64_t end) {
+    culse_quality_t q = {0};
+    if (hub->storage && !culse_storage_quality(hub->storage, id, target, start, end,
+            hub->flush_pings, hub->flush_ping_cnt, &q)) return false;
+    yyjson_mut_obj_add_bool(d, line, "complete", q.complete);
+    if (!q.complete) return true;
+    yyjson_mut_obj_add_uint(d, line, "sent", q.sent);
+    yyjson_mut_obj_add_uint(d, line, "answered", q.answered);
+    if (q.answered) {
+        yyjson_mut_obj_add_real(d, line, "p50", q.p50_us / 1000.0);
+        yyjson_mut_obj_add_real(d, line, "p95", q.p95_us / 1000.0);
+    }
+    if (q.pairs) yyjson_mut_obj_add_real(d, line, "variation", q.change_us / (double)q.pairs / 1000.0);
+    if (q.last_loss) yyjson_mut_obj_add_int(d, line, "last_loss", q.last_loss);
+    return true;
+}
+
 /* Compact sparse series. Each point is [bucket index, sent, answered, mean ms].
  * Never encode the destination, execution scope, or raw error details. */
-static char *latency_json(culse_hub_t *hub, const char *id, const latency_window_t *w, int64_t now) {
+static char *latency_json(culse_hub_t *hub, const char *id, const latency_window_t *w, int64_t now, bool stats) {
     const culse_node_cfg_t *n = hub_find_node_cfg(hub, id);
     yyjson_mut_doc *d = yyjson_mut_doc_new(NULL);
     if (!d) return NULL;
@@ -139,9 +164,22 @@ static char *latency_json(culse_hub_t *hub, const char *id, const latency_window
     yyjson_mut_obj_add_int(d, o, "step", w->step);
     yyjson_mut_obj_add_uint(d, o, "count", w->count);
     yyjson_mut_obj_add_val(d, o, "series", series);
+    yyjson_mut_obj_add_uint(d, o, "epoch", hub->probe_epoch);
     for (size_t j = 0; j < hub->cfg.ping_count; ++j) {
         const culse_ping_cfg_t *p = &hub->cfg.pings[j];
         if (!p->carrier || !p->enabled || !culse_ping_assigned(n, p)) continue;
+        yyjson_mut_val *line = yyjson_mut_obj(d);
+        yyjson_mut_obj_add_uint(d, line, "carrier", p->carrier);
+        yyjson_mut_obj_add_uint(d, line, "target_id", p->id);
+        yyjson_mut_obj_add_str(d, line, "protocol", p->icmp ? "icmp" : "tcp");
+        yyjson_mut_arr_append(series, line);
+        if (stats) {
+            if (!add_quality(d, line, hub, id, p->id, start, end)) {
+                yyjson_mut_doc_free(d);
+                return NULL;
+            }
+            continue;
+        }
         culse_latency_t b[366] = {0};
         if (hub->storage && !culse_storage_latency(hub->storage, id, p->id, start, end, w->step, b, w->count)) {
             yyjson_mut_doc_free(d);
@@ -154,8 +192,7 @@ static char *latency_json(culse_hub_t *hub, const char *id, const latency_window
             ++v->sent;
             if (r->ok) { ++v->answered; v->sum_us += r->rtt_us; }
         }
-        yyjson_mut_val *line = yyjson_mut_obj(d), *points = yyjson_mut_arr(d);
-        yyjson_mut_obj_add_uint(d, line, "carrier", p->carrier);
+        yyjson_mut_val *points = yyjson_mut_arr(d);
         yyjson_mut_obj_add_val(d, line, "points", points);
         for (size_t i = 0; i < w->count; ++i) {
             if (!b[i].sent) continue;
@@ -167,7 +204,6 @@ static char *latency_json(culse_hub_t *hub, const char *id, const latency_window
                 yyjson_mut_real(d, b[i].sum_us/(double)b[i].answered/1000.0) : yyjson_mut_null(d));
             yyjson_mut_arr_append(points, row);
         }
-        yyjson_mut_arr_append(series, line);
     }
     char *body = yyjson_mut_write(d, 0, NULL);
     yyjson_mut_doc_free(d);
@@ -203,6 +239,7 @@ static char *project_state(culse_hub_t *hub, bool is_admin, bool include_ping_hi
 
     if (is_admin) {
         add_text(doc, root, "version", CULSE_VERSION);
+        add_text(doc, root, "agent_release", CULSE_AGENT_RELEASE);
     }
     yyjson_mut_obj_add_bool(doc, root, "is_admin", is_admin);
     int64_t now = culse_now_utc_sec();
@@ -284,9 +321,9 @@ static char *project_state(culse_hub_t *hub, bool is_admin, bool include_ping_hi
         const culse_ping_cfg_t *p = &cfg->pings[i];
         if (!visible_probe(p, is_admin)) continue;
         if (!is_admin) {
-            bool visible = draft && !draft->hidden && culse_ping_assigned(draft, p);
+            bool visible = draft && visible_node(draft) && culse_ping_assigned(draft, p);
             for (size_t j = 0; !draft && j < cfg->node_count; ++j)
-                if (!cfg->nodes[j].hidden && culse_ping_assigned(&cfg->nodes[j], p)) visible = true;
+                if (visible_node(&cfg->nodes[j]) && culse_ping_assigned(&cfg->nodes[j], p)) visible = true;
             if (!visible) continue;
         }
         yyjson_mut_val *po = yyjson_mut_obj(doc);
@@ -320,7 +357,7 @@ static char *project_state(culse_hub_t *hub, bool is_admin, bool include_ping_hi
     for (size_t i = 0; i < (draft ? 1U : cfg->node_count); i++) {
         const culse_node_cfg_t *nc = draft ? draft : &cfg->nodes[i];
         /* Strict server-side filtering: guests never receive hidden nodes */
-        if (!is_admin && nc->hidden) continue;
+        if (!is_admin && !visible_node(nc)) continue;
 
         culse_node_live_t *lv = draft ? culse_hub_find_live(hub, draft->id, false) :
                                 culse_hub_live_for_cfg_idx(hub, i);
@@ -387,14 +424,19 @@ static char *project_state(culse_hub_t *hub, bool is_admin, bool include_ping_hi
         add_text(doc, no, "bill_cycle", culse_bill_cycle_to_str(nc->bill_cycle));
         add_text(doc, no, "expires_at", nc->expires_at);
         add_text(doc, no, "cycle_mode", culse_billing_mode_to_str(nc->billing_mode));
-        yyjson_mut_obj_add_uint(doc, no, "cycle_quota_gb", nc->traffic_quota_gb);
+        /* Keep the previous field in GiB even when a merchant sells decimal GB. */
+        if (nc->quota_decimal) {
+            yyjson_mut_obj_add_real(doc, no, "cycle_quota_gb", (double)hub_quota_bytes(nc) / 1073741824.0);
+            yyjson_mut_obj_add_bool(doc, no, "quota_decimal", true);
+        } else yyjson_mut_obj_add_uint(doc, no, "cycle_quota_gb", nc->traffic_quota_gb);
+        if (is_admin) yyjson_mut_obj_add_bool(doc, no, "full_alert", nc->full_alert);
         yyjson_mut_obj_add_uint(doc, no, "reset_day", nc->reset_day);
         uint64_t billed = (lv != NULL) ? culse_ledger_billed_bytes(&lv->ledger, nc->billing_mode) : 0ULL;
         yyjson_mut_obj_add_uint(doc, no, "cycle_used_bytes", billed);
         if (!draft && sampled && tick - lv->last_metric_ms < 10000 && !lv->today_gap &&
             lv->forecast_day >= now/86400*86400 && !lv->net_baseline_pending &&
             lv->forecast_after > now && !lv->metrics.net_invalid &&
-            billed / (1ULL<<30) < nc->traffic_quota_gb && lv->forecast_days >= 3) {
+            billed < hub_quota_bytes(nc) && lv->forecast_days >= 3) {
             yyjson_mut_obj_add_int(doc, no, "forecast_day", lv->forecast_day);
             yyjson_mut_obj_add_uint(doc, no, "forecast_days", lv->forecast_days);
         }
@@ -414,6 +456,8 @@ static char *project_state(culse_hub_t *hub, bool is_admin, bool include_ping_hi
             yyjson_mut_obj_add_uint(doc, no, "cores", lv->hello.cpu_cores);
             if (is_admin) {
                 add_text(doc, no, "kernel", lv->hello.kernel);
+                if (lv->hello.cpu_quota_milli && lv->hello.cpu_quota_milli < (uint32_t)lv->hello.cpu_cores * 1000U)
+                    yyjson_mut_obj_add_uint(doc, no, "cpu_quota_milli", lv->hello.cpu_quota_milli);
             }
         }
         if (lv != NULL && lv->has_metrics) {
@@ -421,6 +465,8 @@ static char *project_state(culse_hub_t *hub, bool is_admin, bool include_ping_hi
             uint32_t cpu_pct = (m->cpu_permille + 5U) / 10U;
             if (cpu_pct > 100U) cpu_pct = 100U;
             yyjson_mut_obj_add_uint(doc, no, "cpu", cpu_pct);
+            if (is_admin && online && m->has_steal)
+                yyjson_mut_obj_add_uint(doc, no, "steal_permille", m->steal_permille);
             yyjson_mut_obj_add_uint(doc, no, "ram_pct", culse_pct_u64(m->mem_used_bytes, m->mem_total_bytes));
             yyjson_mut_obj_add_uint(doc, no, "ram_used_mb", m->mem_used_bytes / (1024ULL * 1024ULL));
             yyjson_mut_obj_add_uint(doc, no, "ram_total_mb", m->mem_total_bytes / (1024ULL * 1024ULL));
@@ -436,6 +482,10 @@ static char *project_state(culse_hub_t *hub, bool is_admin, bool include_ping_hi
             yyjson_mut_obj_add_uint(doc, no, "disk_pct", culse_pct_u64(m->disk_used_bytes, m->disk_total_bytes));
             yyjson_mut_obj_add_uint(doc, no, "disk_used_gb", m->disk_used_bytes / (1024ULL * 1024ULL * 1024ULL));
             yyjson_mut_obj_add_uint(doc, no, "disk_total_gb", m->disk_total_bytes / (1024ULL * 1024ULL * 1024ULL));
+            /* f_bfree includes reserved blocks. Subtract before rounding to the public GiB pair. */
+            if (is_admin && m->disk_total_bytes && m->disk_total_bytes >= m->disk_used_bytes)
+                yyjson_mut_obj_add_uint(doc, no, "disk_free_mib",
+                    (m->disk_total_bytes - m->disk_used_bytes) / (1024ULL * 1024ULL));
             if (online && m->has_disk_io) {
                 yyjson_mut_obj_add_uint(doc, no, "disk_read_bps", m->disk_read_bps);
                 yyjson_mut_obj_add_uint(doc, no, "disk_write_bps", m->disk_write_bps);
@@ -530,7 +580,7 @@ culse_err_t culse_proj_history_check(culse_hub_t *hub, const char *node_id, cons
     for (size_t i = 0; i < cfg->node_count; i++) {
         if (strcmp(cfg->nodes[i].id, node_id) != 0) continue;
         /* A hidden node answers a guest exactly like a node that does not exist */
-        return (!is_admin && cfg->nodes[i].hidden) ? CULSE_ERR_AUTH : CULSE_OK;
+        return (!is_admin && !visible_node(&cfg->nodes[i])) ? CULSE_ERR_AUTH : CULSE_OK;
     }
     return CULSE_ERR_AUTH;
 }
@@ -546,7 +596,7 @@ char *culse_proj_history_json(culse_hub_t *hub, const char *node_id,
 
     const latency_window_t *w = latency_window(range);
     if (w) {
-        char *body = latency_json(hub, node_id, w, now);
+        char *body = latency_json(hub, node_id, w, now, *range == 'q');
         if (!body && out_err) *out_err = CULSE_ERR_IO;
         return body;
     }
@@ -589,6 +639,7 @@ char *culse_proj_history_json(culse_hub_t *hub, const char *node_id,
     yyjson_mut_doc_set_root(doc, root);
     add_text(doc, root, "node_id", node_id);
     add_text(doc, root, "range", range);
+    if (metrics_only) yyjson_mut_obj_add_int(doc, root, "step", culse_storage_metric_step(range, 360U));
     yyjson_mut_obj_add_bool(doc, root, "fine", true); /* constant since guests get the full envelope too */
     /* The hub's clock when the window was cut, so a page can lay the points on the same time grid */
     yyjson_mut_obj_add_int(doc, root, "now", now);
@@ -601,6 +652,11 @@ char *culse_proj_history_json(culse_hub_t *hub, const char *node_id,
         yyjson_mut_obj_add_uint(doc, o, "mem", mpts[i].mem_avg);
         yyjson_mut_obj_add_uint(doc, o, "zram", mpts[i].zram_avg);
         yyjson_mut_obj_add_uint(doc, o, "swap", mpts[i].swap_avg);
+        if (metrics_only && mpts[i].has_connections) {
+            yyjson_mut_val *pair = yyjson_mut_obj_add_arr(doc, o, "conns");
+            yyjson_mut_arr_add_uint(doc, pair, mpts[i].tcp_avg);
+            yyjson_mut_arr_add_uint(doc, pair, mpts[i].udp_avg);
+        }
         if (mpts[i].net_missing) {
             yyjson_mut_obj_add_null(doc, o, "rx");
             yyjson_mut_obj_add_null(doc, o, "tx");

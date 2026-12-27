@@ -21,6 +21,8 @@ typedef struct {
     bool                  has_cpu_prev;
     uint64_t              prev_cpu_busy;
     uint64_t              prev_cpu_total;
+    uint64_t              prev_cpu_steal;
+    bool                  has_steal_prev;
 
     bool                  net_v1;
     char                  interfaces[CULSE_IFACE_LIST_SIZE];

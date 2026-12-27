@@ -1,14 +1,17 @@
-import { useMemo, useState } from "preact/hooks";
+import { useEffect, useMemo, useState } from "preact/hooks";
 import { api } from "../api";
 import { fmtLoss } from "../format";
 import { latencyAxis, latencyPath, latencyRanges, latencySeries, loss, lossSpans, observed, spanReading, yAt, type LossSpan, type Reading } from "../history";
 import { historyLabels } from "../i18n/history";
 import { overview } from "../i18n/overview";
 import { common } from "../i18n/common";
-import type { LatencyHistory, LatencyRange } from "../types";
+import type { LatencyHistory, LatencyRange, NodeState } from "../types";
+import { latencyAt, latencyCSV, preferred, sameLine, type Comparison } from "../inspection";
+import { storageGet, storageSet } from "../theme";
+import { ProbeTools } from "./ProbeTools";
 import { Icon } from "./Icon";
 import { Seg, Select } from "./ui";
-import { rangeLabel, stamp, useScrubber, useWindowData } from "./history-hooks";
+import { rangeLabel, stamp, useScrubber, useWindowData, useSharedTime, type ChartCursor } from "./history-hooks";
 
 const quick: LatencyRange[] = ["1h", "6h", "24h", "7d"];
 const other = latencyRanges.filter(r => !quick.includes(r));
@@ -90,9 +93,18 @@ function Sampling({ data, span }: { data: LatencyHistory; span?: LossSpan }) {
   const names = [o.telecom, o.unicom, o.mobile];
   const lines = useMemo(() => latencySeries(data), [data]);
   const first = span?.first ?? 0, last = span?.last ?? data.count-1;
-  return <div class="t10-samples">
+  const download = () => {
+    const link = document.createElement("a");
+    const blob = new Blob([latencyCSV(data,first,last)], {type:"text/csv;charset=utf-8"});
+    link.href = URL.createObjectURL(blob);
+    link.download = `culse-latency-${data.start + first*data.step}.csv`;
+    link.click();
+    window.setTimeout(() => URL.revokeObjectURL(link.href), 1500);
+  };
+  return <>
     <table>
-      <caption>{t.samples} · {interval(data, first, last)}</caption>
+      <caption><button class="t10-csv" type="button" title={t.exportCSV} aria-label={t.exportCSV} onClick={download}>CSV ↓</button>
+        {t.samples} · {interval(data, first, last)}</caption>
       <thead><tr><th></th><th>{t.replies}</th><th>{t.dropped}</th><th>{t.gaps}</th><th>{t.covered}</th></tr></thead>
       <tbody>{lines.map(line => {
         const v = spanReading(line.points, span), c = observed(line.points, span);
@@ -105,33 +117,51 @@ function Sampling({ data, span }: { data: LatencyHistory; span?: LossSpan }) {
       })}</tbody>
     </table>
     <p>{t.sampleHelp(last-first+1, data.step)}</p>
-  </div>;
+  </>;
 }
 
-export function LatencyPlot({ nodeId }: { nodeId: string }) {
+interface PlotProps {
+  nodeId: string;
+  nodes: NodeState[];
+  clock: ChartCursor;
+  eventAt: number | null;
+  initial?: LatencyRange;
+}
+const RANGE_PREF = "culse.latency.range";
+export function LatencyPlot({ nodeId, nodes, clock, eventAt, initial }: PlotProps) {
   const t = historyLabels(), o = overview();
-  const names = [o.telecom, o.unicom, o.mobile];
-  const [range, setRange] = useState<LatencyRange>("24h");
+  const [comparison, compare] = useState<Comparison>();
+  const carriers = [o.telecom, o.unicom, o.mobile];
+  const names = comparison ? [nodeId, ...comparison.peers].map(id => nodes.find(n => n.id === id)?.name ?? "—") : carriers;
+  const [range, setRange] = useState<LatencyRange>(() => initial ?? preferred(storageGet(RANGE_PREF), latencyRanges, "24h"));
   const [solo, setSolo] = useState(0);
   const [report, setReport] = useState<{ key: string; data: LatencyHistory; span?: LossSpan }>();
-  const samples = report?.key === nodeId + "/" + range ? report : undefined;
-  const key = nodeId + "/" + range;
-  const { value: latest, failed, retry } = useWindowData(key, signal => api.getLatency(nodeId, range, signal),
-    range === "1y" ? 3600000 : range.endsWith("d") ? 600000 : 60000);
+  const key = JSON.stringify([nodeId, range, comparison]);
+  const samples = report?.key === key ? report : undefined;
+  const {value: latest, failed, retry} = useWindowData(key, async signal => {
+    if (!comparison) return api.getLatency(nodeId, range, signal);
+    const windows = await Promise.all([nodeId,...comparison.peers].map(id => api.getLatency(id, range, signal)));
+    return sameLine(windows, comparison.carrier);
+  }, range === "1y" ? 3600000 : range.endsWith("d") ? 600000 : 60000);
   // The hub advances its bucket boundaries every minute. Keep the selected window
   // and its packet counts together until the reader returns to the live averages.
   const [picked, pick] = useState<{ key: string; window: LatencyHistory; group: number } | null>(null);
   const pinned = picked?.key === key ? picked : null;
   const { value, at: cursor, control, locked, clear, props } =
-    useScrubber(pinned?.window ?? (failed ? undefined : latest), v => v?.count ?? 0, key);
-  const lines = useMemo(() => value ? latencySeries(value) : [], [value]);
+    useScrubber(samples?.data ?? pinned?.window ?? (failed ? undefined : latest ?? undefined), v => v?.count ?? 0, key);
+  const lines = useMemo(() => value ? latencySeries(value).slice(0,names.length) : [], [value, names.length]);
   const focus = lines.find(r => r.carrier === solo && r.total.sent);
   const visible = useMemo(() => focus ? [focus] : lines, [focus, lines]);
   const axis = useMemo(() => latencyAxis(visible.flatMap(r => r.points)), [visible]);
   const spans = useMemo(() => lossSpans(visible), [visible]);
   const group = pinned?.group ?? -1;
   const span = spans[group];
-  const at = span ? -1 : cursor;
+  const synced = useSharedTime(clock, "latency");
+  const external = latencyAt(value, synced ?? eventAt);
+  const at = span ? -1 : cursor >= 0 ? cursor : external;
+  const local = span?.first ?? cursor;
+  const timeAt = value && local >= 0 && !samples ? value.start + local*value.step : null;
+  useEffect(() => clock.publish("latency", timeAt), [clock,timeAt]);
   const active = span ? group : spans.findIndex(s => at >= s.first && at <= s.last);
   const readings = lines.map(r => span ? spanReading(r.points, span) : at < 0 ? r.total : r.points[at]);
   const item = (r: Line) => readings[r.carrier - 1];
@@ -139,7 +169,7 @@ export function LatencyPlot({ nodeId }: { nodeId: string }) {
   const detail = (r: Line) => t.sampleText(item(r).answered, item(r).sent, observed(r.points, selectedSlots).missing);
   const newer = !!value && !!latest && (latest.end ?? latest.start) > (value.end ?? value.start);
   const drop = (r: Line) => t.loss + " " + fmtLoss(loss(item(r)) ?? 0);
-  const lossLines = visible.filter(r => r.total.sent > r.total.answered);
+  const lossLines = comparison ? visible : visible.filter(r => r.total.sent > r.total.answered);
   const hasData = lines.some(r => r.total.sent);
   const name = (r: Line) => names[r.carrier - 1];
   const time = !value ? t.avg : span ? interval(value, span.first, span.last) : at >= 0 ? interval(value, at) : t.avg;
@@ -153,27 +183,37 @@ export function LatencyPlot({ nodeId }: { nodeId: string }) {
     pick({ key, window: value, group: next });
   };
 
-  return <div class="t10-zone" role="group" aria-label={t.latency}>
+  const switchMode = (next?: Comparison) => {
+    clear();
+    pick(null);
+    setReport(undefined);
+    setSolo(0);
+    compare(next);
+  };
+  return <div class={"t10-zone" + (comparison ? " comparing" : "")} role="group" aria-label={t.latency}>
     <div class="t10-head">
-      <h2>{hasData && value ? <button type="button" class="t10-sample-button" aria-expanded={!!samples}
+      <h2>{comparison ? <button class="t10-sample-button t10-exit" type="button" onClick={() => switchMode()}
+        aria-label={t.leaveCompare}>{carriers[comparison.carrier-1]}<span aria-hidden="true">×</span></button> : hasData && value ? <button type="button" class="t10-sample-button" aria-expanded={!!samples}
         aria-label={samples ? t.backPlot : t.latency + " · " + t.samples} title={samples ? t.backPlot : t.samples}
         onMouseDown={e => e.preventDefault()}
         onClick={() => setReport(samples ? undefined : { key, data: value, span: selectedSlots })}>
         {samples ? t.backPlot : t.latency}<span aria-hidden="true">{samples ? "‹" : "ⓘ"}</span>
       </button> : t.latency}{!samples && <small><span>{at < 0 && !span ? t.avg : t.selected}</span><span class="t10-unit">ms</span></small>}</h2>
-      <Period range={range} set={r => { setReport(undefined); setRange(r); }} />
+      <Period range={range} set={r => { setReport(undefined); setRange(r); storageSet(RANGE_PREF, r); }} />
     </div>
     {hasData && value ? <div class="t10-body">
-      {samples && <Sampling data={samples.data} span={samples.span} />}
+      {samples && <ProbeTools data={samples.data} nodeId={nodeId} range={range} nodes={nodes} choose={switchMode}>
+        <Sampling data={samples.data} span={samples.span} />
+      </ProbeTools>}
       <div class="t10-legend">
         {lines.map(r => {
           const v = item(r), selected = focus === r;
           const label = reading(r, v) + (v.sent ? " · " + drop(r) + " · " + detail(r) : "");
           return <button type="button" key={r.carrier} title={name(r) + " · " + label}
-            aria-label={(selected ? t.compare : t.one + " " + name(r)) + " · " + label}
+            aria-label={(selected ? (comparison ? t.peers : t.compare) : t.one + " " + name(r)) + " · " + label}
             class={"t10-legend-key lane" + (r.carrier - 1) + (focus && !selected ? " faded" : "")}
             aria-pressed={selected} disabled={!r.total.sent} onClick={() => { pick(null); clear(); setSolo(selected ? 0 : r.carrier); }}>
-            <span class="t10-name"><i />{name(r)}</span>
+            <span class="t10-name"><i />{comparison && <small aria-hidden="true">{r.carrier}</small>}<span>{name(r)}</span></span>
             <span class={"t10-ms" + (v.sent && v.ms === null ? " bad" : "")}>
               {v.ms == null ? (v.sent ? t.timeout : "—") : <>{fmt(v.ms)}<small> ms</small></>}
             </span>
@@ -215,8 +255,8 @@ export function LatencyPlot({ nodeId }: { nodeId: string }) {
               const v = item(r);
               const lost = v.sent - v.answered;
               return <span key={r.carrier} class={"lane" + (r.carrier - 1)}
-                title={lost ? name(r) + " · " + drop(r) + " · " + detail(r) : undefined}>
-                {lost > 0 && <><b>{name(r)}</b> {fmtLoss(loss(v)!)}</>}
+                title={lost || comparison ? name(r) + " · " + (v.sent ? drop(r) : t.missing) + " · " + detail(r) : undefined}>
+                {(comparison || lost > 0) && <><b>{comparison ? r.carrier : name(r)}</b> {v.sent ? fmtLoss(loss(v)!) : "—"}</>}
               </span>;
             })}
           </div>
@@ -224,7 +264,7 @@ export function LatencyPlot({ nodeId }: { nodeId: string }) {
       </div>
     </div> : <div class="t10-blank" role="status">
       {failed ? <span>{t.failed} <button type="button" class="btn sm" onClick={retry}>{common().retry}</button></span> :
-        !value ? t.loading : lines.some(r => r.enabled) ? t.noSamples : t.noTargets}
+        latest === null ? t.noMatch : !value ? t.loading : lines.some(r => r.enabled) ? t.noSamples : t.noTargets}
     </div>}
   </div>;
 }

@@ -35,10 +35,10 @@ function summary(b: AvailabilityBucket) {
   ].filter(Boolean).join(" · ");
 }
 
-export function HistoryBand({ nodeId, onRange, adminNode }: {
-  nodeId: string; onRange?: (r: DurationRange) => void; adminNode?: NodeState;
+export function HistoryBand({ nodeId, onRange, adminNode, initial }: {
+  nodeId: string; initial?: DurationRange; onRange?: (r: DurationRange) => void; adminNode?: NodeState;
 }) {
-  const [range, choose] = useState<DurationRange>("30d");
+  const [range, choose] = useState<DurationRange>(initial ?? "30d");
   const setRange = (r: DurationRange) => { choose(r); onRange?.(r); };
   const [open, expand] = useState(false);
   const toggle = useRef<HTMLButtonElement>(null);

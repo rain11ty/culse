@@ -529,6 +529,9 @@ for (const LANG of LANGS) describe(`culse E2E UI/UX & Performance Invariants [${
     assert.ok(ledger.h <= 55 && ledger.inside, `Traffic totals must fit all three rows: ${JSON.stringify(ledger)}`);
 
     // Detail: performance range changes leave the carrier window alone, and the charts stay DPR-native
+    // The language suites share a profile. Start this default-window check without the
+    // previous suite's saved range; explicit persistence is covered in monitor.test.mjs.
+    await page.eval('localStorage.removeItem("culse.latency.range");');
     await page.click(".nc");
     await page.waitFor("document.querySelectorAll('.chart-cv canvas').length === 3");
     await page.waitFor("document.querySelector('.t10-plot') && document.querySelector('.hb-strip')");
@@ -625,6 +628,44 @@ for (const LANG of LANGS) describe(`culse E2E UI/UX & Performance Invariants [${
     await page.eval(`await new Promise((r) => requestAnimationFrame(() => setTimeout(r, 60)));`);
     hub.setAdmin(false);
     hub.reset(); // the mock keeps what was added
+  });
+
+  test("table headers cycle direction, keep missing data last and preserve order on return", async () => {
+    hub.reset();
+    hub.setAdmin(false);
+    const ids = ["de-01", "de-02", "de-03"];
+    hub.showOnly(ids);
+    ids.forEach((id, i) => hub.setNode(id, {
+      online: true, metric_age_sec: i === 1 ? 15 : 0, cpu: [12, 55, 83][i],
+      priority: 3 - i, cycle_quota_gb: i ? 10 : 0, cycle_used_bytes: (4 - i) * 1024 ** 3,
+    }));
+    await page.setViewport(1440, 900, 1);
+    await page.goto(hub.url);
+    await page.eval(`localStorage.setItem(${JSON.stringify(LANG_KEY)}, ${JSON.stringify(LANG)}); localStorage.setItem('culse.view', 'table');`);
+    try {
+      await page.goto(hub.url);
+      await page.waitFor("document.querySelectorAll('.tbl.nodes tbody tr').length === 3");
+      const rows = () => page.eval("return Array.from(document.querySelectorAll('.tbl.nodes tbody tr'), tr => tr.dataset.place)");
+      const sort = async (key, direction, order) => {
+        await page.click(`.tbl.nodes [data-sort="${key}"]`);
+        await page.waitFor(`document.querySelector('.tbl.nodes th[aria-sort]')?.getAttribute('aria-sort') === ${JSON.stringify(direction)}`);
+        assert.deepEqual(await rows(), order.map(i => ids[i]));
+      };
+      assert.deepEqual(await rows(), ids);
+      await sort("cpu", "descending", [2, 0, 1]);
+      await sort("cpu", "ascending", [0, 2, 1]);
+      await sort("cpu", undefined, [0, 1, 2]);
+      await sort("quota", "descending", [1, 2, 0]);
+      await sort("quota", "ascending", [2, 1, 0]);
+      await page.click('.tbl.nodes tr[data-place="de-03"] a');
+      await page.waitFor("location.pathname === '/node/de-03' && !document.querySelector('.tbl.nodes')");
+      await page.eval("history.back()");
+      await page.waitFor("document.querySelector('.tbl.nodes th[aria-sort=ascending] [data-sort=quota]')");
+      assert.deepEqual(await rows(), [ids[2], ids[1], ids[0]]);
+    } finally {
+      await page.eval("localStorage.removeItem('culse.view')");
+      hub.reset();
+    }
   });
 
   test("node filters combine with search, and quota and expiry order include offline nodes", async () => {

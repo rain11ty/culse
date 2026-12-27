@@ -5,7 +5,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { bundleAgents } from "../../scripts/agent-assets.mjs";
-import { enrollmentCommand, grantOf, remaining, timeLabel } from "../../src/enrollment.ts";
+import { upgradeCommand, enrollmentCommand, grantOf, remaining, timeLabel } from "../../src/enrollment.ts";
 
 const setup = readFileSync(new URL("../../../packaging/install.sh", import.meta.url), "utf8").replace(/\r\n/g, "\n");
 
@@ -83,4 +83,14 @@ test("malformed grants never produce credentials or extend the ten-minute maximu
   assert.equal(remaining(grant, { wall: 0, mono: 602000 }), 0);
   assert.equal(remaining(grant, { wall: 4000, mono: 3000 }), 599);
   assert.equal(remaining(null, start), 0);
+});
+
+test("a local upgrade is pinned, credential free and has no enrollment operation", () => {
+  const sha = "a".repeat(64);
+  const command = upgradeCommand("example.test:8443", sha);
+  assert.ok(command.includes("install-" + sha + ".txt"));
+  assert.match(command, /--upgrade-agent/);
+  assert.doesNotMatch(command, /--enroll|--token|culse_join_|culse_tk_|agent\.token/);
+  assert.equal(upgradeCommand("example.test", "bad"), "");
+  assert.equal(upgradeCommand("example.test; echo", sha), "");
 });

@@ -3,10 +3,12 @@
 
 #include "culse/auth.h"
 
+#define CULSE_RECOVERY_HEX_LEN 32U
+
 /* Only the pending setup response carries plaintext codes. */
 typedef struct {
     char secret[33];
-    char codes[CULSE_RECOVERY_COUNT][33];
+    char codes[CULSE_RECOVERY_COUNT][CULSE_RECOVERY_HEX_LEN + 1U];
 } culse_setup_codes_t;
 
 uint64_t culse_mfa_match(const uint8_t key[20], const char *code, int64_t sec, uint64_t last_step);

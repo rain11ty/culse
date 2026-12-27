@@ -1,7 +1,7 @@
 import type { GrantResult } from "./enrollment";
 import type {
   AlertChannels, AlertEvent, AvailabilityHistory, DurationRange, EventPage, HistoryRange, HubState,
-  LatencyHistory, LatencyRange, NodeEvent, NodeHistoryResponse
+  LatencyHistory, LatencyRange, QualityHistory, NodeEvent, NodeHistoryResponse
 } from "./types";
 
 export class ApiError extends Error {
@@ -14,26 +14,56 @@ export class ApiError extends Error {
   }
 }
 
+type Verify = (factor: boolean) => Promise<boolean>;
+let verifier: Verify | undefined;
+export function installVerifier(handler: Verify) {
+  verifier = handler;
+  return () => { if (verifier === handler) verifier = undefined; };
+}
+
+export interface SecurityInventory {
+  sessions: { ref: number; created: number; seen: number; expires: number; device: string; current: boolean }[];
+  events: { ts: number; kind: string; device: string; attempts?: number }[];
+  notify: boolean;
+  available: boolean;
+}
+
+type RequestOptions = RequestInit & { timeoutMs?: number };
+
 /** A JSON request. Headers the caller passes are added to, never instead of, the JSON content type. */
-async function jsonResponse(url: string, init?: RequestInit): Promise<Response> {
+async function jsonResponse(url: string, init?: RequestOptions, retry = true): Promise<Response> {
   const headers = new Headers(init?.headers);
   if (!headers.has("Content-Type")) headers.set("Content-Type", "application/json");
-  const res = await fetch(url, { credentials: "same-origin", ...init, headers });
+  // A network deadline belongs to a single request, never to the time spent
+  // entering a password or second factor. Caller cancellation still spans both.
+  const { timeoutMs, ...request } = init ?? {};
+  if (timeoutMs && !request.signal) request.signal = AbortSignal.timeout(timeoutMs);
+  const res = await fetch(url, { credentials: "same-origin", ...request, headers });
   if (!res.ok) {
-    let code = `HTTP ${res.status}`;
+    let code = `HTTP ${res.status}`, factor = false;
     try {
-      const err = (await res.json()) as { error?: string };
+      const err = (await res.json()) as { error?: string; factor?: boolean };
+      factor = err.factor === true;
       if (err.error) code = err.error;
     } catch {
       /* ignore */
     }
     if (res.status === 401 && url.startsWith("/api/admin/")) window.dispatchEvent(new Event("culse:expired"));
+    // The server answers this challenge *before* performing the operation.
+    // Never replay a network error, a timed out request, or another 403.
+    if (res.status === 403 && code === "verify_required" && retry && verifier &&
+        url.startsWith("/api/admin/") && !init?.signal?.aborted) {
+      const handler = verifier;
+      if (await handler(factor) && verifier === handler && !init?.signal?.aborted)
+        return jsonResponse(url, init, false);
+      throw new ApiError(403, "verification_cancelled");
+    }
     throw new ApiError(res.status, code);
   }
   return res;
 }
 
-export async function jsonReq<T>(url: string, init?: RequestInit): Promise<T> {
+export async function jsonReq<T>(url: string, init?: RequestOptions): Promise<T> {
   return (await jsonResponse(url, init)).json() as Promise<T>;
 }
 
@@ -68,12 +98,7 @@ function applyLiveDelta(prev: HubState | undefined, delta: Record<string, unknow
 }
 
 export async function downloadBackup(): Promise<void> {
-  const res = await fetch("/api/admin/backup", { credentials: "same-origin", cache: "no-store", redirect: "error" });
-  if (!res.ok) {
-    if (res.status === 401) window.dispatchEvent(new Event("culse:expired"));
-    const body = await res.json().catch(() => null);
-    throw new ApiError(res.status, typeof body?.error === "string" ? body.error : "HTTP " + res.status);
-  }
+  const res = await jsonResponse("/api/admin/backup", { cache: "no-store", redirect: "error" });
   if (res.headers.get("Content-Type")?.split(";")[0].trim().toLowerCase() !== "application/octet-stream") throw new Error("bad_backup");
   const blob = await res.blob();
   if (await blob.slice(0, 16).text() !== "SQLite format 3\0") throw new Error("bad_backup");
@@ -148,6 +173,12 @@ const availability = historyReader<AvailabilityHistory>();
 const latency = historyReader<LatencyHistory>();
 
 export const api = {
+  security: () => jsonReq<SecurityInventory>("/api/admin/security", { cache: "no-store", redirect: "error", timeoutMs:15000 }),
+  securityAction: (body: { action:"verify"; password:string; code?:string } |
+      { action:"revoke"; ref:number } | { action:"others" } | { action:"notify"; enabled:boolean }) =>
+    jsonResponse("/api/admin/security", {
+      method:"POST", redirect:"error", cache:"no-store", body:JSON.stringify(body), timeoutMs:15000
+    }, body.action !== "verify").then(res => res.json() as Promise<{ok:boolean}>),
   clearHistory() {
     metrics.clear();
     availability.clear();
@@ -164,6 +195,8 @@ export const api = {
     availability(`/api/nodes/${encodeURIComponent(id)}/history?range=up${range}`, signal),
   getLatency: (id: string, range: LatencyRange, signal?: AbortSignal) =>
     latency(`/api/nodes/${encodeURIComponent(id)}/history?range=p${range}`, signal),
+  getQuality: (id: string, range: LatencyRange, signal?: AbortSignal) =>
+    jsonReq<QualityHistory>(`/api/nodes/${encodeURIComponent(id)}/history?range=q${range}`, { signal }),
   getEvents: (node: string, range: DurationRange, kind: NodeEvent["kind"] | "", before: number, signal?: AbortSignal) =>
     jsonReq<EventPage>("/api/admin/nodes/events?" + new URLSearchParams({ node, kind, range, before: String(before) }), { signal }),
   batchLabels: (payload: { if_revision?: number; ids: string[]; group?: string; add_tags?: string[]; remove_tags?: string[] }) =>
@@ -180,7 +213,7 @@ export const api = {
   logout: () => jsonReq<{ ok: boolean }>("/api/logout", { method: "POST", body: "{}" }),
   previewNode: (body: string, signal: AbortSignal) =>
     jsonReq<HubState>("/api/admin/nodes/preview", { method:"POST", redirect:"error", cache:"no-store", body, signal }),
-  nodeOperation: (id: string, if_revision: number | undefined, operation: { mute_until:number } | { pause:true }) =>
+  nodeOperation: (id: string, if_revision: number | undefined, operation: { mute_until:number } | { pause:true } | { archive:boolean }) =>
     jsonReq<{ ok: boolean; revision?: number }>(`/api/admin/nodes/${encodeURIComponent(id)}/operations`, {
       method: "POST", redirect: "error", body: JSON.stringify({ ...operation, if_revision })
     }),
@@ -209,11 +242,11 @@ export const api = {
     }),
   issueEnrollment: (id: string) =>
     jsonReq<GrantResult>(`/api/admin/nodes/${encodeURIComponent(id)}/enrollment`, {
-      method: "POST", body: "{}", cache: "no-store", signal: AbortSignal.timeout(15000)
+      method: "POST", body: "{}", cache: "no-store", timeoutMs: 15000
     }),
   revokeEnrollment: (id: string, ref: string) =>
     jsonReq<{ ok: boolean }>(`/api/admin/nodes/${encodeURIComponent(id)}/enrollment`, {
-      method: "DELETE", body: JSON.stringify({ ref }), cache: "no-store", signal: AbortSignal.timeout(15000)
+      method: "DELETE", body: JSON.stringify({ ref }), cache: "no-store", timeoutMs: 15000
     }),
   /** Replaces a node's token: the old one stops working at once and the node's agent is disconnected. */
   reissueToken: (id: string) =>

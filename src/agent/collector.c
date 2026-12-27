@@ -868,7 +868,7 @@ static void collect_conns(culse_collector_t *c, uint32_t *tcp_out, uint32_t *udp
     *udp_out = count_proc_net_lines("/proc/net/udp") + count_proc_net_lines("/proc/net/udp6");
 }
 
-static uint16_t collect_cpu_permille(culse_collector_t *c) {
+static uint16_t collect_cpu_permille(culse_collector_t *c, culse_msg_metrics_t *out) {
     char line[256];
     if (!read_first_line("/proc/stat", line, sizeof(line))) return 0U;
     unsigned long long user = 0, nice = 0, sys = 0, idle = 0, iowait = 0, irq = 0, softirq = 0, steal = 0;
@@ -886,11 +886,18 @@ static uint16_t collect_cpu_permille(culse_collector_t *c) {
         uint64_t pm = per_thousand(db, dt);
         if (pm > 1000ULL) pm = 1000ULL;
         permille = (uint16_t)pm;
+        if (got >= 8 && c->has_steal_prev && steal >= c->prev_cpu_steal &&
+            steal - c->prev_cpu_steal <= db && db <= dt) {
+            out->has_steal = true;
+            out->steal_permille = (uint16_t)per_thousand(steal - c->prev_cpu_steal, dt);
+        }
     }
     if (c != NULL) {
         c->has_cpu_prev = true;
         c->prev_cpu_busy = busy;
         c->prev_cpu_total = total;
+        c->prev_cpu_steal = steal;
+        c->has_steal_prev = got >= 8;
     }
     return permille;
 }
@@ -957,7 +964,7 @@ culse_err_t culse_collect_hello(culse_msg_hello_t *out) {
     if (out == NULL) return CULSE_ERR_INVAL;
     memset(out, 0, sizeof(*out));
 
-    culse_strlcpy(out->agent_ver, sizeof(out->agent_ver), CULSE_VERSION);
+    culse_strlcpy(out->agent_ver, sizeof(out->agent_ver), CULSE_AGENT_RELEASE);
     collect_os_release(out->os_family, sizeof(out->os_family), out->os_full, sizeof(out->os_full));
 
     struct utsname uts;
@@ -990,7 +997,7 @@ culse_err_t culse_collect_metrics(culse_collector_t *c, culse_msg_metrics_t *out
 
     uint64_t now_ms = culse_now_mono_ms();
     out->ts_mono_ms = now_ms;
-    out->cpu_permille = collect_cpu_permille(c);
+    out->cpu_permille = collect_cpu_permille(c, out);
 
     char buf[128];
     if (read_first_line("/proc/uptime", buf, sizeof(buf))) {

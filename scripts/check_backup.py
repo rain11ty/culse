@@ -1,0 +1,82 @@
+"""Verify a detached Culse 9/10 database without modifying it or printing private fields."""
+import hashlib
+import json
+from pathlib import Path
+import sqlite3
+import sys
+from contextlib import closing
+
+
+class InvalidCopy(Exception):
+    pass
+
+
+def detached(path):
+    if path.is_symlink() or not path.is_file():
+        raise InvalidCopy("expected a regular offline copy")
+    for suffix in ("-wal", "-shm", "-journal"):
+        if Path(str(path) + suffix).exists():
+            raise InvalidCopy("database has sidecars; use a completed dashboard export")
+    st = path.stat()
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+
+
+def inspect(path):
+    initial = detached(path)
+    digest = hashlib.sha256()
+    with path.open("rb") as source:
+        for data in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(data)
+    uri = path.resolve().as_uri() + "?mode=ro&immutable=1"
+    with closing(sqlite3.connect(uri, uri=True)) as db:
+        db.execute("PRAGMA trusted_schema=OFF")
+        db.execute("PRAGMA query_only=ON")
+        version = db.execute("PRAGMA user_version").fetchone()[0]
+        if version not in (9, 10):
+            raise InvalidCopy("unsupported Culse schema; no migration was attempted")
+        if db.execute("PRAGMA integrity_check(1)").fetchone() != ("ok",):
+            raise InvalidCopy("integrity check failed")
+        if db.execute("PRAGMA foreign_key_check").fetchone():
+            raise InvalidCopy("foreign key check failed")
+        tables = ("nodes", "settings", "ping_targets", "ping_members", "traffic_ledger",
+                  "metrics_1m", "metrics_10m", "metrics_1h", "ping_1m", "ping_1h",
+                  "traffic_1h", "availability", "node_events", "alert_events")
+        if version == 10:
+            tables += ("security_events",)
+            db.execute("SELECT trace FROM ping_1m LIMIT 0")
+            db.execute("SELECT tcp_sum,udp_sum,conn_samples FROM metrics_10m LIMIT 0")
+            db.execute("SELECT tcp_sum,udp_sum,conn_samples FROM metrics_1h LIMIT 0")
+            db.execute("SELECT attempts FROM security_events LIMIT 0")
+            db.execute("SELECT quota_decimal,full_alert FROM nodes LIMIT 0")
+        # Names below are constants. Never include IDs, labels, addresses or settings.
+        counts = {t: db.execute("SELECT count(*) FROM " + t).fetchone()[0] for t in tables}
+        errors = {}
+        for table, key, parent in (("ping_members", "node", "nodes"),
+                                   ("ping_members", "target", "ping_targets"),
+                                   ("traffic_ledger", "node_id", "nodes")):
+            sql = (f"SELECT count(*) FROM {table} AS child LEFT JOIN {parent} AS parent "
+                   f"ON child.{key}=parent.id WHERE parent.id IS NULL")
+            errors[f"{table}.{key}"] = db.execute(sql).fetchone()[0]
+    if detached(path) != initial:
+        raise InvalidCopy("database changed while checking")
+    return {"ok": not any(errors.values()), "schema": version, "bytes": initial[2],
+            "sha256": digest.hexdigest(), "integrity": "ok", "counts": counts, "orphans": errors,
+            "separate_files_required": ["hub configuration", "matching private secrets file"]}
+
+
+def main():
+    if len(sys.argv) != 2:
+        print("usage: python3 scripts/check_backup.py EXPORTED.db", file=sys.stderr)
+        return 2
+    try:
+        result = inspect(Path(sys.argv[1]))
+    except InvalidCopy as problem:
+        result = {"ok": False, "error": str(problem)}
+    except (OSError, sqlite3.Error, ValueError):
+        result = {"ok": False, "error": "unreadable, inconsistent or incomplete copy"}
+    print(json.dumps(result, indent=2))
+    return 0 if result["ok"] else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

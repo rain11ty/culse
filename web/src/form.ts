@@ -137,12 +137,22 @@ export function parseAlertNumbers(f: ReturnType<typeof alertNumbersOf>) {
   };
 }
 
-/** A quota typed in `unit`, as whole GiB; null when it is not a number of 0 or more or exceeds what the hub takes. */
-export function quotaGib(raw: string, unit: "GiB" | "TiB"): number | null {
+export type QuotaUnit = "GiB" | "TiB" | "GB" | "TB";
+export const isDecimal = (unit: QuotaUnit) => unit === "GB" || unit === "TB";
+
+/** Wire writes store whole GB or GiB. All ratios and old readers use binary GiB. */
+export function quotaAmount(raw: string, unit: QuotaUnit): number | null {
   const n = parseOptNonNeg(raw);
   if (n === null) return null;
-  const gib = Math.round(n * (unit === "TiB" ? 1024 : 1));
-  return gib <= QUOTA_MAX_GIB ? gib : null;
+  const value = n * (unit === "TB" ? 1000 : unit === "TiB" ? 1024 : 1);
+  const rounded = Math.round(value);
+  if (isDecimal(unit) && Math.abs(value - rounded) > 1e-7) return null;
+  return rounded <= QUOTA_MAX_GIB ? rounded : null;
+}
+
+export function quotaGib(raw: string, unit: QuotaUnit): number | null {
+  const n = quotaAmount(raw, unit);
+  return n !== null && isDecimal(unit) ? n * 1e9 / 2**30 : n;
 }
 
 /** True when two flat records hold the same values (compared with Object.is, key by key). */
@@ -164,13 +174,14 @@ export function normNum(raw: string): string | number {
 export interface NodeFields {
   id: string; name: string; priority: string; hidden: boolean; pubRemark: string; privRemark: string;
   price: string; currency: Currency; cycle: BillCycle; expires: string; autoRenew: boolean;
-  quota: string; quotaUnit: "GiB" | "TiB"; resetDay: string; mode: BillingMode;
+  quota: string; quotaUnit: QuotaUnit; fullAlert: boolean; resetDay: string; mode: BillingMode;
 }
 
 /** The inputs of a node as the saved node fills them (or a new node's defaults). */
 export function fieldsOf(node: NodeState | null): NodeFields {
-  const q = node?.cycle_quota_gb ?? 0;
-  const inTiB = q >= 1024 && q % 1024 === 0;
+  const gib = node?.cycle_quota_gb ?? 0, decimal = node?.quota_decimal;
+  const q = decimal ? Math.round(gib * 2**30 / 1e9) : gib;
+  const base = decimal ? 1000 : 1024, large = q >= base && q % base === 0;
   return {
     id: node?.id ?? "",
     name: node?.name ?? "",
@@ -183,8 +194,9 @@ export function fieldsOf(node: NodeState | null): NodeFields {
     cycle: node?.bill_cycle ?? "month",
     expires: node?.expires_at ?? "",
     autoRenew: node?.auto_renew ?? true,
-    quota: q ? String(inTiB ? q / 1024 : q) : "",
-    quotaUnit: inTiB ? "TiB" : "GiB",
+    quota: q ? String(large ? q / base : q) : "",
+    quotaUnit: decimal ? large ? "TB" : "GB" : large ? "TiB" : "GiB",
+    fullAlert: !!node?.full_alert,
     resetDay: String(node?.reset_day ?? 1),
     mode: node?.cycle_mode ?? "both"
   };
@@ -204,6 +216,8 @@ export function snapshotOf(f: NodeFields): Record<string, unknown> {
     expires: f.expires,
     autoRenew: f.autoRenew,
     quota: quotaGib(f.quota, f.quotaUnit) ?? `${f.quota}${f.quotaUnit}`,
+    decimal: isDecimal(f.quotaUnit),
+    fullAlert: f.fullAlert,
     resetDay: normNum(f.resetDay),
     mode: f.mode
   };

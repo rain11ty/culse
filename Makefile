@@ -77,6 +77,7 @@ HUB_LIB_SRCS := \
 	src/hub/geoip.c \
 	src/hub/auth.c \
 	src/hub/mfa.c \
+	src/hub/security.c \
 	src/hub/storage.c \
 	src/hub/storage_monitor.c \
 	src/hub/alerts.c \
@@ -187,6 +188,7 @@ OBJS_test_monitor   := $(OBJS_test_m3)
 OBJS_test_enrollment := $(OBJS_test_m3)
 OBJS_test_mfa        := $(OBJS_test_m3)
 OBJS_test_operations := $(OBJS_test_m3)
+OBJS_bench_storage   := $(OBJS_test_m3)
 
 # Only local integration tests use a loopback mirror. Production never links this object.
 $(BUILD_DIR)/obj/test/net.o: src/common/net.c $(FLAGS_STAMP)
@@ -206,6 +208,11 @@ $(ASAN_DIR)/$(1): tests/$(1).c $$(patsubst $(BUILD_DIR)/obj/%,$(ASAN_DIR)/obj/%,
 	$$(CC) $$(BASE_CPPFLAGS) $$(ASAN_CFLAGS) -UNDEBUG $$(DEP_FLAGS) -o $$@ tests/$(1).c $$(patsubst $(BUILD_DIR)/obj/%,$(ASAN_DIR)/obj/%,$$(OBJS_$(1))) $$(ASAN_LDFLAGS) $$(TEST_LIBS)
 endef
 $(foreach t,$(TEST_NAMES),$(eval $(call TEST_RULES,$(t))))
+$(eval $(call TEST_RULES,bench_storage))
+
+.PHONY: storage-baseline
+storage-baseline: $(BUILD_DIR)/tests/bench_storage
+	@$<
 
 $(ASAN_DIR)/obj/vendor/yyjson.o: third_party/yyjson/yyjson.c $(FLAGS_STAMP)
 	@mkdir -p $(dir $@)
@@ -221,13 +228,7 @@ $(ASAN_DIR)/obj/%.o: src/%.c $(FLAGS_STAMP)
 
 test test-asan: export CULSE_DISABLE_FX=1
 test: $(HUB_BIN) $(AGENT_BIN) check-symbols $(TEST_BINS)
-	$(BUILD_DIR)/tests/test_common
-	$(BUILD_DIR)/tests/test_m1
-	$(BUILD_DIR)/tests/test_m2
-	$(BUILD_DIR)/tests/test_m3
-	$(BUILD_DIR)/tests/test_contracts
-	$(BUILD_DIR)/tests/test_monitor
-	$(BUILD_DIR)/tests/test_enrollment
+	@set -e; for t in $(TEST_BINS); do "$$t"; done
 	$(HUB_BIN) --version
 	$(AGENT_BIN) --version
 	$(AGENT_BIN) --once
@@ -239,13 +240,7 @@ $(ASAN_DIR)/culse-agent: $(patsubst $(BUILD_DIR)/obj/%,$(ASAN_DIR)/obj/%,$(AGENT
 	$(CC) $(ASAN_LDFLAGS) -o $@ $^ $(AGENT_LIBS)
 
 test-asan: $(ASAN_BINS) $(ASAN_DIR)/culse-hub $(ASAN_DIR)/culse-agent
-	$(ASAN_DIR)/test_common
-	$(ASAN_DIR)/test_m1
-	$(ASAN_DIR)/test_m2
-	$(ASAN_DIR)/test_m3
-	$(ASAN_DIR)/test_contracts
-	$(ASAN_DIR)/test_monitor
-	$(ASAN_DIR)/test_enrollment
+	@set -e; for t in $(ASAN_BINS); do "$$t"; done
 	$(ASAN_DIR)/culse-hub --version
 	$(ASAN_DIR)/culse-agent --version
 	$(ASAN_DIR)/culse-agent --once

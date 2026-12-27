@@ -30,6 +30,11 @@ typedef struct {
     bool     active;
     uint8_t  sid[32];
     uint64_t expires_at_ms;
+    uint64_t verified_ms;
+    int64_t  created_at;
+    int64_t  last_seen;
+    uint32_t ref; /* Public handle for the sessions UI, unrelated to the bearer secret. */
+    char     device[40];
 } culse_session_t;
 
 typedef enum {
@@ -89,6 +94,7 @@ typedef struct {
     bool                node_tokens_in_file;
 
     culse_session_t     sessions[CULSE_MAX_SESSIONS];
+    uint32_t            next_session_ref;
     culse_ratelimit_t   ratelimits[CULSE_MAX_RATELIMIT];
     /* Guesses left (x1000) for clients the full table cannot hold; see auth.c */
     int64_t             overflow_milli;
@@ -130,6 +136,8 @@ culse_err_t culse_auth_login(culse_auth_t *auth, const char *client_ip, const ch
  * or missing password, CULSE_ERR_LIMIT while the client is locked out.
  */
 culse_err_t culse_auth_verify_password(culse_auth_t *auth, const char *client_ip, const char *password);
+culse_session_t *culse_auth_session(culse_auth_t *auth, const char *sid);
+bool culse_auth_recent(const culse_session_t *session, uint64_t now_ms);
 bool culse_auth_verify_session(culse_auth_t *auth, const char *sid);
 void culse_auth_logout(culse_auth_t *auth, const char *sid);
 /* Revoke pending setup, open grants and sessions. NULL keeps no session. */

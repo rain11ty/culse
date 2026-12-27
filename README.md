@@ -10,7 +10,7 @@ An ultra-lightweight server monitoring probe written in **C11** for lean Linux V
 
 | Binary | Approx. Size (static musl) | Role |
 | --- | --- | --- |
-| `culse-hub` | ~2.9 MiB | `epoll` HTTP/WS server, embedded Preact UI, SQLite WAL, tiered history, optional local GeoIP, alerts, exchange rates and database downloads |
+| `culse-hub` | ~3.3–3.8 MiB (varies by embedded Agent builds) | `epoll` HTTP/WS server, embedded Preact UI, SQLite WAL, tiered history, optional local GeoIP, alerts, exchange rates and database downloads |
 | `culse-agent` | ~0.75 MiB | Linux metrics, background TCP and ICMP probes and outbound binary WebSocket reporting. No SQLite or JSON parser |
 
 ## Design Highlights
@@ -92,6 +92,12 @@ docker build -f packaging/Dockerfile.alpine-build \
 - The paired CI check consumes the two native artifacts from the same workflow run. It checks architectures and SHA-256 digests for the installer and both Agents, then exercises the install UI in both languages. The dashboard does not prefetch the binaries.
 - Test one disposable node first. Check the correct binary, redemption, first WSS report and node revocation. Keep admin routes behind SSH. Hiding a sign-in link does not restrict API access.
 
+### Upgrading installed Agents
+
+- Check **Nodes → Agent versions** for architecture, reported version and network probe capabilities. A difference can be a newer build or a custom version. The Hub does not connect to nodes or execute commands.
+- Upgrade the Hub first. For an active service managed by this installer, run the generated `--upgrade-agent` command manually **on the target machine**. It requires the same Hub, checks the installer and binary digests, and replaces only the executable. No registration code or long-lived token is passed. It keeps credentials, service definitions and configuration, and attempts to restore the old program on restart failure. Verify a fresh report before continuing with another machine.
+- Each `culse-hub-linux-{amd64,arm64}-paired` CI artifact contains a Hub for the selected architecture with both native Agents from the same run. Check the commit, `manifest.json` and `SHA256SUMS`. CI sets `VITE_ADMIN_LOOPBACK_ONLY=1` and leaves the public hostname unset. Keep the proxy allowlist and enter a trusted public Hub address before copying a command over an SSH tunnel. CI does not install the artifacts.
+
 ### Administrator two-factor authentication
 
 1. Keep your SSH tunnel. Sign in on loopback and open **Settings → Administrator → Two-factor authentication → Set up authenticator**. A trusted local HTTPS proxy is also supported. Node credential issuance, rotation and sign-in changes require one of these channels. Setup requires a Hub built with Mbed TLS.
@@ -100,6 +106,12 @@ docker build -f packaging/Dockerfile.alpine-build \
 4. Replacing codes or disabling two-factor authentication requires your password and a second factor. A replacement invalidates all old codes. Save the new codes immediately. If the response is lost, check the status before replacing them again. If the authenticator is lost, use one recovery code to sign in and another to disable and set up a replacement. Act before only one code remains.
 
 Protect `secrets.ini` with mode `0600` and a private directory. It contains recovery digests and a recoverable, unencrypted authenticator seed. It is separate from browser database downloads. Encrypt its private backup and keep it out of Git. Older versions cannot read protected credentials. Restore matching binaries, configuration, database and credentials on rollback. Older snapshots may reintroduce retired tokens and spent recovery codes. Review and rotate them after a restore.
+
+### Sessions and security history
+
+- Under administrator settings, inspect active sessions, revoke one or sign out all others. Sensitive actions require a secure channel and verification within five minutes. Once that window expires, re-enter the password and, when enrolled, a current authenticator code or unused recovery code. Ordinary activity does not extend this window. After interruptions, check the current state before trying again.
+- Covered actions include downloading backups, issuing or rotating credentials, suspending or archiving a node, expanding public visibility and changing notification destinations. The guest preview does not publish changes.
+- Security history shows at most 128 entries from the last 30 days. Failed checks are grouped by minute. Device labels and the 30-day login cookie are hints only. Clearing cookies or restarting the Hub can trigger recognition again. Optional notifications to existing channels are off by default and cover unrecognized sign-ins, recovery code use, credential changes and disabling two-factor authentication.
 
 ## Configuration & Operations
 
@@ -122,7 +134,9 @@ All other settings (site title, theme, globe default, nodes, sorting, billing, t
 
 ### Local extensions to v0.2.0
 
-Back up the database, configuration and separate secrets file before upgrading. This Hub upgrades SQLite to schema 9. Roll back the binary and the matching old database together. Existing thresholds, report switches and legacy single or disabled reminders are retained. Update the Hub first. Upgrade agents for ICMP and manual interface selection. Older agents still send metrics and run TCP probes. Forward the agent’s `X-Culse-Network: net-v1` WebSocket request header. The Hub confirms support through its extended probe configuration.
+Back up the database, configuration and separate secrets file before upgrading. This Hub upgrades SQLite to schema 10. Roll back the binary and the matching old database together. Existing thresholds, report switches and legacy single or disabled reminders are retained. Update the Hub first. Upgrade agents for ICMP and manual interface selection. Older agents still send metrics and run TCP probes. Forward the agent’s `X-Culse-Network: net-v1` WebSocket request header. The Hub confirms support through its extended probe configuration.
+
+Run `python3 scripts/check_backup.py EXPORTED.db` on a standalone export. It checks schema 9 or 10, integrity, foreign keys and node relationships in read-only mode and reports counts and a digest. Use a static copy without WAL, SHM or journal sidecars. Never delete sidecars from a running database. Rehearse a restore in isolation and keep the matching configuration and secrets separately. Rotate any credentials that could become valid again after rollback.
 
 Check these settings before upgrading.
 
@@ -140,6 +154,9 @@ Check these settings before upgrading.
 - **Recovery and history** After the offline grace period, the Hub tracks each channel separately. Only an HTTP 2xx response to an offline notice qualifies that destination for a recovery notice, sent after a valid metric follows the Agent hello. Confirmed outages survive a restart. In **Alerts**, admins can review up to 500 recent channel results from the last 30 days, including failures and HTTP codes. Sent means the channel accepted the request. A pending result interrupted by a restart is marked unknown. The history stores no tokens, addresses or message bodies and starts at upgrade.
 - **SSH-only administration** For a private admin interface set `VITE_ADMIN_LOOPBACK_ONLY=1` when building the UI. Sign-in and admin views then appear only at `localhost`, `127.0.0.1` or `[::1]`. Bind the Hub to loopback, allowlist only public routes in the reverse proxy and use local SSH forwarding to reach the Hub. The UI switch alone cannot protect the API.
 
+- **Nodes** Click CPU, RAM, quota utilization or online streak in the list to cycle through descending, ascending and default order. Missing measurements and unmetered plans stay behind valid values. Returning from a detail page restores filters and position. Administrators can hide addresses in the node list. Archiving revokes access, disconnects and hides the node, preserves history and excludes it from costs, notifications and reports. Restoring leaves it suspended and hidden. Issue new credentials to reconnect.
+- **Plans and renewals** Quotas support decimal GB/TB and binary GiB/TiB, preserving existing byte limits. An optional full-quota alert sends only the highest tier if both thresholds are crossed at once. The administrator's 30-day renewal list uses UTC+8, listed prices and billing cycles, excluding archived nodes and one-time purchases. Missing values are flagged. No payments are initiated.
+- **Capacity** Compatible Agents expose CPU steal, effective CPU quota below the reported core count and free disk MiB to administrators. Free blocks include reserved capacity, so applications may have less usable space. Forward the `X-Culse-CPU: steal-v1` WebSocket negotiation header. Older peers retain the original format.
 - **Resource alerts** Fresh databases use 80% CPU, RAM and disk thresholds sustained for 300 seconds, with both speed limits off. Override individual metrics and duration per node. Blank fields inherit global values. A zero threshold disables that metric. Both alert and recovery require sustained samples. Disconnects or extended gaps break the timer.
 - **Node events** Administrators can expand an event to see its reading, threshold, duration and rule source as they were at the time. Resource and network recoveries go only to unchanged destinations that acknowledged the alert. On restart, the Hub marks open observations as interrupted.
 - **Network quality and renewals** Network alerts start disabled. The suggested rule uses three consecutive failures or three consecutive results above 250 ms per node and carrier. Two normal results confirm recovery. A zero latency threshold checks failures only. New agents distinguish DNS lookup failures, missing permissions and unavailable probes. These conditions and offline nodes are excluded from loss calculations. New databases schedule renewal reminders at 09:00 UTC+8, 7, 3 and 1 days before expiry. Optionally include the expiry date and one additional 1–365 day offset. One-time contracts and undated nodes are skipped.
@@ -148,7 +165,7 @@ Check these settings before upgrading.
 - **Sampling and quota** Select the three-carrier latency heading for attempt, answer, failure and coverage counts. Loss divides failures by actual attempts. Coverage counts time buckets with observations. Billing resets at UTC midnight. The detail page estimates depletion only before reset using 3–7 consecutive complete, stable UTC days from the same cycle, billing rules and interface selection. Estimates refresh hourly and do not trigger notifications. They cannot anticipate provider corrections or future spikes.
 - **Availability and events** The first valid sample starts a run. Disconnection is confirmed after 30 seconds. Brief reconnects may merge. Missing metrics and Hub downtime leave unknown intervals. Availability over 24 hours, 7 or 30 days uses observed time only and flags coverage below 90%. Guests see aggregate buckets. Administrators can inspect presence, network, resource and renewal events over the last 30 days, five at a time. Notification delivery history remains separate. Availability is committed in the history batch with bounded buffering and retry backoff. Repeated boot identity changes are grouped per node for 60 seconds. Cleanup retains up to 1,024 closed events per node including at most 512 reboots. Open incidents are exempt.
 - **Daily traffic alert** checks each node’s combined upload and download once a minute. A total strictly above the limit triggers a daily notification per node and channel. The initial limit for new databases is 50 GiB. Set 1–1,000,000 GiB or 0 to disable. The day starts at midnight in the report time zone, independent of rate alerts, billing cycles and report schedules.
-- Optional daily, Monday and first-of-month traffic reports cover the previous local calendar period. The default send time is 09:00 UTC+8. The Hub can catch up later the same day. Reports flag known interface gaps and include all nodes, including hidden ones, and go to the existing Telegram and webhook channels. Use trusted recipients. Hourly interface deltas start at upgrade, are retained for 40 days and are independent of billing resets.
+- Optional daily, Monday and first-of-month traffic reports cover the previous local calendar period. The default send time is 09:00 UTC+8. The Hub can catch up later the same day. Reports flag known interface gaps and include all non-archived nodes, including hidden ones, and go to the existing Telegram and webhook channels. Use trusted recipients. Hourly interface deltas start at upgrade, are retained for 40 days and are independent of billing resets.
 - Daily traffic alerts and reports record pending work before dispatch and track HTTP 2xx receipts per channel. Transient errors retry. A crash between remote receipt and local acknowledgement can cause duplicates. Re-enter secrets when changing destinations. Saving an empty destination clears its secret. Webhooks and GeoIP downloads require public HTTPS.
 - Node details show live process counts and disk read/write rates where available. The Agent uses visible PIDs and whole leaf disks, which may include host devices in containers. Preserve the `X-Culse-Metrics: io-v1` WebSocket upgrade response header through proxies. Without it the Agent uses the original metrics layout.
 
@@ -171,6 +188,11 @@ Check these settings before upgrading.
 | China Three-Carrier (Zstatic CDN, Zhejiang) | `浙江移动` (CM) | `zj-cm-v4.ip.zstaticcdn.com` | `80` | `50s` |
 
 > Slightly staggering intervals (e.g. `46s` / `49s` / `50s`) avoids simultaneous probe bursts. Removing a target also clears its stored latency history; new targets never reuse an ID removed in the same save.
+
+5. Open the sample panel for on-demand P50 and P95, mean absolute differences between consecutive successful probes and the last loss time for windows up to 24 hours. Percentiles use nearest ranks over successful probes. The table includes the reply count and flags P95 when fewer than 20 replies make it equal to the maximum. Gaps, failures and interval changes interrupt comparisons. Detailed samples expire after about a day. Missing detail is never reconstructed from minute averages.
+6. Overlay two or three nodes using the same target and protocol for the intersection of their time windows. CSV includes numeric window bounds, carrier number, sent, answered, lost and mean milliseconds. Toggle the network chart title to inspect TCP and UDP connection counts. Older aggregates without counts remain blank. Follow alerts and node events to the corresponding time on the charts.
+
+If maintenance ends with stale data or a disconnect still in its grace period, the Hub waits for fresh evidence before summarizing active incidents. Recovery and new incidents remain distinct while an earlier delivery acknowledgement is outstanding.
 
 ### Local GeoIP (`.mmdb`)
 
@@ -200,6 +222,8 @@ make test-asan
 # 3. Build fully static stripped musl binaries (Hub + embedded UI + Agent) via Alpine 3.25 Docker
 make static-alpine
 ```
+
+Optionally run `make storage-baseline` for a synthetic day with three and ten nodes. This measures writes, queries and space in temporary databases. Production history pruning processes up to 512 rows per pass. SQLite can reuse the WAL, so a peak is not a daily growth rate.
 
 ## Releases & CI/CD
 

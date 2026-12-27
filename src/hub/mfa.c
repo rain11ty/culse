@@ -182,10 +182,10 @@ culse_err_t culse_mfa_enable(culse_auth_t *auth, const char *sid, const char *co
 
 static bool consume(culse_factor_t *factor, const char *code, int64_t sec) {
     if (!code || !*code) return false;
-    if (strlen(code) == 32) {
+    if (strlen(code) == CULSE_RECOVERY_HEX_LEN) {
         uint8_t raw[16], digest[32];
         size_t n = 0;
-        bool ok = culse_hex_decode(code, 32, raw, sizeof(raw), &n) == CULSE_OK && n == sizeof(raw);
+        bool ok = culse_hex_decode(code, CULSE_RECOVERY_HEX_LEN, raw, sizeof(raw), &n) == CULSE_OK && n == sizeof(raw);
         bool matched = false;
         if (ok) {
             culse_token_hash(raw, sizeof(raw), digest);

@@ -114,6 +114,18 @@ const node = (extra = {}) => ({
 });
 const dirty = (n, change) => !sameValues(snapshotOf({ ...fieldsOf(n), ...change }), snapshotOf(fieldsOf(n)));
 
+test("decimal TB and GB share one byte limit and do not silently change binary plans", () => {
+  const gb = node({ quota_decimal:true, cycle_quota_gb:1e12 / 2**30 });
+  assert.equal(quotaGib("1","TB") * 2**30, 1e12);
+  assert.equal(quotaGib("1000","GB") * 2**30, 1e12);
+  assert.equal(quotaGib("0.1","GB"), null);
+  assert.equal(fieldsOf(gb).quotaUnit, "TB");
+  assert.equal(fieldsOf(gb).quota, "1");
+  assert(!dirty(gb,{ quota:"1000", quotaUnit:"GB" }));
+  assert(dirty(gb,{ quotaUnit:"TiB" }));
+  assert(dirty(gb,{ fullAlert:true }));
+});
+
 test("the editor is clean as loaded and spelling the same value another way changes nothing", () => {
   const n = node();
   assert.equal(dirty(n, {}), false);

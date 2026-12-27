@@ -2,6 +2,7 @@
 #define CULSE_VERSION_H
 
 #define CULSE_VERSION          "0.2.0"
+#define CULSE_AGENT_RELEASE    CULSE_VERSION "+ext7"
 #define CULSE_USER_AGENT       "culse/" CULSE_VERSION
 #define CULSE_WIRE_VERSION     2U
 

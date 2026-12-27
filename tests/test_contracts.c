@@ -266,7 +266,7 @@ static void assert_strict_guest_projection(const char *transport, const char *js
         "online_sec", "offline_sec", "today_rx_bytes", "today_tx_bytes", "today_incomplete",
         "net_invalid", "group", "tags",
         "online", "metric_age_sec", "public_remark", "price", "currency", "bill_cycle", "expires_at",
-        "cycle_mode", "cycle_quota_gb", "reset_day", "cycle_used_bytes", "forecast_day", "forecast_days",
+        "cycle_mode", "cycle_quota_gb", "quota_decimal", "reset_day", "cycle_used_bytes", "forecast_day", "forecast_days",
         "cycle_rx_bytes", "cycle_tx_bytes",
         "total_rx_bytes", "total_tx_bytes", "os_family", "os_full", "arch", "virt",
         "cores", "cpu", "ram_pct", "ram_used_mb", "ram_total_mb",
@@ -748,6 +748,8 @@ static void run_contract_suite(void) {
         { "DELETE", "/api/admin/nodes/pub-1/enrollment", "{}" },
         { "GET",    "/api/admin/mfa",                NULL },
         { "POST",   "/api/admin/mfa",                "{}" },
+        { "GET",    "/api/admin/security",           NULL },
+        { "POST",   "/api/admin/security",           "{}" },
         { "POST",   "/api/admin/settings",            "{\"site_title\":\"hacked\"}" },
         { "POST",   "/api/admin/geoip/download",      "{\"url\":\"https://example.invalid/g.mmdb\"}" },
         { "POST",   "/api/admin/pings",               "{\"targets\":[]}" },
@@ -767,7 +769,7 @@ static void run_contract_suite(void) {
             assert(0);
         }
     }
-    fprintf(stderr, "PASS TEST-C-01: strict Guest JSON allowlist (HTTP + WS) & 401 on all 15 admin routes\n");
+    fprintf(stderr, "PASS TEST-C-01: strict Guest JSON allowlist (HTTP + WS) & 401 on protected admin routes\n");
 
     assert(http_call_ex(port, "GET", "/api/admin/alerts/history", sid, NULL, NULL,
                         resp, 262144U, &rlen, NULL, 0U) == 200);

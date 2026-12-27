@@ -87,22 +87,33 @@ void hub_note_recovery(culse_hub_t *hub, culse_node_live_t *lv, int64_t now) {
 
 /* Live nodes may move, be deleted or have their rules replaced while a
  * delivery is pending. Do not retain a pointer into the live array. */
-static void confirm_alarm(culse_node_live_t *lv, uint64_t alarm, int channel, bool accepted) {
+static void confirm_alarm(culse_hub_t *hub, culse_node_live_t *lv, uint64_t alarm, int channel, bool accepted) {
     if (!lv || !alarm) return;
     /* One maintenance summary may be the accepted alarm for several incidents. */
-    for (size_t i = 0; i < 8; ++i) {
-        culse_alarm_route_t *route = i < 5 ? &lv->resources[i].route : &lv->quality[i-5].route;
+    for (size_t i = 0; i < 8 + hub->recovery_count; ++i) {
+        culse_alarm_route_t *route;
+        if (i < 5) route = &lv->resources[i].route;
+        else if (i < 8) route = &lv->quality[i-5].route;
+        else route = &hub->recoveries[i-8].route;
         if (route->waiting != alarm) continue;
         if (channel < 0) route->waiting = 0;
         else route->accepted[channel] = accepted;
     }
 }
 
-void hub_clear_alarm_routes(culse_hub_t *hub, culse_node_live_t *lv) {
+void hub_forget_alarms(culse_hub_t *hub, const char *node) {
+    for (size_t i = hub->recovery_count; i-- > 0;) {
+        if (!strcmp(hub->recoveries[i].node, node))
+            hub->recoveries[i] = hub->recoveries[--hub->recovery_count];
+    }
     for (size_t i = 0; i < hub->event_count; ++i) {
         alert_delivery_t *job = &hub->events[i];
-        if (!strcmp(job->node_id, lv->node_id)) job->node_id[0] = 0;
+        if (!strcmp(job->node_id, node)) job->node_id[0] = 0;
     }
+}
+
+void hub_clear_alarm_routes(culse_hub_t *hub, culse_node_live_t *lv) {
+    hub_forget_alarms(hub, lv->node_id);
     for (int ch = 0; ch < 2; ++ch) {
         if (!lv->outages[ch].since && !lv->outages[ch].dirty) continue;
         memset(&lv->outages[ch], 0, sizeof(lv->outages[ch]));
@@ -134,7 +145,7 @@ static void settle(culse_hub_t *hub) {
                         job->report ? CULSE_EVENT_RETRYING : CULSE_EVENT_FAILED;
             finish(hub, job->ids[ch], state, code);
             if (job->alarm) {
-                confirm_alarm(lv, job->alarm, ch, result == CULSE_DELIVERY_OK);
+                confirm_alarm(hub, lv, job->alarm, ch, result == CULSE_DELIVERY_OK);
                 continue;
             }
             if (!lv || !lv->outages[ch].waiting) continue;
@@ -149,7 +160,7 @@ static void settle(culse_hub_t *hub) {
             }
         }
         if (!done) continue;
-        confirm_alarm(lv, job->alarm, -1, false);
+        confirm_alarm(hub, lv, job->alarm, -1, false);
         culse_receipt_release(job->receipt);
         *job = hub->events[--hub->event_count];
     }
@@ -217,6 +228,11 @@ static culse_alarm_route_t bind_alarm(culse_hub_t *hub, const culse_alert_cfg_t 
     return route;
 }
 
+void hub_record_unsent_network(culse_hub_t *hub, const char *node, const char *detail, int64_t duration) {
+    (void)record(hub, "network_high", node, detail, CULSE_EVENT_NONE, CULSE_EVENT_FAILED,
+                 duration > 0 ? duration : 0);
+}
+
 /* Share one worker receipt, with one bounded observer and timeline entry per node. */
 bool hub_notify_group(culse_hub_t *hub, culse_node_live_t **nodes, size_t count, unsigned k,
                       const char *detail, const char *message) {
@@ -275,17 +291,9 @@ bool hub_notify_summary(culse_hub_t *hub, culse_node_live_t *lv, bool offline, c
     return ok;
 }
 
-bool hub_notify_alarm(culse_hub_t *hub, culse_alarm_route_t *route, bool recovery,
-                      const culse_alert_cfg_t *cfg, const char *kind, const char *node,
-                      const char *detail, const char *message) {
-    if (!recovery) {
-        if (!culse_alert_cfg_has_channel(cfg)) return false;
-        if (!dispatch(hub, cfg, kind, node, detail, message, 0)) return false;
-        *route = bind_alarm(hub, cfg, node);
-        return true;
-    }
-    if (route->waiting) settle(hub);
-    if (route->waiting) return false; /* next fresh sample retries after acknowledgement */
+static bool deliver_recovery(culse_hub_t *hub, const culse_alert_cfg_t *cfg, const alarm_recovery_t *r) {
+    const culse_alarm_route_t *route = &r->route;
+    if (route->waiting) return false;
     culse_alert_cfg_t current = *cfg;
     for (int ch = 0; ch < 2; ++ch) {
         if (!enabled(cfg, ch)) continue;
@@ -295,10 +303,49 @@ bool hub_notify_alarm(culse_hub_t *hub, culse_alarm_route_t *route, bool recover
             exclude_channel(&current, ch);
     }
     bool ok = !culse_alert_cfg_has_channel(&current) ||
-              dispatch(hub, &current, kind, node, detail, message, 0);
+              dispatch(hub, &current, r->network ? "network_recovered" : "resource_recovered",
+                       r->node, r->detail, r->message, r->duration);
     culse_wipe(&current, sizeof(current));
-    if (ok) *route = (culse_alarm_route_t){0};
     return ok;
+}
+
+bool hub_notify_alarm(culse_hub_t *hub, culse_alarm_route_t *route, bool recovery,
+                      const culse_alert_cfg_t *cfg, const char *kind, const char *node,
+                      const char *detail, const char *message, int64_t duration) {
+    if (!recovery) {
+        if (!culse_alert_cfg_has_channel(cfg)) return false;
+        if (!dispatch(hub, cfg, kind, node, detail, message, 0)) return false;
+        *route = bind_alarm(hub, cfg, node);
+        return true;
+    }
+    if (route->waiting) settle(hub);
+    alarm_recovery_t r = { .route = *route, .network = !strcmp(kind, "network_recovered"),
+                           .duration = duration > 0 ? duration : 0 };
+    culse_strlcpy(r.node, sizeof(r.node), node);
+    culse_strlcpy(r.detail, sizeof(r.detail), detail);
+    culse_strlcpy(r.message, sizeof(r.message), message);
+    *route = (culse_alarm_route_t){0};
+    if (!deliver_recovery(hub, cfg, &r)) {
+        if (hub->recovery_count < CULSE_ALERT_QUEUE_CAP)
+            hub->recoveries[hub->recovery_count++] = r;
+        else {
+            (void)record(hub, kind, node, detail, CULSE_EVENT_NONE, CULSE_EVENT_FAILED, r.duration);
+            CULSE_LOGW("events", "deferred recovery queue full");
+        }
+    }
+    return true;
+}
+
+static void retry_recoveries(culse_hub_t *hub) {
+    if (!hub->recovery_count) return;
+    culse_alert_cfg_t cfg = hub_build_alert_cfg(hub);
+    for (size_t i = hub->recovery_count; i-- > 0;) {
+        alarm_recovery_t *r = &hub->recoveries[i];
+        const culse_node_cfg_t *node = hub_find_node_cfg(hub, r->node);
+        if (node && !hub_quiet(node) && !deliver_recovery(hub, &cfg, r)) continue;
+        *r = hub->recoveries[--hub->recovery_count];
+    }
+    culse_wipe(&cfg, sizeof(cfg));
 }
 
 /* Channel 2 reserves the timeline entry. Each real channel gets one bounded
@@ -418,6 +465,7 @@ static bool send_recovery(culse_hub_t *hub, culse_node_live_t *lv, int ch) {
 
 void hub_poll_events(culse_hub_t *hub) {
     settle(hub);
+    retry_recoveries(hub);
     if (!hub->outage_work) return;
     hub->outage_work = false;
     for (size_t i = 0; i < hub->live_count; i++) {

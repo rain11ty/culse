@@ -22,6 +22,7 @@ Usage: $0 [--role agent|hub] [--init auto|systemd|openrc]
   --token-stdin           Read a token from standard input (when using a script file)
   --enroll-stdin          Redeem a single-use grant with the bundled, pinned Agent
   --enroll-prompt         Prompt for a single-use grant without terminal echo
+  --upgrade-agent         Only replace the existing active binary, retain credentials and service
   --listen ADDR:PORT      New hub address, default 127.0.0.1:28080, IPv6 example [::1]:28080
   --binary PATH           Trusted local executable instead of an upstream download
   --version TAG           Exact upstream release, default v0.2.0
@@ -36,7 +37,7 @@ while [ "$#" -gt 0 ]; do
     case "$1" in
         --help|-h) usage; exit 0 ;;
         --enroll-prompt) token_mode --enroll-stdin; JOIN_PROMPT=1; shift; continue ;;
-        --token-stdin|--token-prompt|--enroll-stdin) token_mode "$1"; shift; continue ;;
+        --token-stdin|--token-prompt|--enroll-stdin|--upgrade-agent) token_mode "$1"; shift; continue ;;
         --role|--init|--hub|--listen|--binary|--version|--sha256|--token|--token-file)
             [ "$#" -ge 2 ] || die "Missing option value" ;;
         *) die "Unknown option. Run with --help." ;;
@@ -109,7 +110,7 @@ fi
 case "$(uname -m)" in x86_64|amd64) ARCH=amd64 ;; aarch64|arm64) ARCH=arm64 ;; *) die "Unsupported architecture" ;; esac
 
 BIN_NAME=culse-$ROLE
-if [ "$TOKEN_MODE" = --enroll-stdin ]; then
+if [ "$TOKEN_MODE" = --enroll-stdin ] || [ "$TOKEN_MODE" = --upgrade-agent ]; then
     [ -z "$BINARY_SRC$EXPECTED" ] && [ "$VERSION" = v0.2.0 ] || die "Cannot override the bundled Agent"
     case "$HUB_URL" in wss://?*/ws/agent) ;; *) die "Enrollment requires a secure Hub address" ;; esac
     authority=${HUB_URL#wss://}
@@ -183,6 +184,8 @@ if [ "$TOKEN_MODE" = --enroll-stdin ]; then
     case "$JOIN_CODE" in culse_join_*) ;; *) die "Invalid enrollment code" ;; esac
     case "${JOIN_CODE#culse_join_}" in *[!0-9a-f]*) die "Invalid enrollment code" ;; esac
     [ "${#JOIN_CODE}" -eq 75 ] || die "Invalid enrollment code length"
+fi
+if [ "$TOKEN_MODE" = --enroll-stdin ] || [ "$TOKEN_MODE" = --upgrade-agent ]; then
     # Never follow redirects. The downloaded file must also match the digest
     # built into this exact installer, even if a public asset cache is stale.
     status=$(curl -q --proto '=https' --tlsv1.2 --compressed -sS --connect-timeout 10 \
@@ -212,7 +215,7 @@ fi
 chmod 0700 "$WORK/bin"
 "$WORK/bin" --version 2>&1 | grep -q "^$BIN_NAME " || die "Binary does not match --role"
 
-if [ "$ROLE" = agent ] && [ "$TOKEN_MODE" != --enroll-stdin ]; then
+if [ "$ROLE" = agent ] && [ "$TOKEN_MODE" != --enroll-stdin ] && [ "$TOKEN_MODE" != --upgrade-agent ]; then
     case "$TOKEN_MODE" in
         --token-file)
             [ -f "$TOKEN_FILE" ] && [ ! -L "$TOKEN_FILE" ] || die "Invalid token file"
@@ -267,6 +270,31 @@ fi
 if [ "$ROLE" = agent ]; then ACCOUNT=culse-agent; else ACCOUNT=culse; fi
 ETC=/etc/$ACCOUNT
 [ ! -L "$ETC" ] && [ ! -L "$INSTALL_DIR" ] || die "Refusing a symlinked directory"
+if [ "$TOKEN_MODE" = --upgrade-agent ]; then
+    # Manual, binary-only update. Never source the environment or read the token.
+    [ "$WAS_ACTIVE" = 1 ] && [ -f "$SERVICE" ] && [ -x "$TARGET_BIN" ] || die "Expected an active packaged Agent"
+    safe_file "$ETC/agent.env"
+    safe_file "$ETC/agent.token"
+    [ -s "$ETC/agent.token" ] && [ -f "$ETC/agent.env" ] || die "Missing Agent configuration"
+    [ "$(stat -c %u "$ETC/agent.env")" = 0 ] && [ "$(stat -c %u "$SERVICE")" = 0 ] ||
+        die "Expected root-owned Agent configuration"
+    [ "$(id -u "$ACCOUNT")" -gt 0 ] || die "Missing unprivileged Agent account"
+    # A configured endpoint may differ from the web origin. Refuse implicit migration.
+    printf 'CULSE_HUB=%s\n' "$HUB_URL" > "$WORK/expected"
+    cmp -s "$WORK/expected" "$ETC/agent.env" || die "Different Hub or custom environment; upgrade manually"
+    if cmp -s "$WORK/bin" "$TARGET_BIN"; then echo "Agent already up to date."; exit 0; fi
+    publish bin "$TARGET_BIN" root:root 0755
+    ACTIVATING=1
+    if [ "$INIT_SYS" = systemd ]; then
+        systemctl restart "$BIN_NAME"
+        systemctl is-active --quiet "$BIN_NAME"
+    else
+        rc-service "$BIN_NAME" restart
+        rc-service "$BIN_NAME" status
+    fi
+    echo "Agent updated. Verify the next report in the Hub."
+    exit 0
+fi
 if ! id "$ACCOUNT" >/dev/null 2>&1; then
     if command -v useradd >/dev/null 2>&1; then
         useradd --system --user-group --no-create-home --shell /sbin/nologin "$ACCOUNT"
