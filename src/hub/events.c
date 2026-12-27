@@ -85,14 +85,26 @@ void hub_note_recovery(culse_hub_t *hub, culse_node_live_t *lv, int64_t now) {
     }
 }
 
+/* Live nodes may move, be deleted or have their rules replaced while a
+ * delivery is pending. Do not retain a pointer into the live array. */
+static culse_alarm_route_t *find_alarm(culse_node_live_t *lv, uint64_t alarm) {
+    if (!lv || !alarm) return NULL;
+    for (size_t i = 0; i < sizeof(lv->resources)/sizeof(lv->resources[0]); i++)
+        if (lv->resources[i].route.waiting == alarm) return &lv->resources[i].route;
+    for (size_t i = 0; i < sizeof(lv->quality)/sizeof(lv->quality[0]); i++)
+        if (lv->quality[i].route.waiting == alarm) return &lv->quality[i].route;
+    return NULL;
+}
+
 static void settle(culse_hub_t *hub) {
     for (size_t i = hub->event_count; i-- > 0;) {
         alert_delivery_t *job = &hub->events[i];
         /* Read the aggregate first so a concurrent completion cannot retire a
          * job before its last per-channel result has been collected. */
         bool done = culse_receipt_status(job->receipt) != CULSE_DELIVERY_WAITING;
-        culse_node_live_t *lv = job->offline_node[0] ?
-            culse_hub_find_live(hub, job->offline_node, false) : NULL;
+        culse_node_live_t *lv = job->node_id[0] ?
+            culse_hub_find_live(hub, job->node_id, false) : NULL;
+        culse_alarm_route_t *route = find_alarm(lv, job->alarm);
         for (int ch = 0; ch < 2; ch++) {
             if (job->settled[ch]) continue;
             int code = 0;
@@ -103,6 +115,10 @@ static void settle(culse_hub_t *hub) {
                         result == CULSE_DELIVERY_REJECTED ? CULSE_EVENT_REJECTED :
                         job->report ? CULSE_EVENT_RETRYING : CULSE_EVENT_FAILED;
             finish(hub, job->ids[ch], state, code);
+            if (job->alarm) {
+                if (route) route->accepted[ch] = result == CULSE_DELIVERY_OK;
+                continue;
+            }
             if (!lv || !lv->outages[ch].waiting) continue;
             culse_outage_t *o = &lv->outages[ch];
             if (result == CULSE_DELIVERY_OK) {
@@ -115,6 +131,7 @@ static void settle(culse_hub_t *hub) {
             }
         }
         if (!done) continue;
+        if (route) route->waiting = 0;
         culse_receipt_release(job->receipt);
         *job = hub->events[--hub->event_count];
     }
@@ -130,7 +147,7 @@ static bool observe(culse_hub_t *hub, const culse_alert_cfg_t *cfg, const char *
     }
     alert_delivery_t *job = &hub->events[hub->event_count++];
     *job = (alert_delivery_t){ .receipt = receipt, .report = report };
-    if (!strcmp(kind, "node_offline")) culse_strlcpy(job->offline_node, sizeof(job->offline_node), node);
+    if (!strcmp(kind, "node_offline")) culse_strlcpy(job->node_id, sizeof(job->node_id), node);
     for (int ch = 0; ch < 2; ch++) {
         if (enabled(cfg, ch))
             job->ids[ch] = record(hub, kind, node, detail, ch, CULSE_EVENT_QUEUED, duration);
@@ -170,6 +187,93 @@ static bool dispatch(culse_hub_t *hub, const culse_alert_cfg_t *cfg, const char 
 bool hub_notify(culse_hub_t *hub, const culse_alert_cfg_t *cfg, const char *kind,
                 const char *node, const char *detail, const char *message) {
     return dispatch(hub, cfg, kind, node, detail, message, 0);
+}
+
+bool hub_notify_alarm(culse_hub_t *hub, culse_alarm_route_t *route, bool recovery,
+                      const culse_alert_cfg_t *cfg, const char *kind, const char *node,
+                      const char *detail, const char *message) {
+    if (!recovery) {
+        if (!culse_alert_cfg_has_channel(cfg)) return false;
+        if (!dispatch(hub, cfg, kind, node, detail, message, 0)) return false;
+        /* Dispatch reserved the final slot on this single-threaded event loop. */
+        alert_delivery_t *job = &hub->events[hub->event_count - 1];
+        job->alarm = ++hub->next_alarm;
+        culse_strlcpy(job->node_id, sizeof(job->node_id), node);
+        *route = (culse_alarm_route_t){ .waiting = job->alarm };
+        for (int ch = 0; ch < 2; ++ch)
+            if (enabled(cfg, ch)) destination(cfg, ch, route->target[ch]);
+        return true;
+    }
+    if (route->waiting) settle(hub);
+    if (route->waiting) return false; /* next fresh sample retries after acknowledgement */
+    culse_alert_cfg_t current = *cfg;
+    for (int ch = 0; ch < 2; ++ch) {
+        if (!enabled(cfg, ch)) continue;
+        uint8_t tag[CULSE_HASH_BYTES];
+        destination(cfg, ch, tag);
+        if (!route->accepted[ch] || !culse_consttime_eq32(route->target[ch], tag))
+            exclude_channel(&current, ch);
+    }
+    bool ok = !culse_alert_cfg_has_channel(&current) ||
+              dispatch(hub, &current, kind, node, detail, message, 0);
+    culse_wipe(&current, sizeof(current));
+    if (ok) *route = (culse_alarm_route_t){0};
+    return ok;
+}
+
+/* Channel 2 reserves the timeline entry. Each real channel gets one bounded
+ * worker job (including its existing retries), even across hub restarts. */
+bool hub_notify_renewal(culse_hub_t *hub, const culse_node_cfg_t *n, unsigned days, const char *message) {
+    culse_node_live_t *lv = culse_hub_find_live(hub, n->id, true);
+    if (!lv) return false;
+    char key[32];
+    (void)snprintf(key, sizeof(key), "%s/%u", n->expires_at, days);
+    if (!strcmp(lv->expiry_alerted_date, key)) return false;
+    int recorded = 0;
+    if (hub->storage && !culse_storage_renewal(hub->storage, n->id, n->expires_at,
+                                               days, 2, &recorded, false)) return false;
+    bool first = !recorded;
+    if (hub->storage && first) {
+        recorded = 1;
+        if (!culse_storage_renewal(hub->storage, n->id, n->expires_at, days, 2, &recorded, true))
+            return false;
+        char reason[16];
+        (void)snprintf(reason, sizeof(reason), "%u", days);
+        (void)culse_storage_incident(hub->storage, n->id, culse_now_utc_sec(), "renewal",
+                                     n->expires_at, reason, 3);
+    }
+    culse_alert_cfg_t cfg = hub_build_alert_cfg(hub);
+    bool pending = false;
+    if (!culse_alert_cfg_has_channel(&cfg) && first)
+        (void)record(hub, "node_expiry", n->id, "", CULSE_EVENT_NONE, CULSE_EVENT_UNCONFIGURED, 0);
+    for (int ch = 0; ch < 2; ++ch) {
+        if (!enabled(&cfg, ch)) continue;
+        int state = 0;
+        if (hub->storage) {
+            if (!culse_storage_renewal(hub->storage, n->id, n->expires_at, days, ch, &state, false)) {
+                pending = true;
+                continue;
+            }
+            if (state) continue;
+            state = 1;
+            if (!culse_storage_renewal(hub->storage, n->id, n->expires_at, days, ch, &state, true)) {
+                pending = true;
+                continue;
+            }
+        }
+        culse_alert_cfg_t single = cfg;
+        exclude_channel(&single, 1-ch);
+        if (!dispatch(hub, &single, "node_expiry", n->id, "", message, 0)) {
+            pending = true;
+            state = 0;
+            if (hub->storage)
+                (void)culse_storage_renewal(hub->storage, n->id, n->expires_at, days, ch, &state, true);
+        }
+        culse_wipe(&single, sizeof(single));
+    }
+    culse_wipe(&cfg, sizeof(cfg));
+    if (!pending) culse_strlcpy(lv->expiry_alerted_date, sizeof(lv->expiry_alerted_date), key);
+    return first && !pending;
 }
 
 bool hub_notify_offline(culse_hub_t *hub, culse_node_live_t *lv, uint64_t now_ms, int64_t now) {

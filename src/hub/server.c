@@ -41,6 +41,8 @@ static void node_set_presence(culse_node_live_t *lv, culse_node_presence_t next,
     if (lv == NULL) return;
     lv->presence = next;
     if (next != CULSE_NODE_ONLINE) {
+        for (unsigned k = 0; k < 3; ++k)
+            lv->quality[k].lost = lv->quality[k].slow = lv->quality[k].good = 0;
         for (size_t i = 0; i < sizeof(lv->resources) / sizeof(lv->resources[0]); i++)
             lv->resources[i].pending = false;
     }
@@ -125,7 +127,6 @@ static void upsert_live_ping_sample(culse_node_live_t *lv, const culse_ping_samp
 static void record_live_ping_hist(culse_node_live_t *lv, uint16_t target_id,
                                   int64_t ts, uint32_t rtt_us, uint8_t ok) {
     if (lv == NULL || target_id == 0U) return;
-    int64_t ts_min = (ts / 60LL) * 60LL;
     int32_t val = ping_rtt_ms_val(rtt_us, ok);
 
     culse_ping_hist_t *h = NULL;
@@ -142,32 +143,25 @@ static void record_live_ping_hist(culse_node_live_t *lv, uint16_t target_id,
         h->target_id = target_id;
     }
 
-    if (h->len == 0U) {
-        h->head = 0U;
-        h->len = 1U;
-        h->last_ts_min = ts_min;
-        h->rtt_ms[0] = val;
-    } else if (ts_min == h->last_ts_min) {
-        uint8_t last_idx = (uint8_t)((h->head + h->len - 1U) % CULSE_PING_HIST_CAP);
-        h->rtt_ms[last_idx] = val;
-    } else if (ts_min > h->last_ts_min) {
-        if (h->len < CULSE_PING_HIST_CAP) {
-            uint8_t idx = (uint8_t)((h->head + h->len) % CULSE_PING_HIST_CAP);
-            h->rtt_ms[idx] = val;
-            h->len++;
-        } else {
-            h->rtt_ms[h->head] = val;
-            h->head = (uint8_t)((h->head + 1U) % CULSE_PING_HIST_CAP);
-        }
-        h->last_ts_min = ts_min;
+    if (h->len && ts < h->last_sample) return;
+    if (h->len && ts == h->last_sample) {
+        /* All supported intervals exceed one second. Do not count a repeat. */
+        uint8_t idx = (uint8_t)((h->head + h->len - 1U) % CULSE_PING_HIST_CAP);
+        if (h->rtt_ms[idx] >= 0) h->rtt_ms[idx] = val;
+        return;
     }
+    uint8_t at = (uint8_t)((h->head + h->len) % CULSE_PING_HIST_CAP);
+    h->rtt_ms[at] = val;
+    if (h->len < CULSE_PING_HIST_CAP) h->len++;
+    else h->head = (uint8_t)((h->head + 1U) % CULSE_PING_HIST_CAP);
+    h->last_sample = ts;
 }
 
 static void on_seed_ping_row(const char *node_id, uint16_t target_id,
-                             int64_t ts_min, uint32_t rtt_us, uint8_t ok, void *ud) {
+                             int64_t ts_min, uint32_t rtt_us, uint8_t ok, bool lost, void *ud) {
     (void)node_id;
     culse_node_live_t *lv = (culse_node_live_t *)ud;
-    record_live_ping_hist(lv, target_id, ts_min, rtt_us, ok);
+    record_live_ping_hist(lv, target_id, ts_min, rtt_us, ok && !lost);
     culse_ping_sample_t sample = {
         .target_id = target_id,
         .rtt_us = ok ? rtt_us : 0U,
@@ -178,9 +172,10 @@ static void on_seed_ping_row(const char *node_id, uint16_t target_id,
 
 static void seed_live_ping_hist(culse_hub_t *hub, culse_node_live_t *lv) {
     if (hub == NULL || hub->storage == NULL || lv == NULL) return;
-    for (size_t i = 0; i < hub->cfg.ping_count && i < CULSE_MAX_PING_TARGETS; i++) {
+    const culse_node_cfg_t *n = hub_find_node_cfg(hub, lv->node_id);
+    for (size_t i = 0; i < hub->cfg.ping_count; i++) {
         const culse_ping_cfg_t *pc = &hub->cfg.pings[i];
-        if (pc->id == 0U) continue;
+        if (!pc->enabled || !culse_ping_assigned(n, pc)) continue;
         (void)culse_storage_load_recent_pings(hub->storage, lv->node_id, pc->id,
                                               CULSE_PING_HIST_CAP,
                                               on_seed_ping_row, lv);
@@ -210,6 +205,7 @@ culse_node_live_t *culse_hub_find_live(culse_hub_t *hub, const char *node_id, bo
     }
     hub->live_count++;
     if (hub->storage != NULL) seed_live_ping_hist(hub, lv);
+    hub_today(hub, lv, culse_now_utc_sec(), NULL, false);
     for (size_t i = 0; i < hub->cfg.node_count; i++) {
         if (strcmp(hub->cfg.nodes[i].id, node_id) == 0) {
             hub->cfg_live_idx[i] = (int16_t)idx;
@@ -379,44 +375,77 @@ static void hist_cache_drop(culse_hub_t *hub, const char *node_id) {
         hist_cache_t *e = &hub->hist_cache[i];
         if (e->json == NULL || (node_id != NULL && strcmp(e->node_id, node_id) != 0)) continue;
         free(e->json);
+        free(e->patch);
         memset(e, 0, sizeof(*e));
     }
 }
 
-const char *hub_hist_cache_get(culse_hub_t *hub, const char *node_id, const char *range, uint64_t now_ms) {
+const char *hub_history_payload(const hist_cache_t *e, const char *since) {
+    if (since && *since) {
+        if (!strcmp(since, e->revision)) return "{\"unchanged\":true}";
+        if (e->patch && !strcmp(since, e->previous)) return e->patch;
+    }
+    return e->json;
+}
+
+const hist_cache_t *hub_hist_cache_get(culse_hub_t *hub, const char *node_id, const char *range, bool private_probes, uint64_t now_ms) {
     for (size_t i = 0; i < CULSE_HIST_CACHE_SLOTS; i++) {
         const hist_cache_t *e = &hub->hist_cache[i];
         if (e->json != NULL && now_ms < e->expires_ms &&
+            e->private_probes == private_probes &&
             strcmp(e->node_id, node_id) == 0 && strcmp(e->range, range) == 0) {
-            return e->json;
+            return e;
         }
     }
     return NULL;
 }
 
 /* Takes ownership of json. Short ranges change quickly; a year changes little in half an hour */
-void hub_hist_cache_put(culse_hub_t *hub, const char *node_id, const char *range, char *json, uint64_t now_ms) {
+hist_cache_t *hub_hist_cache_put(culse_hub_t *hub, const char *node_id, const char *range, bool private_probes, char *json, uint64_t now_ms) {
     uint64_t ttl_ms = 30000ULL;
-    if (strcmp(range, "7d") == 0 || strcmp(range, "30d") == 0) ttl_ms = 300000ULL;
-    else if (strcmp(range, "1y") == 0) ttl_ms = 1800000ULL;
+    const char *window = *range == 'm' || *range == 'p' ? range+1 : range;
+    if (!strcmp(window, "7d") || !strcmp(window, "30d")) ttl_ms = 300000ULL;
+    else if (!strcmp(window, "1y")) ttl_ms = 1800000ULL;
     hist_cache_t *slot = &hub->hist_cache[0];
+    bool match = false;
     for (size_t i = 0; i < CULSE_HIST_CACHE_SLOTS; i++) {
         hist_cache_t *e = &hub->hist_cache[i];
-        bool same = e->json != NULL && strcmp(e->node_id, node_id) == 0 && strcmp(e->range, range) == 0;
-        if (same || e->json == NULL || now_ms >= e->expires_ms) { slot = e; break; }
-        if (e->expires_ms < slot->expires_ms) slot = e; /* else the one closest to expiring */
+        if (e->json && e->private_probes == private_probes &&
+            !strcmp(e->node_id, node_id) && !strcmp(e->range, range)) {
+            slot = e;
+            match = true;
+            break;
+        }
+        /* Do not stop at the first expired slot: it can precede our baseline. */
+        if (e->expires_ms < slot->expires_ms) slot = e;
+    }
+    hist_cache_t next = {0};
+    uint8_t nonce[8];
+    /* No cursor on the legacy API, which may carry private probes. */
+    if ((*range == 'm' || *range == 'p' || *range == 'u') &&
+        culse_random_bytes(nonce, sizeof(nonce)) == CULSE_OK &&
+        culse_hex_encode(nonce, sizeof(nonce), next.revision, sizeof(next.revision)) == CULSE_OK &&
+        match && slot->revision[0]) {
+        char *patch = hub_history_delta(slot->json, json);
+        if (patch && strlen(patch) < strlen(json) && strlen(patch) <= 16384U) {
+            next.patch = patch;
+            memcpy(next.previous, slot->revision, sizeof(next.previous));
+        } else free(patch);
     }
     free(slot->json);
-    memset(slot, 0, sizeof(*slot));
+    free(slot->patch);
+    *slot = next;
     culse_strlcpy(slot->node_id, sizeof(slot->node_id), node_id);
     culse_strlcpy(slot->range, sizeof(slot->range), range);
+    slot->private_probes = private_probes;
     slot->expires_ms = now_ms + ttl_ms;
     slot->json = json;
+    return slot;
 }
 
-bool hub_store_pings(culse_hub_t *hub) {
+bool hub_store_pings(culse_hub_t *hub, const culse_config_t *next) {
     if (hub->storage == NULL) return true;
-    bool ok = culse_storage_pings_save(hub->storage, &hub->cfg) == CULSE_OK;
+    bool ok = culse_storage_pings_save(hub->storage, next) == CULSE_OK;
     if (ok) {
         hub_refresh_sqlite_bytes(hub);
         hist_cache_drop(hub, NULL); /* a removed target's history is gone */
@@ -536,6 +565,7 @@ static void agent_conn_gone(culse_hub_t *hub, hub_conn_t *c) {
     culse_node_live_t *lv = culse_hub_find_live(hub, c->node_id, false);
     if (lv != NULL) {
         node_set_presence(lv, CULSE_NODE_OFFLINE_GRACE, culse_now_mono_ms());
+        hub_observe(hub, lv, culse_now_utc_sec(), culse_now_mono_ms(), NULL, true, true);
         store_last_seen(hub, lv);
         CULSE_LOGI("hub", "agent disconnected: node=%s", c->node_id);
     }
@@ -711,14 +741,19 @@ void hub_send_json(culse_hub_t *hub, hub_conn_t *c, int status, const char *st_t
                   (const uint8_t *)json, strlen(json));
 }
 
-static void build_ping_config_msg(const culse_hub_t *hub, culse_msg_ping_config_t *out) {
+static void build_ping_config_msg(culse_hub_t *hub, const hub_conn_t *c, culse_msg_ping_config_t *out) {
     memset(out, 0, sizeof(*out));
+    const culse_node_cfg_t *node = hub_find_node_cfg(hub, c->node_id);
+    if (!node) return;
+    out->net_v1 = c->net_v1;
+    if (out->net_v1) culse_strlcpy(out->interfaces, sizeof(out->interfaces), node->interfaces);
     for (size_t i = 0; i < hub->cfg.ping_count && out->count < CULSE_MAX_PING_TARGETS; i++) {
         const culse_ping_cfg_t *p = &hub->cfg.pings[i];
-        if (!p->enabled || p->host[0] == '\0' || p->port == 0U) continue;
+        if (!p->enabled || !p->host[0] || !culse_ping_assigned(node, p) ||
+            (p->icmp ? !out->net_v1 : p->port == 0)) continue;
         culse_ping_target_wire_t *dst = &out->items[out->count++];
         dst->target_id = p->id;
-        dst->port = p->port;
+        dst->port = p->icmp ? 0 : p->port;
         dst->interval_sec = p->interval_sec ? p->interval_sec : 30U;
         culse_strlcpy(dst->host, sizeof(dst->host), p->host);
     }
@@ -726,7 +761,7 @@ static void build_ping_config_msg(const culse_hub_t *hub, culse_msg_ping_config_
 
 static void push_ping_config_to_agent(culse_hub_t *hub, hub_conn_t *c) {
     culse_msg_ping_config_t pcfg;
-    build_ping_config_msg(hub, &pcfg);
+    build_ping_config_msg(hub, c, &pcfg);
     uint8_t wbuf[1536];
     size_t wlen = 0;
     if (culse_wire_encode_ping_config(++hub->wire_seq, &pcfg, wbuf, sizeof(wbuf), &wlen) == CULSE_OK) {
@@ -737,12 +772,16 @@ static void push_ping_config_to_agent(culse_hub_t *hub, hub_conn_t *c) {
     }
 }
 
-void hub_push_ping_config_all(culse_hub_t *hub) {
+void hub_push_ping_config_node(culse_hub_t *hub, const char *node_id) {
     for (size_t i = 0; i < CULSE_MAX_CONNS; i++) {
-        if (hub->conns[i].state == CONN_ST_WS_AGENT) {
-            push_ping_config_to_agent(hub, &hub->conns[i]);
-        }
+        hub_conn_t *c = &hub->conns[i];
+        if (c->state == CONN_ST_WS_AGENT && (!node_id || !strcmp(node_id, c->node_id)))
+            push_ping_config_to_agent(hub, c);
     }
+}
+
+void hub_push_ping_config_all(culse_hub_t *hub) {
+    hub_push_ping_config_node(hub, NULL);
 }
 
 typedef struct {
@@ -827,22 +866,24 @@ static bool load_node_tokens(culse_hub_t *hub) {
     return true;
 }
 
-static bool ping_target_known(const culse_hub_t *hub, uint16_t target_id) {
-    for (size_t i = 0; i < hub->cfg.ping_count; i++) {
-        if (hub->cfg.pings[i].id == target_id) return true;
+const culse_ping_cfg_t *hub_assigned_ping(culse_hub_t *hub, const char *id, uint16_t target_id) {
+    for (size_t i = 0; i < hub->cfg.ping_count; ++i) {
+        const culse_ping_cfg_t *p = &hub->cfg.pings[i];
+        if (p->id == target_id && p->enabled &&
+            culse_ping_assigned(hub_find_node_cfg(hub, id), p)) return p;
     }
-    return false;
+    return NULL;
 }
 
-static void prune_live_pings(const culse_hub_t *hub, culse_node_live_t *lv) {
+static void prune_live_pings(culse_hub_t *hub, culse_node_live_t *lv) {
     uint8_t keep = 0U;
     for (uint8_t i = 0; i < lv->ping_count && i < CULSE_MAX_PING_TARGETS; i++) {
-        if (ping_target_known(hub, lv->pings[i].target_id)) lv->pings[keep++] = lv->pings[i];
+        if (hub_assigned_ping(hub, lv->node_id, lv->pings[i].target_id)) lv->pings[keep++] = lv->pings[i];
     }
     lv->ping_count = keep;
     uint8_t hkeep = 0U;
     for (uint8_t i = 0; i < lv->ping_hist_count && i < CULSE_MAX_PING_TARGETS; i++) {
-        if (ping_target_known(hub, lv->ping_hist[i].target_id)) {
+        if (hub_assigned_ping(hub, lv->node_id, lv->ping_hist[i].target_id)) {
             lv->ping_hist[hkeep++] = lv->ping_hist[i];
         }
     }
@@ -851,9 +892,11 @@ static void prune_live_pings(const culse_hub_t *hub, culse_node_live_t *lv) {
 
 /* Samples waiting for the next batch and live node state must drop any target that is gone */
 void hub_forget_unknown_ping_samples(culse_hub_t *hub) {
+    hub_refresh_quality(hub, false);
+    hist_cache_drop(hub, NULL);
     size_t keep = 0;
     for (size_t i = 0; i < hub->flush_ping_cnt; i++) {
-        if (ping_target_known(hub, hub->flush_pings[i].target_id)) hub->flush_pings[keep++] = hub->flush_pings[i];
+        if (hub_assigned_ping(hub, hub->flush_pings[i].node_id, hub->flush_pings[i].target_id)) hub->flush_pings[keep++] = hub->flush_pings[i];
     }
     hub->flush_ping_cnt = keep;
     for (size_t i = 0; i < hub->live_count; i++) {
@@ -870,7 +913,7 @@ void hub_forget_node(culse_hub_t *hub, const char *node_id) {
     hist_cache_drop(hub, node_id);
     hub_drop_deliveries(hub, node_id);
     for (size_t i = 0; i < hub->event_count; ++i) {
-        if (!strcmp(hub->events[i].offline_node, node_id)) hub->events[i].offline_node[0] = '\0';
+        if (!strcmp(hub->events[i].node_id, node_id)) hub->events[i].node_id[0] = '\0';
     }
     for (size_t i = 0; i < hub->live_count; i++) {
         if (strcmp(hub->live[i].node_id, node_id) != 0) continue;
@@ -946,7 +989,7 @@ bool hub_coalesce_metric_sample(culse_hub_t *hub, const char *node_id, int64_t n
     for (size_t i = 0; i < hub->flush_acc_cnt; i++) {
         metric_acc_t *a = &hub->flush_acc[i];
         if (a->ts_min == ts_min && strcmp(a->node_id, node_id) == 0) {
-            if (a->samples == UINT32_MAX) return retain_hourly(hub, node_id, ts_min, rx_delta, tx_delta);
+            if (a->samples == UINT32_MAX) return m->net_invalid || retain_hourly(hub, node_id, ts_min, rx_delta, tx_delta);
             a->samples++;
             a->cpu_sum   += m->cpu_permille;
             a->mem_sum   += mem_pct;
@@ -954,10 +997,13 @@ bool hub_coalesce_metric_sample(culse_hub_t *hub, const char *node_id, int64_t n
             a->swap_sum  += swap_pct;
             a->load1_sum += m->load1_x100;
             /* Rates are raw 64-bit values from the agent: a sum must not wrap into a small mean */
-            a->rx_sum     = sat_add_u64(a->rx_sum, m->net_rx_bps);
-            a->tx_sum     = sat_add_u64(a->tx_sum, m->net_tx_bps);
-            a->rx_delta   = sat_add_u64(a->rx_delta, rx_delta);
-            a->tx_delta   = sat_add_u64(a->tx_delta, tx_delta);
+            if (m->net_invalid) ++a->net_missing;
+            else {
+                a->rx_sum   = sat_add_u64(a->rx_sum, m->net_rx_bps);
+                a->tx_sum   = sat_add_u64(a->tx_sum, m->net_tx_bps);
+                a->rx_delta = sat_add_u64(a->rx_delta, rx_delta);
+                a->tx_delta = sat_add_u64(a->tx_delta, tx_delta);
+            }
             a->tcp_sum   += m->tcp_conns;
             a->udp_sum   += m->udp_conns;
             return true;
@@ -966,7 +1012,7 @@ bool hub_coalesce_metric_sample(culse_hub_t *hub, const char *node_id, int64_t n
     if (hub->flush_acc_cnt >= CULSE_FLUSH_METRICS_CAP) {
         flush_soon(hub);
         if (hub->flush_acc_cnt >= CULSE_FLUSH_METRICS_CAP)
-            return retain_hourly(hub, node_id, ts_min, rx_delta, tx_delta);
+            return m->net_invalid || retain_hourly(hub, node_id, ts_min, rx_delta, tx_delta);
     }
     metric_acc_t *a = &hub->flush_acc[hub->flush_acc_cnt++];
     memset(a, 0, sizeof(*a));
@@ -978,10 +1024,13 @@ bool hub_coalesce_metric_sample(culse_hub_t *hub, const char *node_id, int64_t n
     a->zram_sum  = zram_pct;
     a->swap_sum  = swap_pct;
     a->load1_sum = m->load1_x100;
-    a->rx_sum    = m->net_rx_bps;
-    a->tx_sum    = m->net_tx_bps;
-    a->rx_delta  = rx_delta;
-    a->tx_delta  = tx_delta;
+    if (m->net_invalid) a->net_missing = 1;
+    else {
+        a->rx_sum    = m->net_rx_bps;
+        a->tx_sum    = m->net_tx_bps;
+        a->rx_delta  = rx_delta;
+        a->tx_delta  = tx_delta;
+    }
     a->tcp_sum   = m->tcp_conns;
     a->udp_sum   = m->udp_conns;
     return true;
@@ -1013,8 +1062,10 @@ culse_err_t culse_hub_flush_now(culse_hub_t *hub) {
         r->zram_pct     = (uint8_t)(a->zram_sum / n);
         r->swap_pct     = (uint8_t)(a->swap_sum / n);
         r->load1_x100   = (uint16_t)(a->load1_sum / n);
-        r->rx_bps       = a->rx_sum / n;
-        r->tx_bps       = a->tx_sum / n;
+        uint32_t valid = a->samples - a->net_missing;
+        r->net_missing  = a->net_missing;
+        r->rx_bps       = valid ? a->rx_sum / valid : 0;
+        r->tx_bps       = valid ? a->tx_sum / valid : 0;
         r->rx_delta     = a->rx_delta;
         r->tx_delta     = a->tx_delta;
         r->tcp_conns    = (uint32_t)(a->tcp_sum / n);
@@ -1053,6 +1104,8 @@ culse_err_t culse_hub_flush_now(culse_hub_t *hub) {
     if (rows != hub->flush_rows) free(rows);
     if (err == CULSE_OK) {
         /* Clear dirty flags only after the WAL transaction has committed */
+        for (size_t i = 0; i < hub->live_count; ++i)
+            if (hub->live[i].today_retry) hub->live[i].today_pending = (culse_delta_t){0};
         for (size_t i = 0; i < dcnt; i++) {
             size_t li = hub->flush_ledger_idx[i];
             if (li < hub->live_count) hub->live[li].ledger_dirty = false;
@@ -1131,24 +1184,36 @@ static void handle_agent_binary(culse_hub_t *hub, hub_conn_t *c, const uint8_t *
         if (culse_wire_decode_metrics(pl, plen, &hdr, &m) != CULSE_OK) return;
         m.net_rx_bps = culse_limit_rate(m.net_rx_bps);
         m.net_tx_bps = culse_limit_rate(m.net_tx_bps);
+        const culse_node_cfg_t *nc = hub_find_node_cfg(hub, c->node_id);
+        if (m.net_v1 && !c->net_v1) return;
+        if (m.net_v1 && !m.available[0]) {
+            culse_strlcpy(m.available, sizeof(m.available), lv->metrics.available);
+            culse_strlcpy(m.effective, sizeof(m.effective), lv->metrics.effective);
+        }
+        if (nc && strcmp(nc->interfaces, m.selected)) m.net_invalid = true;
+        if (m.net_invalid) {
+            lv->net_baseline_pending = true;
+            m.net_rx_bps = m.net_tx_bps = 0;
+        }
         lv->metrics = m;
         lv->has_metrics = true;
 
         /* Update independent cycle traffic ledger */
-        const culse_node_cfg_t *nc = hub_find_node_cfg(hub, c->node_id);
         if (nc != NULL) hub_check_resources(hub, lv, nc, culse_now_mono_ms());
         else lv->last_metric_ms = culse_now_mono_ms();
+        if (c->hello_received) hub_observe(hub, lv, now, lv->last_metric_ms, lv->hello.boot_id, false, false);
         if (c->hello_received) hub_note_recovery(hub, lv, now);
         /* Gauges remain valid without a boot identity. Never reuse the previous
          * connection's HELLO or invent a traffic delta for this connection. */
-        bool can_bill = c->hello_received && lv->hello.boot_id[0];
+        bool can_bill = c->hello_received && lv->hello.boot_id[0] && !m.net_invalid;
         culse_traffic_ledger_t next = lv->ledger;
         culse_delta_t delta = {0};
         if (can_bill) {
+            if (lv->net_baseline_pending) next.boot_id[0] = 0;
             delta = culse_ledger_apply_sample(&next, now, nc ? nc->reset_day : 1U,
                                               lv->hello.boot_id, m.iface_hash,
                                               m.net_rx_total, m.net_tx_total);
-        } else if (!c->warned_missing_boot) {
+        } else if (!m.net_invalid && !c->warned_missing_boot) {
             c->warned_missing_boot = true;
             CULSE_LOGW("hub", "node=%s missing boot identity; recording gauges without traffic deltas", c->node_id);
         }
@@ -1157,8 +1222,10 @@ static void handle_agent_binary(culse_hub_t *hub, hub_conn_t *c, const uint8_t *
                 CULSE_LOGW("hub", "hourly reserve full, holding traffic baseline for node=%s", c->node_id);
             return;
         }
+        hub_today(hub, lv, now, can_bill ? &delta : NULL, !can_bill);
         if (can_bill) {
             lv->ledger = next;
+            lv->net_baseline_pending = false;
             lv->ledger_dirty = true;
         }
 
@@ -1172,8 +1239,7 @@ static void handle_agent_binary(culse_hub_t *hub, hub_conn_t *c, const uint8_t *
                                "[culse] 周期流量预警 · %s · 已用 %llu%%，额度 %llu GiB（%s）",
                                nc->name, (unsigned long long)pct,
                                (unsigned long long)nc->traffic_quota_gb,
-                               nc->billing_mode == CULSE_BILL_OUTBOUND ? "仅上传" :
-                               nc->billing_mode == CULSE_BILL_MAX ? "上下行取大值" : "上下行合计");
+                               hub_billing_label(nc->billing_mode));
                 culse_alert_cfg_t ac = hub_build_alert_cfg(hub);
                 /* Not taken (queue full): the next sample offers it again */
                 if (hub_notify(hub, &ac, "traffic_threshold", nc->id, "", msg)) {
@@ -1195,8 +1261,11 @@ static void handle_agent_binary(culse_hub_t *hub, hub_conn_t *c, const uint8_t *
         prune_live_pings(hub, lv);
         for (uint8_t i = 0; i < pr.count && i < CULSE_MAX_PING_TARGETS; i++) {
             /* An agent may still report a target that was removed a moment ago; ignore it */
-            if (!ping_target_known(hub, pr.items[i].target_id)) continue;
+            const culse_ping_cfg_t *target = hub_assigned_ping(hub, c->node_id, pr.items[i].target_id);
+            if (!target || (target->icmp && !c->net_v1)) continue;
             upsert_live_ping_sample(lv, &pr.items[i]);
+            hub_check_quality(hub, lv, target, &pr.items[i], now, culse_now_mono_ms());
+            if (!pr.items[i].ok && pr.items[i].rtt_us >= CULSE_PING_UNAVAILABLE) continue;
             record_live_ping_hist(lv, pr.items[i].target_id, now, pr.items[i].rtt_us, pr.items[i].ok);
             if (hub->flush_ping_cnt < CULSE_FLUSH_PINGS_CAP) {
                 culse_ping_row_t *prow = &hub->flush_pings[hub->flush_ping_cnt++];
@@ -1285,6 +1354,20 @@ void culse_hub_alert_test_status(culse_hub_t *hub, culse_alert_test_status_t *ou
     else *out = hub->alert_test_last;
 }
 
+/* Expiry dates, automatic extension and reminders follow the same UTC+8
+ * calendar as the board. Monthly network-traffic resets remain in UTC. */
+size_t hub_renewal_tick(culse_hub_t *hub, int64_t now_utc) {
+    time_t t = (time_t)(now_utc + 8*3600);
+    struct tm local;
+    char today[16];
+    if (!gmtime_r(&t, &local) || strftime(today, sizeof(today), "%Y-%m-%d", &local) != 10U)
+        return 0;
+    size_t changed = culse_hub_auto_renew(hub, today);
+    if (local.tm_hour >= hub->cfg.rules.renewal_hour)
+        (void)culse_hub_check_expiry_alerts(hub, today);
+    return changed;
+}
+
 size_t culse_hub_auto_renew(culse_hub_t *hub, const char *today) {
     if (hub == NULL || today == NULL) return 0U;
     size_t changed = 0;
@@ -1303,11 +1386,14 @@ size_t culse_hub_auto_renew(culse_hub_t *hub, const char *today) {
         *nd = renewed;
         changed++;
     }
+    if (changed) ++hub->nodes_revision;
     return changed;
 }
 
 size_t culse_hub_check_expiry_alerts(culse_hub_t *hub, const char *today) {
-    if (hub == NULL || today == NULL || hub->cfg.expiry_warn_days == 0U) return 0U;
+    if (hub == NULL || today == NULL) return 0U;
+    const culse_notify_rules_t *r = &hub->cfg.rules;
+    if (!(r->renewal_custom ? r->renewal_count : hub->cfg.expiry_warn_days)) return 0U;
     size_t sent = 0U;
     int warn_days = (int)hub->cfg.expiry_warn_days;
     for (size_t i = 0; i < hub->cfg.node_count; i++) {
@@ -1315,9 +1401,15 @@ size_t culse_hub_check_expiry_alerts(culse_hub_t *hub, const char *today) {
         if (nd->expires_at[0] == '\0') continue;
         int days = 0;
         if (!culse_ymd_days_until(nd->expires_at, today, &days)) continue;
-        if (days < 0 || days > warn_days) continue;
-        culse_node_live_t *lv = culse_hub_find_live(hub, nd->id, true);
-        if (lv == NULL || strcmp(lv->expiry_alerted_date, nd->expires_at) == 0) continue;
+        if (days < 0 || nd->bill_cycle == CULSE_CYCLE_ONCE) continue;
+        unsigned offset = (unsigned)warn_days;
+        if (r->renewal_custom) {
+            bool match = false;
+            for (size_t j = 0; j < r->renewal_count; ++j)
+                if (days == (int)r->renewal_days[j]) match = true;
+            if (!match) continue;
+            offset = (unsigned)days;
+        } else if (days > warn_days) continue;
         char msg[256];
         if (days == 0) {
             (void)snprintf(msg, sizeof(msg), "[culse] 到期提醒 · %s (%s) · 今天到期（%s）",
@@ -1326,12 +1418,7 @@ size_t culse_hub_check_expiry_alerts(culse_hub_t *hub, const char *today) {
             (void)snprintf(msg, sizeof(msg), "[culse] 到期提醒 · %s (%s) · %s 到期（剩余 %d 天）",
                            nd->name, nd->id, nd->expires_at, days);
         }
-        culse_alert_cfg_t ac = hub_build_alert_cfg(hub);
-        bool taken = hub_notify(hub, &ac, "node_expiry", nd->id, "", msg);
-        culse_wipe(&ac, sizeof(ac));
-        if (!taken) continue; /* queue full: the next check offers it again */
-        culse_strlcpy(lv->expiry_alerted_date, sizeof(lv->expiry_alerted_date), nd->expires_at);
-        sent++;
+        if (hub_notify_renewal(hub, nd, offset, msg)) ++sent;
     }
     return sent;
 }
@@ -1409,11 +1496,17 @@ void hub_ws_upgrade_agent(culse_hub_t *hub, hub_conn_t *c, const culse_http_req_
 
     char client_ip[64];
     hub_req_agent_ip(c, req, client_ip, sizeof(client_ip));
+    const char *net_cap = NULL;
+    size_t cap_len = 0;
+    (void)culse_http_header_get(req->headers, req->num_headers, CULSE_NET_HEADER, &net_cap, &cap_len);
+    c->net_v1 = net_cap && cap_len == sizeof(CULSE_NET_V1)-1 && !memcmp(net_cap, CULSE_NET_V1, cap_len);
 
     culse_node_live_t *lv = culse_hub_find_live(hub, node_id, true);
     if (lv != NULL) {
+        hub_observe_reconnect(hub, lv, culse_now_utc_sec(), c->last_activity_ms);
         node_set_presence(lv, CULSE_NODE_ONLINE, 0ULL);
         node_note_seen(lv, culse_now_utc_sec());
+        lv->net_v1 = c->net_v1;
         /* Until this agent supplies a metric the previous session's gauges are stale. */
         lv->last_metric_ms = 0U;
         culse_strlcpy(lv->peer_ip, sizeof(lv->peer_ip), client_ip);
@@ -1889,40 +1982,50 @@ static uint8_t *encode_live_ws_frame(const char *json, size_t *out_len) {
 }
 
 static void broadcast_live_ws(culse_hub_t *hub) {
-    bool has_guest = false, has_admin = false;
-    for (size_t i = 0; i < CULSE_MAX_CONNS; i++) {
-        if (hub->conns[i].state == CONN_ST_WS_LIVE) {
-            if (hub->conns[i].is_admin) has_admin = true;
-            else has_guest = true;
+    /* At most one projection, one comparison and two encoded frames per role,
+     * regardless of visitor count. A skipped broadcast invalidates that peer. */
+    for (size_t role = 0; role < 2; ++role) {
+        bool viewers = false, incremental = false;
+        for (size_t i = 0; i < CULSE_MAX_CONNS; ++i) {
+            hub_conn_t *c = &hub->conns[i];
+            if (c->state != CONN_ST_WS_LIVE || c->is_admin != (role != 0)) continue;
+            if (!live_session_valid(hub, c)) {
+                hub_conn_close(hub, c);
+                continue;
+            }
+            if (c->tx_len > c->tx_off) {
+                c->live_synced = false;
+                continue;
+            }
+            viewers = true;
+            incremental |= c->live_delta;
         }
-    }
-    if (!has_guest && !has_admin) return;
-
-    char *guest_json = has_guest ? culse_proj_state_json_ex(hub, false, false) : NULL;
-    char *admin_json = has_admin ? culse_proj_state_json_ex(hub, true, false) : NULL;
-
-    size_t guest_flen = 0U, admin_flen = 0U;
-    uint8_t *guest_frame = encode_live_ws_frame(guest_json, &guest_flen);
-    uint8_t *admin_frame = encode_live_ws_frame(admin_json, &admin_flen);
-    free(guest_json);
-    free(admin_json);
-
-    for (size_t i = 0; i < CULSE_MAX_CONNS; i++) {
-        hub_conn_t *c = &hub->conns[i];
-        if (c->state != CONN_ST_WS_LIVE) continue;
-        if (!live_session_valid(hub, c)) {
-            hub_conn_close(hub, c);
-            continue;
+        char *json = viewers ? culse_proj_state_json_ex(hub, role != 0, false) : NULL;
+        size_t bytes = json ? strlen(json) : 0;
+        yyjson_doc *current = incremental && bytes && bytes <= CULSE_MAX_LIVE_FRAME_BYTES ?
+            yyjson_read(json, bytes, 0) : NULL;
+        char *delta = hub_live_delta(hub->live_base[role], current);
+        yyjson_doc_free(hub->live_base[role]);
+        hub->live_base[role] = current;
+        if (!viewers) continue;
+        size_t full_len = 0, diff_len = 0;
+        uint8_t *diff = delta && strlen(delta) < bytes ? encode_live_ws_frame(delta, &diff_len) : NULL;
+        uint8_t *full = NULL;
+        for (size_t i = 0; i < CULSE_MAX_CONNS; ++i) {
+            hub_conn_t *c = &hub->conns[i];
+            if (c->state != CONN_ST_WS_LIVE || c->is_admin != (role != 0) || c->tx_len > c->tx_off) continue;
+            bool patch = diff && c->live_delta && c->live_synced;
+            if (!patch && !full) full = encode_live_ws_frame(json, &full_len);
+            const uint8_t *frame = patch ? diff : full;
+            size_t len = patch ? diff_len : full_len;
+            if (!frame || !len || !hub_conn_queue_tx(hub, c, frame, len)) hub_conn_close(hub, c);
+            else c->live_synced = current && c->live_delta;
         }
-        /* Skip slow/backpressured viewers that still have an unsent snapshot queued */
-        if (c->tx_len > c->tx_off) continue;
-        const uint8_t *frame = c->is_admin ? admin_frame : guest_frame;
-        size_t flen = c->is_admin ? admin_flen : guest_flen;
-        if (!frame || !flen || !hub_conn_queue_tx(hub, c, frame, flen)) hub_conn_close(hub, c);
+        free(full);
+        free(diff);
+        free(delta);
+        free(json);
     }
-
-    free(guest_frame);
-    free(admin_frame);
 }
 
 /* More than limit_ms passed from since_ms to now_ms; a since_ms after now_ms is not "long ago" */
@@ -1936,6 +2039,7 @@ static void periodic_housekeeping(culse_hub_t *hub) {
 
     hub_poll_mmdb_download(hub);
     hub_poll_alert_test(hub);
+    if (hub->fx_job) hub_update_fx(hub, now_utc, false);
     hub_poll_backup(hub);
     hub_poll_deliveries(hub);
 
@@ -1943,18 +2047,17 @@ static void periodic_housekeeping(culse_hub_t *hub) {
     if (now_ms - hub->last_renew_ms >= 60000ULL) {
         hub->last_renew_ms = now_ms;
         hub_check_reports(hub, now_utc);
-        time_t tt = (time_t)now_utc;
-        struct tm g;
-        char today[16];
-        if (gmtime_r(&tt, &g) != NULL && strftime(today, sizeof(today), "%Y-%m-%d", &g) == 10U) {
-            (void)culse_hub_auto_renew(hub, today);
-            (void)culse_hub_check_expiry_alerts(hub, today);
-        }
+        hub_update_fx(hub, now_utc, true);
+        (void)hub_renewal_tick(hub, now_utc);
     }
 
     /* Aligned with Agent 2000ms report cadence to eliminate 1.5s vs 2.0s duplicate-sample aliasing. */
     if (now_ms - hub->last_broadcast_ms >= 2000ULL) {
         hub->last_broadcast_ms = now_ms;
+        for (size_t i = 0; i < hub->live_count; ++i) {
+            hub_observe(hub, &hub->live[i], now_utc, now_ms, NULL, false, false);
+            hub_today(hub, &hub->live[i], now_utc, NULL, false);
+        }
         broadcast_live_ws(hub);
     }
 
@@ -1964,6 +2067,7 @@ static void periodic_housekeeping(culse_hub_t *hub) {
 
     if (now_utc - hub->last_rollup_utc >= 3600LL && hub->storage != NULL) {
         (void)culse_storage_events_prune(hub->storage, now_utc);
+        (void)culse_storage_monitor_prune(hub->storage, now_utc);
         bool more = false;
         hub->last_rollup_utc = now_utc;
         if (culse_storage_rollup_step(hub->storage, now_utc, &more) == CULSE_OK) {
@@ -2037,6 +2141,9 @@ culse_err_t culse_hub_create(const char *config_path, culse_hub_t **out_hub) {
     hub->listen_fd = -1;
     hub->epfd = -1;
     hub->kdf_used_tick = UINT64_MAX;
+    /* A restart also expires outstanding drafts. Remain in JS's safe integer range. */
+    hub->nodes_revision = (uint64_t)culse_now_utc_sec()*1000U + culse_now_mono_ms()%1000U;
+    hub->settings_revision = hub->nodes_revision;
     for (size_t i = 0; i < CULSE_MAX_CONNS; i++) {
         hub->conns[i].fd = -1;
         hub->conns[i].stream_fd = -1;
@@ -2127,6 +2234,7 @@ culse_err_t culse_hub_create(const char *config_path, culse_hub_t **out_hub) {
      * that has never had one (or a clock that went back) starts the hour from now.
      */
     int64_t start_utc = culse_now_utc_sec();
+    (void)culse_storage_fx(hub->storage, &hub->fx, false);
     hub->last_rollup_utc = culse_storage_last_rollup_utc(hub->storage);
     if (hub->last_rollup_utc <= 0 || hub->last_rollup_utc > start_utc) hub->last_rollup_utc = start_utc;
 
@@ -2143,7 +2251,7 @@ culse_err_t culse_hub_create(const char *config_path, culse_hub_t **out_hub) {
         return CULSE_ERR_IO;
     }
 
-    if (!hub_load_events(hub)) {
+    if (!hub_load_events(hub) || (hub->storage && !culse_storage_monitor_start(hub->storage))) {
         culse_hub_destroy(hub);
         return CULSE_ERR_IO;
     }
@@ -2153,6 +2261,8 @@ culse_err_t culse_hub_create(const char *config_path, culse_hub_t **out_hub) {
 
 void culse_hub_destroy(culse_hub_t *hub) {
     if (hub == NULL) return;
+    for (size_t i = 0; i < hub->live_count; ++i)
+        hub_observe(hub, &hub->live[i], culse_now_utc_sec(), culse_now_mono_ms(), NULL, false, true);
     (void)culse_hub_flush_now(hub);
     for (size_t i = 0; i < CULSE_MAX_CONNS; i++) {
         hub_conn_close(hub, &hub->conns[i]);
@@ -2164,10 +2274,13 @@ void culse_hub_destroy(culse_hub_t *hub) {
     hub->mmdb_fetch = NULL;
     hub_poll_deliveries(hub);
     hub_drop_deliveries(hub, NULL);
+    culse_fetch_release(hub->fx_job);
     hub_release_events(hub);
     culse_alert_test_release(hub->alert_test);
     hub->alert_test = NULL;
     hist_cache_drop(hub, NULL);
+    yyjson_doc_free(hub->live_base[0]);
+    yyjson_doc_free(hub->live_base[1]);
     culse_storage_backup_release(hub->backup_job); /* an unfinished copy is stopped and removed by its worker */
     hub->backup_job = NULL;
     culse_geoip_close(hub->geoip);

@@ -4,18 +4,24 @@
 #include <string.h>
 #include <time.h>
 
+const char *hub_billing_label(culse_billing_mode_t mode) {
+    switch (mode) {
+    case CULSE_BILL_OUTBOUND: return "仅上传";
+    case CULSE_BILL_INBOUND:  return "仅下载";
+    case CULSE_BILL_MAX:      return "上下行取大值";
+    default:                  return "上下行合计";
+    }
+}
+
 /* Use the same rounded values as the board. Both edges need a continuous run
  * of fresh samples. A disconnect cancels a pending edge, not an open incident. */
 void hub_check_resources(culse_hub_t *hub, culse_node_live_t *lv, const culse_node_cfg_t *nc,
                          uint64_t now_ms) {
-    const culse_notify_rules_t *r = &hub->cfg.rules;
+    culse_notify_rules_t effective;
+    culse_effective_rules(&hub->cfg.rules, nc, &effective);
+    const culse_notify_rules_t *r = &effective;
     bool gap = now_ms - lv->last_metric_ms > 10000ULL;
     lv->last_metric_ms = now_ms;
-    if (!(r->cpu_warn_pct || r->ram_warn_pct || r->disk_warn_pct || r->rx_warn_mbps || r->tx_warn_mbps)) {
-        if (lv->resource_hold_sec != 0U) memset(lv->resources, 0, sizeof(lv->resources));
-        lv->resource_hold_sec = 0U;
-        return;
-    }
     const culse_msg_metrics_t *m = &lv->metrics;
     const struct {
         const char *label, *name, *unit; /* stable history key and display name */
@@ -26,33 +32,58 @@ void hub_check_resources(culse_hub_t *hub, culse_node_live_t *lv, const culse_no
         { "CPU", "CPU", "%", r->cpu_warn_pct, culse_pct_u64(m->cpu_permille, 1000), true },
         { "RAM", "内存", "%", r->ram_warn_pct, culse_pct_u64(m->mem_used_bytes, m->mem_total_bytes), m->mem_total_bytes > 0 },
         { "Disk", "磁盘", "%", r->disk_warn_pct, culse_pct_u64(m->disk_used_bytes, m->disk_total_bytes), m->disk_total_bytes > 0 },
-        { "Download", "下载速率", " Mbps", r->rx_warn_mbps, (double)m->net_rx_bps / 125000.0, true },
-        { "Upload", "上传速率", " Mbps", r->tx_warn_mbps, (double)m->net_tx_bps / 125000.0, true }
+        { "Download", "下载速率", " Mbps", r->rx_warn_mbps, (double)m->net_rx_bps / 125000.0, !m->net_invalid },
+        { "Upload", "上传速率", " Mbps", r->tx_warn_mbps, (double)m->net_tx_bps / 125000.0, !m->net_invalid }
     };
     _Static_assert(sizeof(checks)/sizeof(checks[0]) == sizeof(lv->resources)/sizeof(lv->resources[0]),
                    "each resource needs one watch");
     for (size_t i = 0; i < sizeof(checks) / sizeof(checks[0]); ++i) {
         culse_resource_watch_t *w = &lv->resources[i];
         uint32_t limit = checks[i].limit;
-        if (w->threshold != limit) *w = (culse_resource_watch_t){ .threshold = limit };
+        if (w->threshold != limit) {
+            if (w->incident)
+                (void)culse_storage_incident(hub->storage, nc->id, culse_now_utc_sec(),
+                                             "resource", checks[i].label, "", 2);
+            *w = (culse_resource_watch_t){ .threshold = limit };
+        }
         if (gap || lv->resource_hold_sec != r->resource_hold_sec) w->pending = false;
         bool high = checks[i].value >= limit;
-        if (!limit || !checks[i].valid || high == w->alerted) {
+        if (!limit || !checks[i].valid || (high == w->incident && high == w->alerted)) {
             w->pending = false;
             continue;
         }
-        if (!w->pending) {
+        /* Apply the same hold to the local timeline when there is no channel.
+         * A short dip must not close an incident or borrow the rising timer. */
+        if (!w->pending || w->rising != high) {
             w->pending = true;
-            w->unconfigured = false;
+            w->rising = high;
             w->since_ms = now_ms;
             continue;
         }
         if (now_ms - w->since_ms < 1000ULL * r->resource_hold_sec) continue;
+        if (w->incident != high) {
+            /* The first five override keys follow checks[]; the last is the shared hold time. */
+            _Static_assert(CULSE_OVERRIDE_COUNT == sizeof(checks)/sizeof(checks[0]) + 1, "override keys");
+            const culse_event_rule_t snapshot = {
+                .threshold = limit, .hold_sec = r->resource_hold_sec, .observed = checks[i].value,
+                .threshold_override = (nc->override_mask & (1U << i)) != 0,
+                .hold_override = (nc->override_mask & (1U << (CULSE_OVERRIDE_COUNT - 1))) != 0
+            };
+            if (!hub->storage || culse_storage_incident_rule(hub->storage, nc->id, culse_now_utc_sec(),
+                    "resource", checks[i].label, "limit", high ? 0 : 1, &snapshot))
+                w->incident = high;
+        }
+        /* A queued (or never queued) notification cannot determine whether
+         * an incident happened. Retry the two transitions independently. */
+        if (high == w->alerted) {
+            w->pending = w->incident != high;
+            w->unconfigured = false;
+            continue;
+        }
         culse_alert_cfg_t ac = hub_build_alert_cfg(hub);
-        if (!culse_alert_cfg_has_channel(&ac)) {
+        if (high && !culse_alert_cfg_has_channel(&ac)) {
             if (!w->unconfigured) {
-                (void)hub_notify(hub, &ac, high ? "resource_high" : "resource_recovered",
-                                 nc->id, checks[i].label, "");
+                (void)hub_notify(hub, &ac, "resource_high", nc->id, checks[i].label, "");
                 w->unconfigured = true;
             }
             culse_wipe(&ac, sizeof(ac));
@@ -62,13 +93,121 @@ void hub_check_resources(culse_hub_t *hub, culse_node_live_t *lv, const culse_no
         (void)snprintf(msg, sizeof(msg), "[culse] %s · %s%s · %.2f%s（阈值 %u%s，持续 %u 秒）",
                        nc->name, checks[i].name, high ? "超限" : "恢复正常",
                        checks[i].value, checks[i].unit, (unsigned)limit, checks[i].unit, (unsigned)r->resource_hold_sec);
-        if (hub_notify(hub, &ac, high ? "resource_high" : "resource_recovered", nc->id, checks[i].label, msg)) {
+        if (hub_notify_alarm(hub, &w->route, !high, &ac, high ? "resource_high" : "resource_recovered",
+                             nc->id, checks[i].label, msg)) {
             w->alerted = high;
+            w->unconfigured = false;
             w->pending = false;
         }
         culse_wipe(&ac, sizeof(ac));
     }
     lv->resource_hold_sec = r->resource_hold_sec;
+}
+
+static const char *const carriers[] = { "telecom", "unicom", "mobile" };
+static const char *const carrier_names[] = { "电信", "联通", "移动" };
+
+void hub_refresh_quality(culse_hub_t *hub, bool thresholds_changed) {
+    const culse_notify_rules_t *r = &hub->cfg.rules;
+    for (size_t i = 0; i < hub->live_count; ++i) {
+        culse_node_live_t *lv = &hub->live[i];
+        const culse_node_cfg_t *node = hub_find_node_cfg(hub, lv->node_id);
+        for (unsigned k = 0; k < 3; ++k) {
+            struct culse_quality_watch *w = &lv->quality[k];
+            if (!w->id) continue;
+            bool keep = false;
+            if (r->network_enabled && (r->network_mask & (1U << k))) {
+                for (size_t j = 0; j < hub->cfg.ping_count; ++j) {
+                    const culse_ping_cfg_t *p = &hub->cfg.pings[j];
+                    if (p->id == w->id && p->carrier == k+1 && p->enabled && culse_ping_assigned(node,p))
+                        keep = true;
+                }
+            }
+            if (!keep) {
+                if (w->since)
+                    (void)culse_storage_incident(hub->storage, lv->node_id, culse_now_utc_sec(),
+                                                 "network", carriers[k], "", 2);
+                memset(w, 0, sizeof(*w));
+            } else if (thresholds_changed) {
+                w->slow = w->lost = w->good = 0;
+            }
+        }
+    }
+}
+
+void hub_check_quality(culse_hub_t *hub, culse_node_live_t *lv, const culse_ping_cfg_t *p,
+                       const culse_ping_sample_t *sample, int64_t now, uint64_t ms) {
+    const culse_notify_rules_t *r = &hub->cfg.rules;
+    if (!p->carrier || p->carrier > 3 || !r->network_enabled) return;
+    unsigned k = p->carrier-1U;
+    if (!(r->network_mask & (1U << k))) return;
+    struct culse_quality_watch *w = &lv->quality[k];
+    if (w->id != p->id) *w = (struct culse_quality_watch){.id = p->id};
+    if (!culse_node_is_online(lv) || !lv->last_metric_ms || ms-lv->last_metric_ms >= 10000 ||
+        (!sample->ok && sample->rtt_us >= CULSE_PING_UNAVAILABLE)) {
+        w->slow = w->lost = w->good = 0;
+        return;
+    }
+    if (w->last && now-w->last < p->interval_sec/2) return; /* duplicate */
+    const culse_node_cfg_t *node = hub_find_node_cfg(hub, lv->node_id);
+    if (!node) return;
+    /* A single worker schedules from completion. Allow one assigned round of
+     * timeouts plus the result collection tick, without counting missing probes. */
+    if (w->last && now-w->last > (int64_t)p->interval_sec + 5) {
+        unsigned active = 0;
+        for (size_t i = 0; i < hub->cfg.ping_count; ++i) {
+            const culse_ping_cfg_t *q = &hub->cfg.pings[i];
+            if (q->enabled && culse_ping_assigned(node, q)) ++active;
+        }
+        int64_t grace = (active*CULSE_PROBE_TIMEOUT_MS+999U)/1000U + 2;
+        if (now-w->last > (int64_t)p->interval_sec + grace) w->slow = w->lost = w->good = 0;
+    }
+    w->last = now;
+    bool slow = sample->ok && r->network_ms && sample->rtt_us > (uint32_t)r->network_ms * 1000U;
+    bool good = sample->ok && !slow;
+    w->lost = !sample->ok ? (uint8_t)(w->lost < 10 ? w->lost+1 : 10) : 0;
+    w->slow = slow ? (uint8_t)(w->slow < 10 ? w->slow+1 : 10) : 0;
+    w->good = good ? (uint8_t)(w->good < 2 ? w->good+1 : 2) : 0;
+    if (w->since && w->good < 2 && w->notified) return;
+    if (!w->since && w->good >= 2) return;
+    bool recovery = w->since && w->good >= 2;
+    if (!recovery && w->lost < r->network_count && w->slow < r->network_count) return;
+    if (!w->since) {
+        w->since = now;
+        const culse_event_rule_t snapshot = {
+            .threshold = r->network_ms, .consecutive = r->network_count, .icmp = p->icmp,
+            .observed = slow ? (double)sample->rtt_us / 1000.0 : 0
+        };
+        (void)culse_storage_incident_rule(hub->storage, lv->node_id, now, "network", carriers[k],
+                                          slow ? "latency" : "timeout", 0, &snapshot);
+    }
+    if (recovery) {
+        (void)culse_storage_incident(hub->storage, lv->node_id, now, "network", carriers[k], "", 1);
+        if (!w->notified) { w->since = 0; w->unconfigured = false; return; }
+    }
+    char reason[128], msg[320];
+    if (recovery) (void)snprintf(reason, sizeof(reason), "已恢复，异常持续 %lld 秒", (long long)(now-w->since));
+    else if (slow) (void)snprintf(reason, sizeof(reason), "连续 %u 次延迟超过 %u ms",
+                                  (unsigned)r->network_count, (unsigned)r->network_ms);
+    else (void)snprintf(reason, sizeof(reason), "连续 %u 次探测失败", (unsigned)r->network_count);
+    (void)snprintf(msg, sizeof(msg), "[culse] %s · %s · %s", node->name, carrier_names[k], reason);
+    culse_alert_cfg_t ac = hub_build_alert_cfg(hub);
+    /* An unconfigured channel produces one history entry, never an orphan
+     * recovery sent to a destination configured during the outage. */
+    if (!culse_alert_cfg_has_channel(&ac) && !recovery) {
+        if (!w->unconfigured)
+            (void)hub_notify(hub, &ac, "network_high", node->id, carriers[k], "");
+        w->unconfigured = true;
+        culse_wipe(&ac, sizeof(ac));
+        return;
+    }
+    bool ok = hub_notify_alarm(hub, &w->route, recovery, &ac, recovery ? "network_recovered" : "network_high",
+                               node->id, carriers[k], msg);
+    culse_wipe(&ac, sizeof(ac));
+    if (!ok) return;
+    w->notified = !recovery;
+    w->unconfigured = false;
+    if (recovery) w->since = 0;
 }
 
 /* Integer UTC offsets align local midnights with the hourly traffic buckets.
@@ -289,8 +428,9 @@ static void send_report(culse_hub_t *hub, const culse_alert_cfg_t *ac, const cha
         } else {
             traffic_amount(down, sizeof(down), (double)rows[i].rx);
             traffic_amount(up, sizeof(up), (double)rows[i].tx);
-            n = snprintf(msg + used, sizeof(msg) - used, "\n%s · ↓ %s · ↑ %s · %u/%d h",
-                         node, down, up, (unsigned)rows[i].hours, days * 24);
+            n = snprintf(msg + used, sizeof(msg) - used, "\n%s · ↓ %s · ↑ %s · %u/%d h%s",
+                         node, down, up, (unsigned)rows[i].hours, days * 24,
+                         rows[i].partial ? " · 部分缺测" : "");
         }
         if (n < 0 || (size_t)n >= sizeof(msg) - used) return;
         used += (size_t)n;

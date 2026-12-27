@@ -9,7 +9,7 @@ export type Route =
   | { kind: "detail"; nodeId: string }
   | { kind: "login" }
   | { kind: "admin"; tab: AdminTab }
-  | { kind: "edit"; nodeId: string }
+  | { kind: "edit"; nodeId: string; sub?: "rules" | "events" | "alerts" }
   | { kind: "add" };
 
 function parseRoute(pathname: string): Route {
@@ -20,7 +20,11 @@ function parseRoute(pathname: string): Route {
   if (seg[0] === "login") return { kind: "login" };
   if (seg[0] === "admin") {
     if (seg[1] === "add") return { kind: "add" };
-    if (seg[1] === "nodes" && seg[2]) return { kind: "edit", nodeId: seg[2] };
+    if (seg[1] === "nodes" && seg[2]) {
+      const sub = seg[3];
+      return sub === "events" || sub === "alerts" || sub === "rules"
+        ? { kind: "edit", nodeId: seg[2], sub } : { kind: "edit", nodeId: seg[2] };
+    }
     if (seg[1] === "alerts" || seg[1] === "settings") return { kind: "admin", tab: seg[1] };
     return { kind: "admin", tab: "nodes" };
   }
@@ -32,7 +36,7 @@ export function hrefOf(r: Route): string {
     case "detail": return `/node/${encodeURIComponent(r.nodeId)}`;
     case "login": return "/login";
     case "admin": return `/admin/${r.tab}`;
-    case "edit": return `/admin/nodes/${encodeURIComponent(r.nodeId)}`;
+    case "edit": return `/admin/nodes/${encodeURIComponent(r.nodeId)}${r.sub ? "/" + r.sub : ""}`;
     case "add": return "/admin/add";
     default: return "/";
   }

@@ -1,6 +1,10 @@
 #ifndef CULSE_WIRE_H
 #define CULSE_WIRE_H
 
+
+/* One serial probe includes resolution and TCP/ICMP completion. */
+#define CULSE_PROBE_TIMEOUT_MS 2500U
+
 #include "culse/common.h"
 #include "culse/version.h"
 
@@ -9,6 +13,14 @@
 /* Agent 101 response capability. Without it the Agent sends the original METRICS layout. */
 #define CULSE_METRICS_HEADER "X-Culse-Metrics"
 #define CULSE_METRICS_IO_V1  "io-v1"
+
+/* Optional upgrade request, confirmed by an extended read-only probe configuration. */
+#define CULSE_NET_HEADER "X-Culse-Network"
+#define CULSE_NET_V1 "net-v1"
+/* Failed samples with reserved RTTs indicate local incapability, never packet loss. */
+#define CULSE_PING_DENIED UINT32_MAX
+#define CULSE_PING_DNS (UINT32_MAX - 1U)
+#define CULSE_PING_UNAVAILABLE (UINT32_MAX - 2U)
 
 typedef enum {
     CULSE_MSG_HELLO       = 0x01, /* Agent -> Hub */
@@ -72,6 +84,11 @@ typedef struct {
     bool     has_disk_io;
     uint64_t disk_read_bps;
     uint64_t disk_write_bps;
+    bool     net_v1;
+    bool     net_invalid;
+    char     selected[CULSE_IFACE_LIST_SIZE];
+    char     effective[256]; /* only on first report or change */
+    char     available[256]; /* CSV, ! prefix denotes an upper-layer device */
 } culse_msg_metrics_t;
 
 typedef struct {
@@ -102,6 +119,8 @@ typedef struct {
 typedef struct {
     uint8_t                  count;
     culse_ping_target_wire_t items[CULSE_MAX_PING_TARGETS];
+    bool                     net_v1; /* port 0 means datagram ICMP */
+    char                     interfaces[CULSE_IFACE_LIST_SIZE];
 } culse_msg_ping_config_t;
 
 /* Peek header without consuming payload */

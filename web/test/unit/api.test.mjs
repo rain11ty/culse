@@ -75,7 +75,7 @@ test("backup accepts case-insensitive MIME with whitespace and still checks the 
 
 // A deterministic browser clock lets us exercise the five-minute pause without real timers.
 function liveHarness(t) {
-  const sockets = [], statuses = [], frames = [];
+  const sockets = [], statuses = [], frames = [], states = [];
   const tasks = new Map();
   const win = new EventTarget(), doc = new EventTarget();
   let now = 0, sequence = 0, refreshes = 0;
@@ -85,7 +85,7 @@ function liveHarness(t) {
   };
   class Socket {
     constructor(url) {
-      assert.equal(url, "wss://mock/ws/live");
+      assert.equal(url, "wss://mock/ws/live?delta=1");
       sockets.push(this);
     }
     close() { this.closed = true; this.onclose?.(); }
@@ -101,9 +101,9 @@ function liveHarness(t) {
     Object.defineProperty(globalThis, name, { configurable: true, value });
     t.after(() => saved ? Object.defineProperty(globalThis, name, saved) : delete globalThis[name]);
   }
-  const stop = connectLiveStream(s => frames.push(s.server_ts), s => statuses.push(s), () => refreshes++);
+  const stop = connectLiveStream(s => { frames.push(s.server_ts); states.push(s); }, s => statuses.push(s), () => refreshes++);
   return {
-    sockets, frames, statuses, tasks, stop, refreshes: () => refreshes,
+    sockets, frames, states, statuses, tasks, stop, refreshes: () => refreshes,
     hide(v) { doc.hidden = v; doc.dispatchEvent(new Event("visibilitychange")); },
     advance(ms, frozen = false) {
       const end = now + ms;
@@ -207,4 +207,98 @@ test("a frozen tab resumes with fresh history, while brief switches reuse the so
   assert.ok(h.sockets[0].closed);
   h.stop();
   assert.equal(h.tasks.size, 0);
+});
+
+test("live deltas require this socket's exact base and preserve immutable frames", t => {
+  const h = liveHarness(t);
+  const socket = h.sockets[0];
+  const full = {server_ts:12,is_admin:false,site:{title:"t"},ping_targets:[],
+    nodes:[{id:"a",name:"alpha",online:true,cpu:7,metric_age_sec:3,pings:[]}]};
+  const send = value => socket.onmessage({data:JSON.stringify(value)});
+  send(full);
+  send({base_ts:12,server_ts:14,changes:[{id:"a",cpu:0,metric_age_sec:null}]});
+  assert.deepEqual(h.frames,[12,14]);
+  assert.equal(h.states[0].nodes[0].cpu,7);
+  assert.deepEqual(h.states[1].nodes[0],{...full.nodes[0],cpu:0,metric_age_sec:null});
+  send({base_ts:12,server_ts:16,changes:[{id:"a",cpu:99}]});
+  assert.ok(socket.closed);
+  assert.equal(h.states.length,2);
+  h.advance(1300);
+  h.sockets[1].onmessage({data:JSON.stringify({base_ts:14,server_ts:18,changes:[{id:"a"}]})});
+  assert.ok(h.sockets[1].closed);
+  h.stop();
+});
+
+test("a different node order or a new field requires a full live snapshot", t => {
+  const h = liveHarness(t);
+  const socket = h.sockets[0];
+  socket.tick(1);
+  socket.onmessage({data:JSON.stringify({base_ts:1,server_ts:3,changes:[{id:"extra"}]})});
+  assert.ok(socket.closed);
+  assert.deepEqual(h.frames,[1]);
+  h.stop();
+});
+
+test("history requests reuse only exact ranges and rebuild both rolling edges", async () => {
+  const rev = n => String(n).padStart(16, "0");
+  const payloads = [
+    {metrics:[{ts:1},{ts:2},{ts:3},{ts:4}]},
+    {metrics:[{ts:2,rx:8},{ts:5}],_reuse:[[1,2,2]]},
+    {unchanged:true},
+    {metrics:[]}
+  ];
+  let i = 0;
+  globalThis.fetch = async url => {
+    assert.equal(url, "/api/nodes/demo/history?range=" + (i < 3 ? "m24h" : "m1h") +
+      (i === 1 || i === 2 ? "&since=" + rev(i) : ""));
+    return Response.json(payloads[i++], {headers:{"X-Culse-Revision":rev(Math.min(i,2))}});
+  };
+  const a = await api.getHistory("demo", "24h");
+  const b = await api.getHistory("demo", "24h");
+  assert.deepEqual(a.metrics.map(r=>r.ts), [1,2,3,4]);
+  assert.deepEqual(b, {metrics:[{ts:2,rx:8},{ts:3},{ts:4},{ts:5}]});
+  assert.deepEqual(await api.getHistory("demo","24h"), b);
+  assert.deepEqual(await api.getHistory("demo","1h"), {metrics:[]});
+});
+
+test("partial windows can only reuse complete rows from the matching carrier and revision", async () => {
+  const b = {start:1,stop:60,up:10,down:0,incidents:0};
+  const line = {carrier:2,points:[[0,2,2,13],[1,2,1,12]]};
+  const next = {carrier:2,points:[[1,2,0,null]]};
+  let seq = 0;
+  const responses = [
+    {buckets:[b]}, {buckets:[],_reuse:[[0,0,1]]},
+    {series:[line]}, {series:[next],_reuse:[[0,0,1]]},
+    {series:[{...next,carrier:3}],_reuse:[[0,0,1]]},
+    {series:[]}
+  ];
+  globalThis.fetch = async url => {
+    assert.equal(url.includes("&since="), [1,3,4].includes(seq));
+    return Response.json(responses[seq++], {headers:{"X-Culse-Revision":String(seq).padStart(16,"0")}});
+  };
+  await api.getAvailability("n","30d");
+  assert.deepEqual(await api.getAvailability("n","30d"),{buckets:[b]});
+  await api.getLatency("n","24h");
+  const value = await api.getLatency("n","24h");
+  assert.deepEqual(value.series[0].points,[line.points[0],next.points[0]]);
+  await assert.rejects(api.getLatency("n","24h"),/invalid_history_carrier/);
+  assert.deepEqual(await api.getLatency("n","24h"),{series:[]});
+});
+
+test("session changes clear chart revisions including pending responses", async () => {
+  const urls = [];
+  let release;
+  globalThis.fetch = url => {
+    urls.push(url);
+    const body = Response.json({ metrics:[] }, { headers:{"X-Culse-Revision":"abcd001234567890"} });
+    return urls.length === 2 ? new Promise(resolve => { release = () => resolve(body); }) : body;
+  };
+  await api.getHistory("private", "1h");
+  const pending = api.getHistory("private", "1h");
+  api.clearHistory();
+  release();
+  await pending;
+  await api.getHistory("private", "1h");
+  assert.match(urls[1], /since=/);
+  assert.equal(urls[0], urls[2]);
 });

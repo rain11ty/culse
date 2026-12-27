@@ -1,21 +1,33 @@
 import { useEffect, useRef, useState } from "preact/hooks";
-import type { AlertChannels, BillCycle, BillingMode, Currency, HubState, NodeState, PingTarget, SiteTheme } from "../types";
+import { CURRENCY_CODES } from "../types";
+import type { AlertChannels, BillCycle, BillingMode, Currency, HubState, NodeState, SiteTheme } from "../types";
 import type { Route } from "../router";
 import { follow, navigate } from "../router";
 import { holdLeave } from "../guard";
 import { ApiError, api, downloadBackup } from "../api";
 import { fmtBytes } from "../format";
-import { LIMITS, alertNumbersOf, clipBytes, fieldsOf, installHost, limited, nodeMatches, parseAlertNumbers, parseIntRange, parseOptNonNeg, parsePrice, shellQuote, validNodeId, quotaGib, sameValues, snapshotOf, type NodeFields } from "../form";
+import { LIMITS, alertNumbersOf, fieldsOf, installHost, limited, parseAlertNumbers, parseIntRange, parseOptNonNeg, parsePrice, shellQuote, validNodeId, quotaGib, sameValues, snapshotOf, type NodeFields } from "../form";
 import { AlertHistory } from "./AlertHistory";
-import { byRank } from "./BoardView";
+import { NodesAdmin } from "./NodesAdmin";
+import { NodeEvents } from "./NodeEvents";
+import { RulePanel, Exceptions, type Panel } from "./RulePanel";
+import { reminderIssue, reminderPayload, remindersOf } from "../reminders";
+import { ruleLabels } from "../i18n/rules";
 import { Icon } from "./Icon";
 import { ActionButton, PasswordInput, Seg, Select, useAction, type Action } from "./ui";
-import { ActionNote, ArmedButton, Cell, CopyButton, CopyIcon, DateField, Field, Fold, Sec, SheetNote, Switch, useLeaveGuard } from "./admin-ui";
+import { ActionNote, ArmedButton, Cell, CopyButton, DateField, Field, Fold, Sec, SheetNote, Switch, useLeaveGuard } from "./admin-ui";
 import { admin } from "../i18n/admin";
-import { board } from "../i18n/board";
 import { common } from "../i18n/common";
 
+import { optionsOf, optionsError, optionsPayload } from "../node-options";
+import { LabelFields, OptionFolds, TrafficSources } from "./NodeOptions";
+import { nodeLabels } from "../i18n/node-options";
+import { probeLabels } from "../i18n/probes";
+import type { LiveTrail } from "../live";
+import { ProbeTargets } from "./ProbeTargets";
+
 interface AdminViewProps {
+  trail: LiveTrail;
   hub: HubState;
   route: Route;
   wsLive: boolean;
@@ -32,10 +44,10 @@ const TEST_WAIT_MS = 80_000;
 
 const GIB = 1024 ** 3;
 const gib = (bytes = 0) => (bytes / GIB).toFixed(3);
-const CURRENCIES: Array<{ value: Currency; label: string }> = (["USD", "CNY", "EUR", "GBP", "JPY"] as Currency[]).map((c) => ({ value: c, label: c }));
+const CURRENCIES = CURRENCY_CODES.map((code) => ({ value: code, label: code }));
 const CYCLE_KEYS: BillCycle[] = ["month", "quarter", "halfyear", "year", "2year", "3year", "once"];
 const UNITS: Array<{ value: "GiB" | "TiB"; label: string }> = [{ value: "GiB", label: "GiB" }, { value: "TiB", label: "TiB" }];
-const MODE_KEYS: BillingMode[] = ["both", "max", "outbound"];
+const MODE_KEYS: BillingMode[] = ["both", "outbound", "inbound", "max"];
 
 /** The first failure among several actions that share one note. */
 const firstFailure = (...actions: Action[]): string => actions.find((a) => a.phase === "failed")?.message ?? "";
@@ -46,7 +58,9 @@ const BackToNodes = () => (
 
 /* -------------------------------------------------------------- node editor */
 
-function NodeEditor({ node, onRefresh, onIssued, suspended }: {
+function NodeEditor({ hub, node, onRefresh, onIssued, suspended, rules }: {
+  hub: HubState;
+  rules?: boolean;
   node: NodeState | null;
   onRefresh: () => Promise<unknown>;
   /** a token was issued (a new node, or a reissue): the install step follows; label is what it calls the node */
@@ -56,6 +70,13 @@ function NodeEditor({ node, onRefresh, onIssued, suspended }: {
 }) {
   const isNew = node === null;
   const [init, setBase] = useState(() => fieldsOf(node));
+  const [revision, setRevision] = useState(hub.site.nodes_revision);
+  const [baseOptions, setBaseOptions] = useState(() => optionsOf(hub, node));
+  const [options, setOptions] = useState(baseOptions);
+  const change = (patch: Partial<typeof options>) => setOptions(before => ({ ...before, ...patch }));
+  const extra = optionsPayload(options), initialOptions = optionsPayload(baseOptions);
+  const changedOptions = (Object.keys(extra) as (keyof typeof extra)[])
+    .filter(k => JSON.stringify(extra[k]) !== JSON.stringify(initialOptions[k]));
 
   const [id, setId] = useState(init.id);
   const [name, setName] = useState(init.name);
@@ -103,7 +124,7 @@ function NodeEditor({ node, onRefresh, onIssued, suspended }: {
   // is measured against the blank form, and its button is never quiet: adding needs nothing typed.
   const cur: NodeFields = { id, name, priority, hidden, pubRemark, privRemark, price, currency, cycle, expires, autoRenew, quota, quotaUnit, resetDay, mode };
   const base = init;
-  const dirty = !sameValues(snapshotOf(cur), snapshotOf(base)) || (isNew && id.trim() !== "");
+  const dirty = changedOptions.length > 0 || options.manual !== baseOptions.manual || !sameValues(snapshotOf(cur), snapshotOf(base)) || (isNew && id.trim() !== "");
   const guard = useLeaveGuard(dirty && !suspended);
 
   const doSave = (): Promise<boolean> => {
@@ -116,9 +137,13 @@ function NodeEditor({ node, onRefresh, onIssued, suspended }: {
     if (!dateValid) return bad(() => admin().editor.errDate);
     if (quotaNum === null) return bad(() => admin().editor.errQuota);
     if (dayNum === null) return bad(() => admin().editor.errResetDay);
+    const problem = optionsError(options, hub, node, baseOptions);
+    if (problem) return bad(() => problem === "duplicate" || problem === "limit" ? probeLabels()[problem] : nodeLabels()[problem]);
     return save.run(async () => {
       const res = await api.upsertNode({
+        if_revision: revision,
         ...(isNew ? { create: true } : {}),
+        ...(isNew ? extra : Object.fromEntries(changedOptions.map(k => [k, extra[k]]))),
         id: nid,
         name: name.trim() || nid,
         priority: rankNum,
@@ -138,7 +163,11 @@ function NodeEditor({ node, onRefresh, onIssued, suspended }: {
         throw err;
       });
       if (isNew && res.token) onIssued(res.token, name.trim() || res.id);
-      else setBase(cur);
+      else {
+        setBase(cur);
+        setRevision(res.revision);
+        setBaseOptions(options);
+      }
       await onRefresh();
     });
   };
@@ -201,6 +230,7 @@ function NodeEditor({ node, onRefresh, onIssued, suspended }: {
         <h1>{isNew ? t.addNode : node.name}</h1>
         {isNew ? null : (
           <div class="r">
+            <a class="btn ghost" href={`/admin/nodes/${encodeURIComponent(node.id)}/events`} onClick={follow}>{nodeLabels().events}</a>
             <a class="btn" href={`/node/${encodeURIComponent(node.id)}`} onClick={follow}>{t.viewDetail}</a>
           </div>
         )}
@@ -237,6 +267,7 @@ function NodeEditor({ node, onRefresh, onIssued, suspended }: {
               <input class="input" value={privRemark} {...limited(setPrivRemark, LIMITS.remark)} />
             </Field>
           </div>
+          <LabelFields hub={hub} form={options} change={change} />
         </Sec>
 
         <Sec title={t.billing}>
@@ -271,10 +302,11 @@ function NodeEditor({ node, onRefresh, onIssued, suspended }: {
               <input class="input mono" inputMode="numeric" aria-invalid={dayNum === null && (resetDay.trim() !== "" || failed)} value={resetDay} onInput={val(setResetDay)} />
             </Field>
             <Cell label={t.mode} w={2}>
-              <Seg label={t.mode} value={mode} options={MODE_KEYS.map((k) => ({ value: k, label: c.billMode[k] }))} onChange={setMode} />
+              <Select label={t.mode} value={mode} options={MODE_KEYS.map((k) => ({ value: k, label: c.billMode[k] }))} onChange={setMode} />
             </Cell>
           </div>
 
+          {node && <TrafficSources node={node} hub={hub} form={options} change={change} mode={mode} quota={quotaNum ?? 0} />}
           {!isNew ? (
             <Fold title={t.fix} onToggle={syncTrafficOnOpen}>
               <div class="fg">
@@ -290,6 +322,8 @@ function NodeEditor({ node, onRefresh, onIssued, suspended }: {
             </Fold>
           ) : null}
         </Sec>
+
+        <OptionFolds node={node} hub={hub} form={options} change={change} start={rules} />
 
         <div class="sheet-f">
           {!isNew ? (
@@ -413,24 +447,24 @@ function Install({ label, token, copied, onCopy, onDone }: {
   );
 }
 
-function AddFlow({ onRefresh }: { onRefresh: () => Promise<unknown> }) {
+function AddFlow({ hub, onRefresh }: { hub: HubState; onRefresh: () => Promise<unknown> }) {
   const [step, setStep] = useState<AddStep>({ kind: "form" });
   return step.kind === "issued"
     ? <Install label={step.label} token={step.token} copied={step.copied} onCopy={() => setStep((s) => (s.kind === "issued" ? { ...s, copied: true } : s))} />
-    : <NodeEditor node={null} onRefresh={onRefresh} onIssued={(token, label) => { setStep({ kind: "issued", label, token, copied: false }); window.scrollTo(0, 0); }} />;
+    : <NodeEditor hub={hub} node={null} onRefresh={onRefresh} onIssued={(token, label) => { setStep({ kind: "issued", label, token, copied: false }); window.scrollTo(0, 0); }} />;
 }
 
 /**
  * Editing a node. A reissued token is shown on the install step in place of the editor, which stays
  * mounted behind it, so edits not yet saved are still there when "done" returns to it.
  */
-function EditFlow({ node, onRefresh }: { node: NodeState; onRefresh: () => Promise<unknown> }) {
+function EditFlow({ node, hub, onRefresh, rules }: { node: NodeState; hub: HubState; rules?: boolean; onRefresh: () => Promise<unknown> }) {
   const [step, setStep] = useState<AddStep>({ kind: "form" });
   const issued = step.kind === "issued";
   return (
     <>
       <div hidden={issued}>
-        <NodeEditor node={node} onRefresh={onRefresh} suspended={issued} onIssued={(token, label) => { setStep({ kind: "issued", label, token, copied: false }); window.scrollTo(0, 0); }} />
+        <NodeEditor hub={hub} node={node} rules={rules} onRefresh={onRefresh} suspended={issued} onIssued={(token, label) => { setStep({ kind: "issued", label, token, copied: false }); window.scrollTo(0, 0); }} />
       </div>
       {step.kind === "issued" ? (
         <Install
@@ -445,265 +479,8 @@ function EditFlow({ node, onRefresh }: { node: NodeState; onRefresh: () => Promi
   );
 }
 
-/* -------------------------------------------------------------------- nodes */
 
-/** A click on the row itself opens the editor; clicks on its own links and buttons, or ending a text selection, do not. */
-const openRow = (id: string) => (e: MouseEvent) => {
-  if ((e.target as Element).closest("a, button, input")) return;
-  if (window.getSelection()?.toString()) return;
-  navigate(`/admin/nodes/${encodeURIComponent(id)}`);
-};
-
-function NodesAdmin({ hub }: { hub: HubState }) {
-  const A = admin();
-  const c = common();
-  const [query, setQuery] = useState("");
-  const rows = [...hub.nodes].sort(byRank).filter((n) => nodeMatches(n, query));
-  return (
-    <>
-      <div class="ph">
-        <h1>{c.nav.nodes}<span class="num">{hub.nodes.length}</span></h1>
-        <div class="r">
-          {hub.nodes.length > 0 ? (
-            <label class="search">
-              <Icon name="search" size={14} />
-              <input
-                id="culse-search"
-                class="input"
-                type="text"
-                placeholder={board().search}
-                aria-label={board().searchLabel}
-                value={query}
-                onInput={(e) => setQuery(e.currentTarget.value)}
-                onKeyDown={(e) => { if (e.key === "Escape") { setQuery(""); e.currentTarget.blur(); } }}
-              />
-              {query ? null : <kbd>/</kbd>}
-            </label>
-          ) : null}
-          <a class="btn primary" href="/admin/add" onClick={follow}><Icon name="plus" size={14} />{A.editor.addNode}</a>
-        </div>
-      </div>
-
-      {hub.nodes.length === 0 ? (
-        <div class="empty">{A.nodes.empty}</div>
-      ) : rows.length === 0 ? (
-        <div class="empty">{board().none}</div>
-      ) : (
-        <div class="tbl stack">
-          <table>
-            <thead>
-              <tr>
-                <th>{c.nav.nodes}</th>
-                <th>IP</th>
-                <th>Agent</th>
-                <th class="r" />
-              </tr>
-            </thead>
-            <tbody>
-              {rows.map((n) => (
-                <tr key={n.id} onClick={openRow(n.id)}>
-                  <td class="c-name">
-                    <div class="nm">
-                      <span class={`sd${n.online ? "" : " off"}`} role="img" aria-label={n.online ? c.online : c.offline} />
-                      {n.region ? <span class="tag">{n.region}</span> : null}
-                      <div class="nm-t">
-                        <div class="nm-n">{n.name}</div>
-                        <div class="sub">{n.id}</div>
-                      </div>
-                    </div>
-                  </td>
-                  <td class="ips">
-                    {n.ip4 || n.ip6 ? (
-                      <>
-                        {n.ip4 ? <div class="ip"><span>{n.ip4}</span><CopyIcon text={n.ip4} label="IPv4" /></div> : null}
-                        {n.ip6 ? <div class="ip"><span>{n.ip6}</span><CopyIcon text={n.ip6} label="IPv6" /></div> : null}
-                      </>
-                    ) : <span class="i3">{A.nodes.neverConnected}</span>}
-                  </td>
-                  <td class="ver">{n.agent_version ? `v${n.agent_version}` : <span class="i3">—</span>}</td>
-                  <td class="r c-act">
-                    <a class="btn" href={`/admin/nodes/${encodeURIComponent(n.id)}`} onClick={follow}>{c.edit}</a>
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      )}
-    </>
-  );
-}
-
-/* ------------------------------------------------------------ TCPing targets */
-
-function PingTargets({ hub, onRefresh }: { hub: HubState; onRefresh: () => Promise<unknown> }) {
-  const [pName, setPName] = useState("");
-  const [pHost, setPHost] = useState("");
-  const [pPort, setPPort] = useState("443");
-  const [pIv, setPIv] = useState("30");
-  const [editId, setEditId] = useState<number | null>(null);
-  const [eName, setEName] = useState("");
-  const [eHost, setEHost] = useState("");
-  const [ePort, setEPort] = useState("443");
-  const [eIv, setEIv] = useState("30");
-
-  const add = useAction();
-  const edit = useAction();
-  const rm = useAction();
-
-  // Serialise all TCPing target list writes so concurrent edit/add/delete never races.
-  const targetsBusy = add.phase === "busy" || edit.phase === "busy" || rm.phase === "busy";
-
-  const targetIdsKey = hub.ping_targets.map((x) => x.id).join(",");
-  useEffect(() => {
-    if (editId !== null && !hub.ping_targets.some((x) => x.id === editId)) {
-      setEditId(null);
-      edit.reset();
-    }
-  }, [editId, targetIdsKey]);
-
-  const putTargets = async (next: unknown[]) => {
-    await api.savePings(next as Array<Record<string, unknown>>);
-    await onRefresh();
-  };
-
-  const startEdit = (t: PingTarget) => {
-    if (targetsBusy) return;
-    add.reset();
-    edit.reset();
-    rm.reset();
-    setEditId(t.id);
-    setEName(t.name);
-    setEHost(t.host || "");
-    setEPort(String(t.port ?? 443));
-    setEIv(String(t.interval_sec ?? 30));
-  };
-
-  const cancelEdit = () => {
-    if (edit.phase === "busy") return;
-    edit.reset();
-    setEditId(null);
-  };
-
-  const parseTargetInput = (hRaw: string, pRaw: string, ivRaw: string, act: Action) => {
-    const host = hRaw.trim();
-    const port = parseIntRange(pRaw, 1, 65535);
-    const iv = parseIntRange(ivRaw, 5, 3600);
-    if (!host) { act.fail(() => admin().targets.errHost); return null; }
-    if (port === null) { act.fail(() => admin().targets.errPort); return null; }
-    if (iv === null) { act.fail(() => admin().targets.errInterval); return null; }
-    return { host, port, iv };
-  };
-
-  const saveEdit = (e: Event) => {
-    e.preventDefault();
-    if (targetsBusy || editId === null) return;
-    add.reset();
-    rm.reset();
-    const parsed = parseTargetInput(eHost, ePort, eIv, edit);
-    if (!parsed) return;
-    const id = editId;
-    const next = hub.ping_targets.map((x) =>
-      x.id === id
-        ? { ...x, id: x.id, name: eName.trim() || clipBytes(parsed.host, LIMITS.targetName), host: parsed.host, port: parsed.port, interval_sec: parsed.iv, enabled: x.enabled ?? true }
-        : x
-    );
-    void edit.run(() => putTargets(next)).then((ok) => {
-      if (ok) setEditId(null);
-    });
-  };
-
-  const addTarget = (e: Event) => {
-    e.preventDefault();
-    if (targetsBusy) return;
-    edit.reset();
-    rm.reset();
-    const parsed = parseTargetInput(pHost, pPort, pIv, add);
-    if (!parsed) return;
-    void add.run(() => putTargets([...hub.ping_targets, { name: pName.trim() || clipBytes(parsed.host, LIMITS.targetName), host: parsed.host, port: parsed.port, interval_sec: parsed.iv, enabled: true }]))
-      .then((ok) => { if (ok) { setPName(""); setPHost(""); } });
-  };
-
-  const listFailure = firstFailure(add, edit, rm);
-  const editFailed = edit.phase === "failed";
-  const ePortOk = parseIntRange(ePort, 1, 65535) !== null;
-  const eIvOk = parseIntRange(eIv, 5, 3600) !== null;
-  const A = admin();
-  const T = A.targets;
-
-  return (
-    <Sec title={T.title} list>
-      {/* One grid for the head, every row, the row being edited and the new row: a value and the
-          input that replaces it share a box, so editing changes no height, edge or column. */}
-      <div class="tg">
-        <div class="tg-r tg-h" aria-hidden="true">
-          <span>{T.name}</span><span>{T.host}</span><span>{T.port}</span><span>{T.interval}</span><span />
-        </div>
-        {hub.ping_targets.map((t) =>
-          editId === t.id ? (
-            <form
-              key={t.id}
-              class="tg-r tg-f"
-              noValidate
-              onSubmit={saveEdit}
-              onKeyDown={(e) => { if (e.key === "Escape") cancelEdit(); }}
-            >
-              <input class="input n" aria-label={T.name} autoFocus value={eName} {...limited(setEName, LIMITS.targetName)} placeholder={T.namePh} />
-              <input class="input mono h" aria-label={T.host} spellcheck={false} aria-invalid={editFailed && !eHost.trim()} value={eHost} {...limited(setEHost, LIMITS.host)} placeholder="ct.example.com" />
-              <input class="input mono p" aria-label={T.port} inputMode="numeric" maxLength={5} aria-invalid={editFailed && !ePortOk} value={ePort} onInput={val(setEPort)} />
-              <div class="combo i">
-                <input class="input mono" aria-label={T.intervalLabel} inputMode="numeric" aria-invalid={editFailed && !eIvOk} value={eIv} onInput={val(setEIv)} />
-                <span class="unit">{T.sec}</span>
-              </div>
-              <div class="tg-a">
-                <button type="submit" class="btn primary" aria-busy={edit.phase === "busy"} disabled={targetsBusy}>{A.save}</button>
-                <button type="button" class="btn" disabled={targetsBusy} onClick={cancelEdit}>{A.cancel}</button>
-              </div>
-            </form>
-          ) : (
-            <div key={t.id} class="tg-r">
-              <span class="tg-v n">{t.name}</span>
-              <span class="tg-v h">{t.host}</span>
-              <span class="tg-v p">{t.port}</span>
-              <span class="tg-v i">{T.secN(t.interval_sec ?? 30)}</span>
-              <div class="tg-a">
-                <button type="button" class="btn" disabled={targetsBusy} onClick={() => startEdit(t)}>{common().edit}</button>
-                <ArmedButton
-                  label={A.remove}
-                  confirm={A.confirm}
-                  disabled={targetsBusy}
-                  onConfirm={() => {
-                    add.reset();
-                    edit.reset();
-                    return rm.run(() => putTargets(hub.ping_targets.filter((x) => x.id !== t.id)));
-                  }}
-                />
-              </div>
-            </div>
-          )
-        )}
-        {hub.ping_targets.length < 8 ? (
-          <form class="tg-r tg-f tg-new" noValidate onSubmit={addTarget}>
-            <input class="input n" aria-label={T.name} value={pName} {...limited(setPName, LIMITS.targetName)} placeholder={T.namePh} />
-            <input class="input mono h" aria-label={T.host} spellcheck={false} value={pHost} {...limited(setPHost, LIMITS.host)} placeholder="ct.example.com" />
-            <input class="input mono p" aria-label={T.port} inputMode="numeric" maxLength={5} value={pPort} onInput={val(setPPort)} />
-            <div class="combo i">
-              <input class="input mono" aria-label={T.intervalLabel} inputMode="numeric" value={pIv} onInput={val(setPIv)} />
-              <span class="unit">{T.sec}</span>
-            </div>
-            <div class="tg-a">
-              <ActionButton action={add} type="submit" disabled={targetsBusy} done={A.added}><Icon name="plus" size={14} />{A.add}</ActionButton>
-            </div>
-          </form>
-        ) : null}
-      </div>
-      {listFailure ? <p class="sec-e" role="alert">{listFailure}</p> : null}
-    </Sec>
-  );
-}
-
-/* ------------------------------------------------------------------- alerts */
-
+/* Notifications and scheduled traffic reports */
 const REPORTS = ["report_daily", "report_weekly", "report_monthly"] as const;
 
 function AlertsAdmin({ hub, onRefresh }: { hub: HubState; onRefresh: () => Promise<unknown> }) {
@@ -712,6 +489,8 @@ function AlertsAdmin({ hub, onRefresh }: { hub: HubState; onRefresh: () => Promi
   const [whUrl, setWhUrl] = useState(hub.site.webhook_url || "");
   const [whSecret, setWhSecret] = useState("");
   const [numbers, setNumbers] = useState(() => alertNumbersOf(hub.site));
+  const [rules, setRules] = useState(() => remindersOf(hub.site));
+  const [open, expand] = useState<Panel>("");
   const [reports, setReports] = useState({
     report_daily: hub.site.report_daily ?? false,
     report_weekly: hub.site.report_weekly ?? false,
@@ -772,7 +551,8 @@ function AlertsAdmin({ hub, onRefresh }: { hub: HubState; onRefresh: () => Promi
 
   const parsed = parseAlertNumbers(numbers);
   const site = baseline;
-  const dirty = tgToken.trim() !== "" || whSecret.trim() !== ""
+  const dirty = JSON.stringify(rules) !== JSON.stringify(remindersOf(site))
+    || tgToken.trim() !== "" || whSecret.trim() !== ""
     || tgChat.trim() !== (site.telegram_chat_id || "") || whUrl.trim() !== (site.webhook_url || "")
     || !sameValues(parsed, parseAlertNumbers(alertNumbersOf(site)))
     || REPORTS.some((k) => reports[k] !== (site[k] ?? false));
@@ -786,15 +566,28 @@ function AlertsAdmin({ hub, onRefresh }: { hub: HubState; onRefresh: () => Promi
     if (parsed.traffic_warn_pct === null) return bad(() => admin().alerts.errTraffic);
     if (parsed.daily_warn_gib === null) return bad(() => admin().alerts.errDailyTraffic);
     if (parsed.expiry_warn_days === null) return bad(() => admin().alerts.errExpiry);
+    const issue = reminderIssue(rules);
+    if (issue) {
+      expand(issue === "badDays" || issue === "badHour" ? "renewal" : "network");
+      return bad(() => ruleLabels()[issue]);
+    }
+    if (parsed.cpu_warn_pct === null || parsed.ram_warn_pct === null || parsed.disk_warn_pct === null ||
+        parsed.rx_warn_mbps === null || parsed.tx_warn_mbps === null || parsed.resource_hold_sec === null) expand("resource");
     if (parsed.cpu_warn_pct === null || parsed.ram_warn_pct === null || parsed.disk_warn_pct === null) return bad(() => admin().alerts.errResource);
     if (parsed.rx_warn_mbps === null || parsed.tx_warn_mbps === null) return bad(() => admin().alerts.errBandwidth);
     if (parsed.resource_hold_sec === null) return bad(() => admin().alerts.errHold);
     if (parsed.report_hour === null) return bad(() => admin().alerts.errHour);
     if (parsed.report_utc_offset === null) return bad(() => admin().alerts.errOffset);
-    const body = { ...channelValues(), ...parsed, ...reports };
+    const schedule = reminderPayload(rules, site);
+    const { expiry_warn_days: _legacy, ...validated } = parsed;
+    const body = { if_revision: site.settings_revision, ...channelValues(), ...validated, ...reports, ...schedule };
     return save.run(async () => {
-      await api.saveSettings(body);
-      setBaseline({ ...site, ...parsed as Record<string, number>, ...reports, telegram_chat_id: tgChat.trim(), webhook_url: whUrl.trim() });
+      const { revision } = await api.saveSettings(body);
+      const next = { ...site, settings_revision: revision, ...validated as Record<string, number>, ...reports, ...schedule,
+        telegram_chat_id: tgChat.trim(), webhook_url: whUrl.trim() };
+      setBaseline(next);
+      setRules(remindersOf(next));
+      expand("");
       setTgToken("");
       setWhSecret("");
       await onRefresh();
@@ -803,6 +596,24 @@ function AlertsAdmin({ hub, onRefresh }: { hub: HubState; onRefresh: () => Promi
 
   const A = admin();
   const L = A.alerts;
+  const revert = () => {
+    setTgToken(""); setWhSecret(""); setTgChat(site.telegram_chat_id ?? ""); setWhUrl(site.webhook_url ?? "");
+    setRules(remindersOf(site)); setNumbers(alertNumbersOf(site)); expand("");
+    setReports({ report_daily: !!site.report_daily, report_weekly: !!site.report_weekly, report_monthly: !!site.report_monthly });
+    save.reset();
+    guard.stay();
+  };
+  const actions = (channels = false) => <div class={channels ? "sheet-f channel-actions" : "sheet-f x-save"}>
+    {channels && <ActionButton action={test} disabled={save.phase === "busy"} class="btn lead" done={L.sent}
+      onClick={sendTest}>{L.sendTest}</ActionButton>}
+    <SheetNote failure={channels ? firstFailure(save, test) : save.message} held={guard.held} />
+    {!channels && dirty && !guard.held && !firstFailure(save,test) && <span role="status" class="x-outcome">{A.unsaved}</span>}
+    {(!channels || guard.held) && <button type="button" class={guard.held ? "btn discard" : "btn ghost"} disabled={!dirty || save.phase === "busy"} onClick={guard.held ? guard.discard : revert}>
+      {guard.held ? A.discard : A.cancel}
+    </button>}
+    <ActionButton action={save} disabled={test.phase === "busy"} class="btn primary" quiet={!dirty} done={A.saved}
+      onClick={() => { void guard.saveThenLeave(saveAll); }}>{A.save}</ActionButton>
+  </div>;
   const numberCell = (key: keyof typeof numbers, label: string, unit: string) => (
     <Cell label={label}>
       <div class="combo">
@@ -816,6 +627,9 @@ function AlertsAdmin({ hub, onRefresh }: { hub: HubState; onRefresh: () => Promi
   return (
     <>
       <div class="ph"><h1>{common().nav.alerts}</h1></div>
+      <RulePanel hub={hub} fields={numbers} setFields={v => setNumbers(s => ({ ...s, ...v }))}
+        values={rules} set={setRules} open={open} expand={expand}>{actions()}</RulePanel>
+      <Exceptions nodes={hub.nodes} />
       <div class="pane sheet">
         <Sec title={L.notify}>
           <div class="fg">
@@ -834,21 +648,8 @@ function AlertsAdmin({ hub, onRefresh }: { hub: HubState; onRefresh: () => Promi
             {numberCell("offline_grace_sec", L.offlineAfter, L.sec)}
             {numberCell("traffic_warn_pct", L.trafficAlert, "%")}
             {numberCell("daily_warn_gib", L.dailyTraffic, "GiB")}
-            {numberCell("expiry_warn_days", L.expiryAlert, L.days)}
           </div>
           <p class="sec-help">{L.dailyTrafficHint}</p>
-        </Sec>
-
-        <Sec title={L.resources}>
-          <div class="fg resources">
-            {numberCell("cpu_warn_pct", L.cpu, "%")}
-            {numberCell("ram_warn_pct", L.ram, "%")}
-            {numberCell("disk_warn_pct", L.disk, "%")}
-            {numberCell("rx_warn_mbps", L.download, "Mbps")}
-            {numberCell("tx_warn_mbps", L.upload, "Mbps")}
-            {numberCell("resource_hold_sec", L.hold, L.sec)}
-          </div>
-          <p class="sec-help">{L.resourcesHint}</p>
         </Sec>
 
         <Sec title={L.reports}>
@@ -866,12 +667,7 @@ function AlertsAdmin({ hub, onRefresh }: { hub: HubState; onRefresh: () => Promi
           <p class="sec-help">{L.reportsHint}</p>
         </Sec>
 
-        <div class="sheet-f">
-          <ActionButton action={test} disabled={save.phase === "busy"} class="btn lead" done={L.sent} onClick={sendTest}>{L.sendTest}</ActionButton>
-          <SheetNote failure={firstFailure(save, test)} held={guard.held} />
-          {guard.held ? <button type="button" class="btn discard" onClick={guard.discard}>{A.discard}</button> : null}
-          <ActionButton action={save} disabled={test.phase === "busy"} class="btn primary" quiet={!dirty} done={A.saved} onClick={() => { void guard.saveThenLeave(saveAll); }}>{A.save}</ActionButton>
-        </div>
+        {actions(true)}
       </div>
       <AlertHistory nodes={hub.nodes} testPhase={test.phase} />
     </>
@@ -924,7 +720,8 @@ function MmdbStatus({ hub, dlAction }: { hub: HubState; dlAction: Action }) {
 const CUR_PW_ID = "culse-cur-pw";
 const focusCurrent = () => document.getElementById(CUR_PW_ID)?.focus();
 
-function SettingsAdmin({ hub, wsLive, onRefresh, onPasswordChange }: Omit<AdminViewProps, "route">) {
+function SettingsAdmin({ hub, trail, wsLive, onRefresh, onPasswordChange }: Omit<AdminViewProps, "route">) {
+  const [editing, setEditing] = useState(false);
   const site = hub.site;
   const [title, setTitle] = useState(site.title);
   const [theme, setTheme] = useState<SiteTheme>(site.theme || "auto");
@@ -969,8 +766,11 @@ function SettingsAdmin({ hub, wsLive, onRefresh, onPasswordChange }: Omit<AdminV
     if (credential) payload.current_password = curPw;
     let wrong = false;
     return save.run(async () => {
-      try { await api.saveSettings(payload); } catch (e) { wrong = e instanceof ApiError && e.code === "invalid_current_password"; throw e; }
-      setBase({ ...base, title: title.trim() || "culse", theme, globe_open: globe, admin_username: name });
+      const { revision } = await api.saveSettings({ ...payload, if_revision: base.settings_revision }).catch((e: unknown) => {
+        wrong = e instanceof ApiError && e.code === "invalid_current_password";
+        throw e;
+      });
+      setBase({ ...base, settings_revision: revision, title: title.trim() || "culse", theme, globe_open: globe, admin_username: name });
       setTitle(title.trim() || "culse");
       if (newPw) onPasswordChange();
       await onRefresh();
@@ -994,8 +794,9 @@ function SettingsAdmin({ hub, wsLive, onRefresh, onPasswordChange }: Omit<AdminV
 
   return (
     <>
-      <div class="ph"><h1>{c.nav.settings}</h1></div>
-      <div class="pane sheet">
+      <ProbeTargets hub={hub} trail={trail} onRefresh={onRefresh} disabled={dirty || save.phase === "busy"} onEditing={setEditing} />
+      <div class="ph settings-title"><h1>{c.nav.settings}</h1></div>
+      <div class="pane sheet" inert={editing || undefined}>
         <Sec title={t.site}>
           <div class="fg">
             <Field label={t.siteTitle} w={2}><input class="input" value={title} {...limited(setTitle, LIMITS.siteTitle)} /></Field>
@@ -1007,8 +808,6 @@ function SettingsAdmin({ hub, wsLive, onRefresh, onPasswordChange }: Omit<AdminV
             </Cell>
           </div>
         </Sec>
-
-        <PingTargets hub={hub} onRefresh={onRefresh} />
 
         <Sec title={t.region}>
           <div class="fg">
@@ -1044,7 +843,7 @@ function SettingsAdmin({ hub, wsLive, onRefresh, onPasswordChange }: Omit<AdminV
         </Sec>
 
         <Sec title={t.data}>
-          <div class="fg">
+          <div class="fg data-settings">
             <Cell label={t.dataDir} w={2}><output class="calc line pick">{site.data_dir || "—"}</output></Cell>
             <Cell label={t.database}><output class="calc">{fmtBytes(site.sqlite_bytes)}</output></Cell>
             <Cell>
@@ -1066,16 +865,18 @@ function SettingsAdmin({ hub, wsLive, onRefresh, onPasswordChange }: Omit<AdminV
 
 /* --------------------------------------------------------------------- root */
 
-export function AdminView({ hub, route, wsLive, onRefresh, onPasswordChange }: AdminViewProps) {
-  if (route.kind === "add") return <AddFlow onRefresh={onRefresh} />;
+export function AdminView({ hub, trail, route, wsLive, onRefresh, onPasswordChange }: AdminViewProps) {
+  if (route.kind === "add") return <AddFlow hub={hub} onRefresh={onRefresh} />;
   if (route.kind === "edit") {
     const node = hub.nodes.find((n) => n.id === route.nodeId);
     if (!node) {
       return <div class="ph"><BackToNodes /><h1>{common().nodeMissing}</h1></div>;
     }
-    return <EditFlow key={node.id} node={node} onRefresh={onRefresh} />;
+    if (route.sub === "events" || route.sub === "alerts")
+      return <NodeEvents key={node.id} node={node} hub={hub} fromAlerts={route.sub === "alerts"} />;
+    return <EditFlow key={node.id} node={node} hub={hub} rules={route.sub === "rules"} onRefresh={onRefresh} />;
   }
   if (route.kind === "admin" && route.tab === "alerts") return <AlertsAdmin hub={hub} onRefresh={onRefresh} />;
-  if (route.kind === "admin" && route.tab === "settings") return <SettingsAdmin hub={hub} wsLive={wsLive} onRefresh={onRefresh} onPasswordChange={onPasswordChange} />;
-  return <NodesAdmin hub={hub} />;
+  if (route.kind === "admin" && route.tab === "settings") return <SettingsAdmin hub={hub} trail={trail} wsLive={wsLive} onRefresh={onRefresh} onPasswordChange={onPasswordChange} />;
+  return <NodesAdmin hub={hub} onRefresh={onRefresh} />;
 }

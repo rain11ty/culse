@@ -45,13 +45,17 @@ export function matchesFilter(n: NodeState, filter: NodeFilter, warnPct: number,
   return true;
 }
 
-/** Match the UTC monthly boundary used by the hub, independently of the report timezone. */
-export function trafficBudget(n: NodeState, now: number) {
-  if (!(n.cycle_quota_gb > 0) || !Number.isFinite(now) || !Number.isFinite(n.cycle_used_bytes)) return null;
+export function nextReset(n: NodeState, now: number) {
   const day = Number.isInteger(n.reset_day) && n.reset_day >= 1 && n.reset_day <= 28 ? n.reset_day : 1;
   const date = new Date(now * 1000);
   const month = date.getUTCMonth() + Number(date.getUTCDate() >= day);
-  const reset = Date.UTC(date.getUTCFullYear(), month, day) / 1000;
+  return Date.UTC(date.getUTCFullYear(), month, day) / 1000;
+}
+
+/** Match the UTC monthly boundary used by the hub, independently of the report timezone. */
+export function trafficBudget(n: NodeState, now: number) {
+  if (!(n.cycle_quota_gb > 0) || !Number.isFinite(now) || !Number.isFinite(n.cycle_used_bytes)) return null;
+  const reset = nextReset(n, now);
   const seconds = reset - now;
   const remaining = Math.max(0, n.cycle_quota_gb * GiB - n.cycle_used_bytes);
   const daily = seconds >= DAY ? remaining / (seconds / DAY) : null;

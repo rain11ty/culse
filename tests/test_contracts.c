@@ -1,16 +1,17 @@
 /*
- * culse — Executable Security & Storage Contract Tests (TEST-C-01 .. TEST-C-06)
+ * culse — Executable Security & Storage Contract Tests (TEST-C-01 .. TEST-C-07)
  *
  * Mechanically verifies:
  *   TEST-C-01: Strict JSON key-set allowlist on Guest HTTP /api/state AND Guest WS /ws/live,
- *              hidden-node omission + 404 history parity, and 401 on all 10 /api/admin/ routes.
+ *              hidden-node omission + 404 history parity, and 401 on all 12 /api/admin/ routes.
  *   TEST-C-02: Zero plaintext node tokens, admin password, Telegram bot token, or webhook secret
  *              anywhere in culse.db, culse.db-wal, or streamed GET /api/admin/backup bytes.
  *   TEST-C-03: Agent URL query-param token rejection (/ws/agent?token=... and /api/agent/ip?token=...).
  *   TEST-C-04: API-supplied region/lat/lon ignored on POST /api/admin/nodes (region is MMDB-only).
- *   TEST-C-05: TCPing target cap (CULSE_MAX_PING_TARGETS), deletion cascade (SQLite + live pings),
+ *   TEST-C-05: Per-node and global probe caps, deletion cascade (SQLite + live pings),
  *              and zero ID reuse for targets added in the same save that drops an ID.
  *   TEST-C-06: Admin-only resource and traffic report rules, validation, rollback and persistence.
+ *   TEST-C-07: Negotiated per-node TCP / ICMP, status and range isolation with a real agent.
  */
 
 #include "culse/agent_client.h"
@@ -255,13 +256,15 @@ static void assert_strict_guest_projection(const char *transport, const char *js
         "is_admin", "server_ts", "site", "ping_targets", "nodes"
     };
     static const char *const site_allow[] = {
-        "title", "theme", "globe_open", "traffic_warn_pct"
+        "title", "theme", "globe_open", "traffic_warn_pct", "fx"
     };
     static const char *const pt_allow[] = {
-        "id", "name"
+        "id", "name", "protocol", "carrier"
     };
     static const char *const node_allow[] = {
         "id", "name", "priority", "region", "region_name", "lat", "lon",
+        "online_sec", "offline_sec", "today_rx_bytes", "today_tx_bytes", "today_incomplete",
+        "net_invalid", "group", "tags",
         "online", "metric_age_sec", "public_remark", "price", "currency", "bill_cycle", "expires_at",
         "cycle_mode", "cycle_quota_gb", "reset_day", "cycle_used_bytes",
         "cycle_rx_bytes", "cycle_tx_bytes",
@@ -273,10 +276,10 @@ static void assert_strict_guest_projection(const char *transport, const char *js
         "rx_bps", "tx_bps", "load1", "load5", "load15", "tcp", "udp", "uptime", "pings", "last_seen"
     };
     static const char *const ping_allow_http[] = {
-        "target_id", "rtt_ms", "ok", "hist"
+        "target_id", "rtt_ms", "ok", "minute", "sample_ts", "hist"
     };
     static const char *const ping_allow_ws[] = {
-        "target_id", "rtt_ms", "ok"
+        "target_id", "rtt_ms", "ok", "minute", "sample_ts"
     };
 
     yyjson_doc *doc = yyjson_read(json_str, strlen(json_str), 0);
@@ -388,7 +391,9 @@ static void test_notify_rules(uint16_t port, const char *sid, const char *db_pat
                         "\"report_monthly\":true,\"report_hour\":23,\"report_utc_offset\":14}",
                         resp, 262144U, &len, NULL, 0U) == 200);
     assert(http_call_ex(port, "POST", settings, sid, NULL,
-                        "{\"report_hour\":0,\"report_utc_offset\":-12}",
+                        "{\"report_hour\":0,\"report_utc_offset\":-12,"
+                        "\"network_count\":4,\"network_ms\":0,\"network_mask\":3,"
+                        "\"network_enabled\":true,\"renewal_days\":[14,7,3,1,0],\"renewal_hour\":8}",
                         resp, 262144U, &len, NULL, 0U) == 200);
     static const char *const invalid[] = {
         "{\"cpu_warn_pct\":101}", "{\"ram_warn_pct\":-1}", "{\"disk_warn_pct\":99.5}",
@@ -399,6 +404,9 @@ static void test_notify_rules(uint16_t port, const char *sid, const char *db_pat
         "{\"resource_hold_sec\":0}", "{\"resource_hold_sec\":86401}",
         "{\"report_hour\":24}", "{\"report_hour\":\"8\"}", "{\"report_utc_offset\":15}",
         "{\"report_utc_offset\":-13}", "{\"report_utc_offset\":18446744073709551615}",
+        "{\"network_ms\":5001}", "{\"network_mask\":0}", "{\"network_enabled\":1}",
+        "{\"network_count\":1}", "{\"network_count\":11}", "{\"renewal_hour\":24}",
+        "{\"renewal_days\":[3,3]}", "{\"renewal_days\":[14,15]}", "{\"renewal_days\":[366]}",
         "{\"report_daily\":null}", "{\"report_weekly\":1}",
         "{\"site_title\":\"wrong\",\"cpu_warn_pct\":0,\"report_monthly\":\"true\"}"
     };
@@ -435,6 +443,9 @@ static void test_notify_rules(uint16_t port, const char *sid, const char *db_pat
     assert(rules->resource_hold_sec == 86400);
     assert(rules->report_daily && rules->report_weekly && rules->report_monthly);
     assert(rules->report_hour == 0 && rules->report_utc_offset == -12);
+    assert(rules->network_enabled && rules->network_count == 4 && !rules->network_ms && rules->network_mask == 3);
+    assert(rules->renewal_hour == 8 && rules->renewal_count == 5 && rules->renewal_custom);
+    assert(rules->renewal_days[0] == 14 && !rules->renewal_days[4]);
     free(saved);
 #else
     (void)db_path;
@@ -485,11 +496,19 @@ static void run_contract_suite(void) {
     culse_hub_t *hub = NULL;
     assert(culse_hub_create(ini_path, &hub) == CULSE_OK);
     const culse_notify_rules_t *defaults = &culse_hub_config(hub)->rules;
-    assert(!defaults->cpu_warn_pct && !defaults->ram_warn_pct && !defaults->disk_warn_pct);
     assert(!defaults->rx_warn_mbps && !defaults->tx_warn_mbps);
-    assert(!defaults->daily_warn_gib);
     assert(defaults->resource_hold_sec == 300);
+    assert(!defaults->network_enabled && defaults->network_count == 3 && defaults->network_ms == 250);
+#if CULSE_HAVE_SQLITE3
+    assert(defaults->cpu_warn_pct == 80 && defaults->ram_warn_pct == 80 && defaults->disk_warn_pct == 80);
+    assert(defaults->daily_warn_gib == 50);
     assert(!defaults->report_daily && !defaults->report_weekly && !defaults->report_monthly);
+    assert(defaults->renewal_custom && defaults->renewal_count == 3);
+#else
+    assert(!defaults->cpu_warn_pct && !defaults->ram_warn_pct && !defaults->disk_warn_pct);
+    assert(!defaults->daily_warn_gib && !defaults->report_daily && !defaults->report_weekly &&
+           !defaults->report_monthly);
+#endif
     assert(defaults->report_hour == 9 && defaults->report_utc_offset == 8);
     culse_hub_auth(hub)->argon2_mem_kib = 1024U;
     culse_hub_auth(hub)->argon2_passes = 2U;
@@ -540,6 +559,59 @@ static void run_contract_suite(void) {
                         resp, 262144U, &rlen, NULL, 0U) == 200);
     extract_token((const char *)resp, priv_tok, sizeof(priv_tok));
 
+    /* A second editor still holds this generation while the first saves. */
+    assert(http_call_ex(port, "GET", "/api/state", sid, NULL, NULL, resp, 262144U, &rlen, NULL, 0U) == 200);
+    yyjson_doc *state_doc = yyjson_read((char *)resp, rlen, 0);
+    assert(state_doc);
+    yyjson_val *snapshot = yyjson_obj_get(yyjson_doc_get_root(state_doc), "site");
+    uint64_t revision = yyjson_get_uint(yyjson_obj_get(snapshot, "nodes_revision"));
+    assert(revision && yyjson_get_uint(yyjson_obj_get(snapshot, "settings_revision")));
+    yyjson_doc_free(state_doc);
+    char stale[256];
+    (void)snprintf(stale, sizeof(stale), "{\"if_revision\":%llu,\"ids\":[\"pub-1\",\"priv-hidden\"],"
+                   "\"group\":\"private_lab\",\"add_tags\":[\"Edge\",\"EDGE\",\"tag_private\"]}",
+                   (unsigned long long)revision);
+    /* Scope edits cannot change hidden status, tokens, or the rest of a policy. */
+    assert(http_call_ex(port, "POST", "/api/admin/nodes/batch", sid, NULL,
+                        stale, resp, 262144U, &rlen, NULL, 0U) == 200);
+    assert(http_call_ex(port, "POST", "/api/admin/nodes/batch", sid, NULL,
+                        stale, resp, 262144U, &rlen, NULL, 0U) == 409);
+    assert(strstr((char *)resp, "config_changed"));
+    (void)snprintf(stale, sizeof(stale), "{\"if_revision\":%llu,\"id\":\"pub-1\",\"group\":\"discarded\"}",
+                   (unsigned long long)revision);
+    assert(http_call_ex(port, "POST", "/api/admin/nodes", sid, NULL,
+                        stale, resp, 262144U, &rlen, NULL, 0U) == 409);
+    assert(http_call_ex(port, "POST", "/api/admin/pings", sid, NULL,
+                        "{\"if_revision\":0,\"targets\":[]}", resp, 262144U, &rlen, NULL, 0U) == 409);
+    assert(http_call_ex(port, "POST", "/api/admin/settings", sid, NULL,
+                        "{\"if_revision\":0,\"cpu_warn_pct\":0}", resp, 262144U, &rlen, NULL, 0U) == 409);
+    assert(http_call_ex(port, "POST", "/api/admin/nodes/batch", sid, NULL,
+                        "{\"ids\":[\"pub-1\",\"missing\"],\"group\":\"discarded\"}",
+                        resp, 262144U, &rlen, NULL, 0U) == 400);
+    assert(http_call_ex(port, "GET", "/api/state", sid, NULL, NULL,
+                        resp, 262144U, &rlen, NULL, 0U) == 200);
+    assert(strstr((char *)resp, "private_lab") && !strstr((char *)resp, "discarded"));
+    assert(strstr((char *)resp, "\"tags\":[\"Edge\",\"tag_private\"]"));
+    assert(http_call_ex(port, "GET", "/api/state", NULL, NULL, NULL,
+                        resp, 262144U, &rlen, NULL, 0U) == 200);
+    assert(!strstr((char *)resp, "private_lab") && !strstr((char *)resp, "tag_private"));
+    assert(http_call_ex(port, "GET", "/api/nodes/priv-hidden/history?range=p7d", NULL, NULL, NULL,
+                        resp, 262144U, &rlen, NULL, 0U) == 404);
+    assert(http_call_ex(port, "GET", "/api/nodes/priv-hidden/history?range=up30d", NULL, NULL, NULL,
+                        resp, 262144U, &rlen, NULL, 0U) == 404);
+    assert(http_call_ex(port, "GET", "/api/admin/nodes/events?node=pub-1", sid, NULL, NULL,
+                        resp, 262144U, &rlen, NULL, 0U) == 200);
+    assert(strstr((char *)resp, "\"events\":[]"));
+    assert(http_call_ex(port, "POST", "/api/admin/pings", sid, NULL,
+                        "{\"targets\":[{\"name\":\"PrivateProbe\",\"host\":\"127.0.0.1\","
+                        "\"protocol\":\"icmp\",\"scope\":\"only\",\"ids\":[\"priv-hidden\"]}]}",
+                        resp, 262144U, &rlen, NULL, 0U) == 200);
+    assert(http_call_ex(port, "GET", "/api/state", NULL, NULL, NULL,
+                        resp, 262144U, &rlen, NULL, 0U) == 200);
+    assert(!strstr((char *)resp, "PrivateProbe"));
+    assert(http_call_ex(port, "POST", "/api/admin/pings", sid, NULL,
+                        "{\"targets\":[]}", resp, 262144U, &rlen, NULL, 0U) == 200);
+
     /* Invalid endpoints and out-of-range intervals must not silently replace the list. */
     assert(http_call_ex(port, "POST", "/api/admin/pings", sid, NULL,
                         "{\"targets\":[{\"host\":\"10.0.0.1\",\"port\":80}]}",
@@ -555,10 +627,12 @@ static void run_contract_suite(void) {
                         resp, 262144U, &rlen, NULL, 0U) == 400);
 
     /* Configure an enabled TCPing target so ping_targets & node.pings are populated */
-    char ping_body[256];
+    char ping_body[512];
     (void)snprintf(ping_body, sizeof(ping_body),
                    "{\"targets\":[{\"id\":1,\"name\":\"LocalProbe\",\"host\":\"127.0.0.1\","
-                   "\"port\":%u,\"interval_sec\":5,\"enabled\":true}]}",
+                   "\"port\":%u,\"carrier\":1,\"interval_sec\":5,\"enabled\":true},"
+                   "{\"id\":2,\"name\":\"Echo\",\"host\":\"127.0.0.1\",\"protocol\":\"icmp\","
+                   "\"carrier\":2,\"interval_sec\":5,\"scope\":\"only\",\"ids\":[\"pub-1\"]}]}",
                    port);
     assert(http_call_ex(port, "POST", "/api/admin/pings", sid, NULL, ping_body,
                         resp, 262144U, &rlen, NULL, 0U) == 200);
@@ -586,6 +660,7 @@ static void run_contract_suite(void) {
     assert(online);
 
     /* === TEST-C-01: Strict Guest Allowlist on HTTP /api/state AND WS /ws/live + 401 on all admin routes === */
+    assert(strstr((const char *)resp, "\"minute\":") != NULL);
     assert_strict_guest_projection("HTTP /api/state", (const char *)resp, true);
 
     char *ws_json = calloc(1U, 65536U);
@@ -609,12 +684,50 @@ static void run_contract_suite(void) {
         yyjson_doc_free(adoc);
     }
 
+    /* The same real agent must also return the ICMP target, including on
+     * kernels that report an explicit permission/unavailable status. */
+    bool echo = false;
+    for (int i = 0; i < 40 && !echo; ++i) {
+        assert(http_call_ex(port, "GET", "/api/state", sid, NULL, NULL,
+                            resp, 262144U, &rlen, NULL, 0U) == 200);
+        echo = strstr((char *)resp, "\"net_v1\":true") &&
+               strstr((char *)resp, "\"target_id\":2") && strstr((char *)resp, "\"available_interfaces\":");
+        if (!echo) sleep_ms(100);
+    }
+    assert(echo);
+    assert(http_call_ex(port, "GET", "/api/nodes/pub-1/history?range=p7d", NULL, NULL, NULL,
+                        resp, 262144U, &rlen, NULL, 0U) == 200);
+    assert(strstr((char *)resp, "\"count\":168") && strstr((char *)resp, "\"carrier\":2"));
+    assert(!strstr((char *)resp, "127.0.0.1") && !strstr((char *)resp, "Echo"));
+    assert(http_call_ex(port, "POST", "/api/admin/nodes", sid, NULL,
+                        "{\"id\":\"pub-1\",\"interfaces\":[\"culse_no_such\"]}",
+                        resp, 262144U, &rlen, NULL, 0U) == 400);
+    assert(strstr((char *)resp, "invalid_interfaces"));
+    assert(http_call_ex(port, "POST", "/api/admin/nodes", sid, NULL,
+                        "{\"id\":\"pub-1\",\"probe_ids\":[1],\"billing_mode\":\"inbound\","
+                        "\"overrides\":{\"cpu_warn_pct\":0,\"ram_warn_pct\":83}}",
+                        resp, 262144U, &rlen, NULL, 0U) == 200);
+    /* Even a cached range must reflect the new assignment immediately. */
+    assert(http_call_ex(port, "GET", "/api/nodes/pub-1/history?range=p7d", NULL, NULL, NULL,
+                        resp, 262144U, &rlen, NULL, 0U) == 200);
+    assert(strstr((char *)resp, "\"carrier\":1") && !strstr((char *)resp, "\"carrier\":2"));
+    assert(http_call_ex(port, "GET", "/api/state", NULL, NULL, NULL,
+                        resp, 262144U, &rlen, NULL, 0U) == 200);
+    assert(!strstr((char *)resp, "Echo") && !strstr((char *)resp, "\"target_id\":2"));
+    assert(!strstr((char *)resp, "overrides") && strstr((char *)resp, "\"cycle_mode\":\"inbound\""));
+    assert(http_call_ex(port, "GET", "/api/nodes/pub-1/history?range=up24h", NULL, NULL, NULL,
+                        resp, 262144U, &rlen, NULL, 0U) == 200);
+    yyjson_doc *uptime = yyjson_read((const char *)resp, rlen, 0);
+    assert(uptime && yyjson_arr_size(yyjson_obj_get(yyjson_doc_get_root(uptime), "buckets")) == 24);
+    yyjson_doc_free(uptime);
+    fprintf(stderr, "PASS TEST-C-07: live TCP/ICMP, interface validation, history and reassignment\n");
+
     /* Hidden node history answers guest identically to unknown node */
     assert(http_call_ex(port, "GET", "/api/nodes/priv-hidden/history?range=24h", NULL, NULL, NULL,
                         resp, 262144U, &rlen, NULL, 0U) == 404);
     assert(strcmp((const char *)resp, "{\"error\":\"not_found\"}") == 0);
 
-    /* All 10 /api/admin/ endpoints must reject unauthenticated guests with 401 */
+    /* All 12 /api/admin/ endpoints must reject unauthenticated guests with 401 */
     static const struct {
         const char *method;
         const char *path;
@@ -628,6 +741,8 @@ static void run_contract_suite(void) {
         { "POST",   "/api/admin/geoip/download",      "{\"url\":\"https://example.invalid/g.mmdb\"}" },
         { "POST",   "/api/admin/pings",               "{\"targets\":[]}" },
         { "POST",   "/api/admin/alerts/test",         "{}" },
+        { "GET",    "/api/admin/nodes/events?node=pub-1", NULL },
+        { "POST",   "/api/admin/nodes/batch", "{}" },
         { "GET",    "/api/admin/alerts/history",      NULL },
         { "GET",    "/api/admin/backup",              NULL }
     };
@@ -641,7 +756,7 @@ static void run_contract_suite(void) {
             assert(0);
         }
     }
-    fprintf(stderr, "PASS TEST-C-01: strict Guest JSON allowlist (HTTP + WS) & 401 on all 10 admin routes\n");
+    fprintf(stderr, "PASS TEST-C-01: strict Guest JSON allowlist (HTTP + WS) & 401 on all 12 admin routes\n");
 
     assert(http_call_ex(port, "GET", "/api/admin/alerts/history", sid, NULL, NULL,
                         resp, 262144U, &rlen, NULL, 0U) == 200);
@@ -769,18 +884,18 @@ static void run_contract_suite(void) {
                             resp, 262144U, &rlen, NULL, 0U) == 200);
         assert(strstr((const char *)resp, "\"target_id\":1") == NULL);
 
-        /* Confirm >CULSE_MAX_PING_TARGETS (9 targets) is capped cleanly */
+        /* The library can hold 32 targets, but a node cannot run ten */
         char many[2048];
         size_t off = (size_t)snprintf(many, sizeof(many), "{\"targets\":[");
         for (unsigned k = 0; k < CULSE_MAX_PING_TARGETS + 2U; k++) {
             off += (size_t)snprintf(many + off, sizeof(many) - off,
-                                    "%s{\"name\":\"T%u\",\"host\":\"192.0.2.%u\",\"port\":443,\"interval_sec\":30,\"enabled\":true}",
+                                    "%s{\"name\":\"T%u\",\"host\":\"127.0.0.1\",\"port\":%u,\"interval_sec\":30,\"enabled\":true}",
                                     k ? "," : "", k + 1U, k + 1U);
         }
         (void)snprintf(many + off, sizeof(many) - off, "]}");
         int cap_st = http_call_ex(port, "POST", "/api/admin/pings", sid, NULL, many,
                                   resp, 262144U, &rlen, NULL, 0U);
-        assert(cap_st == 200 || cap_st == 400);
+        assert(cap_st == 400);
         assert(http_call_ex(port, "GET", "/api/state", sid, NULL, NULL,
                             resp, 262144U, &rlen, NULL, 0U) == 200);
         {
@@ -789,6 +904,36 @@ static void run_contract_suite(void) {
             yyjson_val *cap_pt = yyjson_obj_get(yyjson_doc_get_root(cap_doc), "ping_targets");
             assert(yyjson_is_arr(cap_pt) && yyjson_arr_size(cap_pt) <= CULSE_MAX_PING_TARGETS);
             yyjson_doc_free(cap_doc);
+        }
+
+        /* Fill the library with distinct per-node subsets. Eight on each node
+         * must fit; the ninth, or a 33rd disabled target, rolls back the batch. */
+        for (unsigned pass = 0; pass < 3; ++pass) {
+            char body[8192];
+            size_t used = (size_t)snprintf(body, sizeof(body), "{\"targets\":[");
+            unsigned total = CULSE_MAX_TARGETS + (pass == 2);
+            for (unsigned k = 0; k < total; ++k) {
+                bool active = k < 2U * CULSE_MAX_PING_TARGETS + (pass == 1);
+                const char *id = k % 2U ? "pub-1" : "priv-hidden";
+                int written = snprintf(body + used, sizeof(body) - used,
+                    "%s{\"id\":%u,\"name\":\"Monitor %u\",\"host\":\"127.0.0.1\",\"port\":%u,"
+                    "\"enabled\":%s,\"scope\":\"only\",\"ids\":[\"%s\"]}",
+                    k ? "," : "", 100U+k, k, 38000U+k, active ? "true" : "false", id);
+                assert(written > 0 && (size_t)written + 3U < sizeof(body)-used);
+                used += (size_t)written;
+            }
+            strcpy(body + used, "]}");
+            assert(http_call_ex(port, "POST", "/api/admin/pings", sid, NULL, body,
+                                resp, 262144U, &rlen, NULL, 0U) == (pass ? 400 : 200));
+            assert(http_call_ex(port, "GET", "/api/state", sid, NULL, NULL,
+                                resp, 262144U, &rlen, NULL, 0U) == 200);
+            yyjson_doc *state = yyjson_read((char *)resp, rlen, 0);
+            assert(state);
+            yyjson_val *list = yyjson_obj_get(yyjson_doc_get_root(state), "ping_targets");
+            assert(yyjson_arr_size(list) == CULSE_MAX_TARGETS);
+            yyjson_val *extra = yyjson_arr_get(list, 2U * CULSE_MAX_PING_TARGETS);
+            assert(yyjson_is_false(yyjson_obj_get(extra, "enabled")));
+            yyjson_doc_free(state);
         }
     }
     fprintf(stderr, "PASS TEST-C-05: TCPing cap, deletion cascade, and no ID reuse\n");
@@ -839,6 +984,6 @@ static void run_contract_suite(void) {
 int main(void) {
     test_root_enter();
     run_contract_suite();
-    fprintf(stderr, "PASS test_contracts: all 6 contract suites passed.\n");
+    fprintf(stderr, "PASS test_contracts: all 7 contract suites passed.\n");
     return 0;
 }

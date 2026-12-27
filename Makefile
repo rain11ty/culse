@@ -77,13 +77,18 @@ HUB_LIB_SRCS := \
 	src/hub/geoip.c \
 	src/hub/auth.c \
 	src/hub/storage.c \
+	src/hub/storage_monitor.c \
 	src/hub/alerts.c \
 	src/hub/notifications.c \
 	src/hub/events.c \
+	src/hub/observations.c \
 	src/hub/fetch.c \
+	src/hub/rates.c \
 	src/hub/projection.c \
+	src/hub/delta.c \
 	src/hub/server.c \
 	src/hub/http_routes.c \
+	src/hub/policies.c \
 	src/hub/http_admin.c
 
 # Use generated embed_assets.c when present (M4+), else assets_stub.c
@@ -165,7 +170,7 @@ check-symbols: $(AGENT_BIN)
 	sh scripts/check_agent_symbols.sh $(AGENT_BIN) $(AGENT_OBJS)
 
 # Test binaries link the objects built above instead of recompiling every source.
-TEST_NAMES := test_common test_m1 test_m2 test_m3 test_contracts
+TEST_NAMES := test_common test_m1 test_m2 test_m3 test_contracts test_monitor
 TEST_BINS  := $(addprefix $(BUILD_DIR)/tests/,$(TEST_NAMES))
 ASAN_BINS  := $(addprefix $(ASAN_DIR)/,$(TEST_NAMES))
 
@@ -176,6 +181,7 @@ TEST_LOOPBACK_OBJS  := $(filter-out $(BUILD_DIR)/obj/common/net.o,$(COMMON_OBJS)
 OBJS_test_m2        := $(TEST_LOOPBACK_OBJS) $(AGENT_LIB_OBJS)
 OBJS_test_m3        := $(TEST_LOOPBACK_OBJS) $(HUB_COMMON_OBJS) $(HUB_LIB_OBJS) $(ASSETS_OBJ) $(AGENT_LIB_OBJS) $(VENDOR_OBJS)
 OBJS_test_contracts := $(OBJS_test_m3)
+OBJS_test_monitor   := $(OBJS_test_m3)
 
 # Only local integration tests use a loopback mirror. Production never links this object.
 $(BUILD_DIR)/obj/test/net.o: src/common/net.c $(FLAGS_STAMP)
@@ -208,12 +214,14 @@ $(ASAN_DIR)/obj/%.o: src/%.c $(FLAGS_STAMP)
 	@mkdir -p $(dir $@)
 	$(CC) $(BASE_CPPFLAGS) $(ASAN_CFLAGS) $(DEP_FLAGS) -c $< -o $@
 
+test test-asan: export CULSE_DISABLE_FX=1
 test: $(HUB_BIN) $(AGENT_BIN) check-symbols $(TEST_BINS)
 	$(BUILD_DIR)/tests/test_common
 	$(BUILD_DIR)/tests/test_m1
 	$(BUILD_DIR)/tests/test_m2
 	$(BUILD_DIR)/tests/test_m3
 	$(BUILD_DIR)/tests/test_contracts
+	$(BUILD_DIR)/tests/test_monitor
 	$(HUB_BIN) --version
 	$(AGENT_BIN) --version
 	$(AGENT_BIN) --once
@@ -230,6 +238,7 @@ test-asan: $(ASAN_BINS) $(ASAN_DIR)/culse-hub $(ASAN_DIR)/culse-agent
 	$(ASAN_DIR)/test_m2
 	$(ASAN_DIR)/test_m3
 	$(ASAN_DIR)/test_contracts
+	$(ASAN_DIR)/test_monitor
 	$(ASAN_DIR)/culse-hub --version
 	$(ASAN_DIR)/culse-agent --version
 	$(ASAN_DIR)/culse-agent --once

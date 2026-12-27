@@ -72,10 +72,9 @@ function cancelTween(job: TweenJob | null): void {
  * A number that eases to each new value instead of snapping.
  * Writes straight into the text node only when the formatted string actually changes.
  */
-function Num({ value, format, unitKey, class: cls }: {
+function Num({ value, format, class: cls }: {
   value: number;
   format: (v: number) => string;
-  unitKey?: number;
   class?: string;
 }) {
   const el = useRef<HTMLSpanElement | null>(null);
@@ -112,21 +111,22 @@ function Num({ value, format, unitKey, class: cls }: {
       cancelTween(nextJob);
       if (job.current === nextJob) job.current = null;
     };
-  }, [value, unitKey]);
+  }, [value]);
 
   return <span ref={el} class={cls}>{format(cur.current)}</span>;
 }
 
+/** Reserve digit positions for live, right-aligned columns without adding visible zeroes. */
+export const columnDigits = (v: number | string, width: number) => String(v).padStart(width, "\u2007");
 const pct = (v: number) => `${Math.round(v)}%`;
-const RATE_FMTS: Array<(v: number) => string> = [
-  (v) => rateDigits(v, 0),
-  (v) => rateDigits(v, 1),
-  (v) => rateDigits(v, 2),
-  (v) => rateDigits(v, 3)
-];
+const pctColumn = (v: number) => columnDigits(pct(v), 4);
+// Reserve the missing digits and decimal point in the text run itself. Figure and
+// punctuation spaces keep 99.9 → 100 aligned in both the display and monospace fonts.
+const RATE_FMTS = [0, 1, 2, 3].map(unit => (v: number) =>
+  columnDigits(rateDigits(v, unit), 3).padStart(4, unit ? "\u2008" : "\u2007"));
 
-export function Pct({ value, class: cls }: { value: number; class?: string }) {
-  return <Num value={value} format={pct} class={cls} />;
+export function Pct({ value, class: cls, column }: { value: number; class?: string; column?: boolean }) {
+  return <Num value={value} format={column ? pctColumn : pct} class={cls} />;
 }
 
 /**
@@ -139,7 +139,8 @@ export function Rate({ bps = 0 }: { bps?: number }) {
   unit.current = next;
   return (
     <span class="rate">
-      <Num value={bps} unitKey={next} format={RATE_FMTS[next]} class="rate-n" />
+      {/* Do not animate the previous byte count through a new, smaller unit. */}
+      <Num key={next} value={bps} format={RATE_FMTS[next]} class="rate-n" />
       <span class="rate-u">{rateUnitLabel(next)}</span>
     </span>
   );
@@ -160,7 +161,7 @@ export function Bytes({ bytes = 0 }: { bytes?: number }) {
   const [n, u] = bytesParts(bytes);
   return (
     <span class="bytes">
-      <span class="bytes-n">{n}</span>
+      <span class="bytes-n">{columnDigits(n, 4)}</span>
       <span class="bytes-u">{u}</span>
     </span>
   );

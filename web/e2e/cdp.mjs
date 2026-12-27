@@ -104,7 +104,12 @@ export async function launchBrowser() {
     const browserPort = new URL(wsUrl).port;
     let pageTarget;
     for (let attempt = 0; attempt < 60; attempt++) {
-      const targets = await fetch('http://127.0.0.1:' + browserPort + '/json/list', { signal: AbortSignal.timeout(5000) }).then((r) => r.json());
+      // A cold browser may publish the debugging endpoint before it can serve the first tab.
+      const targets = await fetch("http://127.0.0.1:" + browserPort + "/json/list", { signal: AbortSignal.timeout(5000) })
+        .then(r => r.json()).catch(error => {
+          if (attempt < 2 && (error.name === "TimeoutError" || error.cause?.code === "ECONNREFUSED")) return [];
+          throw error;
+        });
       pageTarget = targets.find((t) => t.type === "page" && t.webSocketDebuggerUrl);
       if (pageTarget) break;
       await sleep(100);

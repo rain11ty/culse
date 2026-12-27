@@ -275,14 +275,16 @@ static void route_history(culse_hub_t *hub, hub_conn_t *c, const hub_http_ctx_t 
 
     /* Who may see the node is decided for every request; the answer itself may come from the cache */
     culse_err_t err = culse_proj_history_check(hub, node_id, range, is_admin);
+    /* Only legacy (unprefixed) histories can include administrator-only probes. */
+    bool private_probes = is_admin && range[0] >= '0' && range[0] <= '9';
     uint64_t now_ms = culse_now_mono_ms();
-    const char *cached = (err == CULSE_OK) ? hub_hist_cache_get(hub, node_id, range, now_ms) : NULL;
-    if (cached != NULL) {
-        hub_send_json(hub, c, 200, "OK", "Cache-Control: no-store\r\n", cached);
-        return;
+    const hist_cache_t *entry = err == CULSE_OK ?
+        hub_hist_cache_get(hub, node_id, range, private_probes, now_ms) : NULL;
+    if (!entry && err == CULSE_OK) {
+        char *json = culse_proj_history_json(hub, node_id, range, is_admin, &err);
+        if (json) entry = hub_hist_cache_put(hub, node_id, range, private_probes, json, now_ms);
     }
-    char *json = (err == CULSE_OK) ? culse_proj_history_json(hub, node_id, range, is_admin, &err) : NULL;
-    if (json == NULL) {
+    if (!entry) {
         if (err == CULSE_ERR_INVAL) {
             hub_send_json(hub, c, 400, "Bad Request", NULL, "{\"error\":\"bad_range\"}");
         } else if (err == CULSE_ERR_AUTH) {
@@ -294,8 +296,73 @@ static void route_history(culse_hub_t *hub, hub_conn_t *c, const hub_http_ctx_t 
         }
         return;
     }
-    hub_send_json(hub, c, 200, "OK", "Cache-Control: no-store\r\n", json);
-    hub_hist_cache_put(hub, node_id, range, json, now_ms);
+    char since[18] = "", headers[96] = "Cache-Control: no-store\r\n";
+    if (*entry->revision) {
+        snprintf(headers, sizeof(headers), "Cache-Control: no-store\r\nX-Culse-Revision: %s\r\n", entry->revision);
+        (void)extract_query_param(req->query, "since", since, sizeof(since));
+    }
+    hub_send_json(hub, c, 200, "OK", headers, hub_history_payload(entry, since));
+}
+
+/* Exact times and causes are never included in a visitor's time buckets. */
+static void route_timeline(culse_hub_t *hub, hub_conn_t *c, const hub_http_ctx_t *x) {
+    char node[33] = "", kind[16] = "", range[12] = "30d", cursor[24] = "";
+    (void)extract_query_param(x->req->query, "node", node, sizeof(node));
+    (void)extract_query_param(x->req->query, "kind", kind, sizeof(kind));
+    (void)extract_query_param(x->req->query, "range", range, sizeof(range));
+    (void)extract_query_param(x->req->query, "before", cursor, sizeof(cursor));
+    char *end = NULL;
+    int64_t before = strtoll(cursor, &end, 10);
+    size_t n = !strcmp(range, "24h") ? 24U : !strcmp(range, "7d") ? 7U : 30U;
+    if (!hub_find_node_cfg(hub, node) || !end || *end || before < 0 ||
+        (n == 30 && strcmp(range, "30d")) ||
+        (*kind && strcmp(kind, "presence") && strcmp(kind, "resource") &&
+         strcmp(kind, "network") && strcmp(kind, "renewal"))) {
+        hub_send_json(hub, c, 400, "Bad Request", NULL, "{\"error\":\"invalid_query\"}");
+        return;
+    }
+    int64_t since = hub_window_start(culse_now_utc_sec(), n, hub->cfg.rules.report_utc_offset);
+    culse_node_event_t events[6];
+    size_t count = 0;
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    char *body = NULL;
+    if (doc && culse_storage_timeline(hub->storage, node, kind, since, before, events, 6, &count)) {
+        yyjson_mut_val *root = yyjson_mut_obj(doc), *rows = yyjson_mut_arr(doc);
+        yyjson_mut_doc_set_root(doc, root);
+        yyjson_mut_obj_add_val(doc, root, "events", rows);
+        yyjson_mut_obj_add_bool(doc, root, "more", count > 5);
+        for (size_t i = 0; i < count && i < 5; ++i) {
+            yyjson_mut_val *o = yyjson_mut_obj(doc);
+            yyjson_mut_obj_add_int(doc, o, "id", events[i].id);
+            yyjson_mut_obj_add_int(doc, o, "start", events[i].start);
+            yyjson_mut_obj_add_int(doc, o, "stop", events[i].stop);
+            yyjson_mut_obj_add_int(doc, o, "status", events[i].status);
+            yyjson_mut_obj_add_strcpy(doc, o, "kind", events[i].kind);
+            yyjson_mut_obj_add_strcpy(doc, o, "detail", events[i].detail);
+            yyjson_mut_obj_add_strcpy(doc, o, "reason", events[i].reason);
+            const culse_event_rule_t *rule = &events[i].rule;
+            if (rule->hold_sec || rule->consecutive)
+                yyjson_mut_obj_add_uint(doc, o, "threshold", rule->threshold);
+            if (!strcmp(events[i].detail, "reboot")) {
+                if (rule->observed > 1) yyjson_mut_obj_add_real(doc, o, "occurrences", rule->observed);
+            } else if (rule->observed > 0) yyjson_mut_obj_add_real(doc, o, "observed", rule->observed);
+            if (rule->hold_sec) {
+                yyjson_mut_obj_add_uint(doc, o, "hold_sec", rule->hold_sec);
+                yyjson_mut_obj_add_bool(doc, o, "threshold_override", rule->threshold_override);
+                yyjson_mut_obj_add_bool(doc, o, "hold_override", rule->hold_override);
+            }
+            if (rule->consecutive) {
+                yyjson_mut_obj_add_uint(doc, o, "consecutive", rule->consecutive);
+                yyjson_mut_obj_add_str(doc, o, "protocol", rule->icmp ? "icmp" : "tcp");
+            }
+            yyjson_mut_arr_append(rows, o);
+        }
+        body = yyjson_mut_write(doc, 0, NULL);
+    }
+    yyjson_mut_doc_free(doc);
+    if (body) hub_send_json(hub, c, 200, "OK", "Cache-Control: no-store\r\n", body);
+    else hub_send_json(hub, c, 503, "Service Unavailable", NULL, "{\"error\":\"history_unavailable\"}");
+    free(body);
 }
 
 static void route_login(culse_hub_t *hub, hub_conn_t *c, const hub_http_ctx_t *x) {
@@ -365,6 +432,9 @@ static void route_ws_agent(culse_hub_t *hub, hub_conn_t *c, const hub_http_ctx_t
 }
 
 static void route_ws_live(culse_hub_t *hub, hub_conn_t *c, const hub_http_ctx_t *x) {
+    char mode[8] = "";
+    c->live_delta = extract_query_param(x->req->query, "delta", mode, sizeof(mode)) && !strcmp(mode, "1");
+    c->live_synced = false;
     hub_ws_upgrade_live(hub, c, x->req);
 }
 
@@ -402,12 +472,14 @@ static const route_t k_routes[] = {
     { "POST",   "/api/login",                NULL,        MATCH_EXACT,     ACCESS_ROLE,  route_login },
     { "POST",   "/api/logout",               NULL,        MATCH_EXACT,     ACCESS_ROLE,  route_logout },
     { "POST",   "/api/admin/nodes",          NULL,        MATCH_EXACT,     ACCESS_ADMIN, hub_admin_node_save },
+    { "POST",   "/api/admin/nodes/batch",    NULL,        MATCH_EXACT,     ACCESS_ADMIN, hub_admin_node_batch },
     { "POST",   "/api/admin/nodes/",         "/traffic",  MATCH_ID_SUFFIX, ACCESS_ADMIN, hub_admin_node_traffic },
     { "POST",   "/api/admin/nodes/",         "/token",    MATCH_ID_SUFFIX, ACCESS_ADMIN, hub_admin_node_token },
     { "DELETE", "/api/admin/nodes/",         NULL,        MATCH_PREFIX,    ACCESS_ADMIN, hub_admin_node_delete },
     { "POST",   "/api/admin/settings",       NULL,        MATCH_EXACT,     ACCESS_ADMIN, hub_admin_settings },
     { "POST",   "/api/admin/geoip/download", NULL,        MATCH_EXACT,     ACCESS_ADMIN, hub_admin_geoip_download },
     { "POST",   "/api/admin/pings",          NULL,        MATCH_EXACT,     ACCESS_ADMIN, hub_admin_pings },
+    { "GET",    "/api/admin/nodes/events",   NULL,        MATCH_EXACT,     ACCESS_ADMIN, route_timeline },
     { "GET",    "/api/admin/alerts/history", NULL,        MATCH_EXACT,     ACCESS_ADMIN, hub_admin_alert_history },
     { "POST",   "/api/admin/alerts/test",    NULL,        MATCH_EXACT,     ACCESS_ADMIN, hub_admin_alert_test },
     { "GET",    "/api/admin/backup",         NULL,        MATCH_EXACT,     ACCESS_ADMIN, hub_admin_backup },

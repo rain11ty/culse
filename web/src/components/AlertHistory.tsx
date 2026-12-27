@@ -85,7 +85,7 @@ export function AlertHistory({ nodes, testPhase }: { nodes: NodeState[]; testPha
                 <span class="event-kind">
                   {describe(t.kind, row.kind)}
                   {row.detail && <span class="i3"> · {describe(t.metric, row.detail)}</span>}
-                  {row.kind === "node_recovered" && <span class="i3"> · {t.duration(row.duration)}</span>}
+                  {(row.kind === "node_recovered" || row.kind === "network_recovered") && <span class="i3"> · {t.duration(row.duration)}</span>}
                 </span>
                 <span class="event-channel i2">{row.channel === "none" ? t.none : row.channel === "telegram" ? "Telegram" : "Webhook"}</span>
                 <span class={`event-result ${outcome}`}>

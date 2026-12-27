@@ -46,6 +46,10 @@ culse_err_t culse_fetch_url_check(const char *url);
  */
 culse_err_t culse_fetch_start(const char *url, const char *dest_path, culse_fetch_t **out);
 
+/* The fixed ECB endpoint is the only in-memory download. No redirects. */
+#define CULSE_FX_MAX_BYTES 16384U
+culse_err_t culse_fetch_fx_start(culse_fetch_t **out);
+const char *culse_fetch_fx_xml(culse_fetch_t *f);
 void culse_fetch_status(culse_fetch_t *f, culse_fetch_status_t *out);
 const char *culse_fetch_url(const culse_fetch_t *f);
 const char *culse_fetch_dest(const culse_fetch_t *f);

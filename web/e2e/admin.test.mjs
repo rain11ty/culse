@@ -25,7 +25,7 @@ after(async () => {
 });
 
 /** Opens an admin route fresh in `lang` at `w` wide and waits for its sheet. */
-async function open(path, lang, w = 1440, ready = ".pane.sheet, .tbl.stack") {
+async function open(path, lang, w = 1440, ready = ".pane.sheet, .p9-nodes") {
   hub.setAdmin(true);
   await page.setViewport(w, w <= 760 ? 812 : 900, 2);
   await page.goto(hub.url);
@@ -88,10 +88,12 @@ for (const LANG of LANGS) describe(`culse back office [${LANG}]`, () => {
     await open("/admin/settings", LANG);
     await setInput(`${SEC(1)} .field input`, cjk(30));
     assert.equal(bytes(await value(`${SEC(1)} .field input`)), 63);
-    await setInput(".tg-new input.n", cjk(30));
-    assert.equal(bytes(await value(".tg-new input.n")), 45, "a target name holds 47 bytes: 15 CJK characters");
-    await setInput(".tg-new input.h", "h".repeat(200));
-    assert.equal((await value(".tg-new input.h")).length, 127);
+    await open("/admin/settings", LANG);
+    await page.click(".x-heading .btn");
+    await setInput("#probe-editor .field:first-child input", cjk(30));
+    assert.equal(bytes(await value("#probe-editor .field:first-child input")), 45, "a target name holds 47 bytes: 15 CJK characters");
+    await setInput("#probe-editor input[spellcheck=false]", "h".repeat(200));
+    assert.equal((await value("#probe-editor input[spellcheck=false]")).length, 127);
   });
 
   test("E2E-AD-02: a quota above 1048576 GiB is refused in the form and never sent", async () => {
@@ -111,33 +113,68 @@ for (const LANG of LANGS) describe(`culse back office [${LANG}]`, () => {
     assert.equal(hub.requests.at(-1).body.traffic_quota_gb, 1048576);
   });
 
+  test("CAD survives saving and shows the same currency on the board and monthly equivalent", async () => {
+    hub.reset();
+    const billing = SEC(2);
+    const price = `${billing} .combo input.input`;
+    const currency = `${billing} .combo .sel`;
+    await open("/admin/nodes/de-02", LANG);
+    await setInput(price, "45");
+    await page.click(`${currency} .sel-b`);
+    const codes = await page.eval(`return [...document.querySelectorAll("${currency} li")].map(el => el.textContent.trim());`);
+    assert.ok(codes.includes("CAD"));
+    await page.click(`${currency} li:nth-child(${codes.indexOf("CAD") + 1})`);
+    await page.click(`${billing} .fg > :nth-child(2) .sel-b`);
+    await page.click(`${billing} .sel-m li:nth-child(4)`); // annual
+    await page.click(SAVE);
+    await page.waitFor("document.querySelector('.sheet-f .btn.primary.is-done')");
+    const saved = hub.requests.filter((r) => r.path === "/api/admin/nodes").at(-1).body;
+    assert.deepEqual([saved.price, saved.currency, saved.bill_cycle], [45, "CAD", "year"]);
+    await open("/admin/nodes/de-02", LANG, 390);
+    assert.equal(await text(`${currency} .sel-v .on`), "CAD");
+    await open("/", LANG, 390, ".nc-bill");
+    assert.match(await text('a[href="/node/de-02"] .f6-price'), /^CA\$45/);
+    await open("/node/de-02", LANG, 390, ".detail .kv");
+    const detail = await text(".detail");
+    assert.ok(detail.includes("CA$45") && detail.includes("CA$3.75"));
+    hub.reset();
+  });
+
   test("E2E-AD-03: the TCPing targets live on the Settings page, the Alerts page keeps channels and thresholds", async () => {
     await open("/admin/alerts", LANG);
-    assert.equal(await page.eval(`return document.querySelectorAll(".tg").length;`), 0, "no targets list on Alerts");
-    assert.equal(await page.eval(`return document.querySelectorAll("form.sheet section.sec, .pane.sheet section.sec").length;`), 4, "Alerts: channels, thresholds, resources, traffic reports");
+    assert.equal(await page.eval(`return document.querySelectorAll(".p9-probes").length;`), 0);
+    assert.equal(await page.eval(`return document.querySelectorAll(".r7-entry").length;`), 3, "resource, network and renewal rules");
+    assert.equal(await page.eval(`return document.querySelectorAll(".pane.sheet section.sec").length;`), 3, "channels, thresholds and reports");
 
     await open("/admin/settings", LANG);
-    assert.equal(await page.eval(`return document.querySelectorAll(".tg > .tg-r:not(.tg-h):not(.tg-new)").length;`), 4);
-    assert.match(await text(".sec.list > h2"), /TCPing/);
-
-    // Add one through the new row, then remove it with the armed button
-    await setInput(".tg-new input.h", "9.9.9.9");
-    await page.click(".tg-new button[type=submit]");
-    await page.waitFor("document.querySelectorAll('.tg > .tg-r:not(.tg-h):not(.tg-new)').length === 5");
-    assert.equal(hub.requests.at(-1).body.targets.length, 5);
-    assert.equal(Object.hasOwn(hub.requests.at(-1).body.targets[4], "id"), false);
-    assert.equal(hub.requests.at(-1).body.targets[4].host, "9.9.9.9");
-    await page.waitFor("document.querySelectorAll('.tg > .tg-r:not(.tg-h):not(.tg-new)')[4]?.querySelector('.arm:enabled')");
-    await page.eval(`document.querySelectorAll(".tg > .tg-r:not(.tg-h):not(.tg-new)")[4].querySelector(".arm").click();`);
+    assert.equal(await page.eval(`return document.querySelectorAll(".p9-line").length;`), 4);
+    await page.click(".x-heading .btn");
+    await page.waitFor("document.querySelector('#probe-editor')");
+    await setInput("#probe-editor .field:first-child input", "Alternate");
+    await setInput("#probe-editor input[spellcheck=false]", "probe.example.com");
+    await page.click("#probe-editor .x-ticks input");
+    await page.click("#probe-editor button[type=submit]");
+    await page.waitFor("document.querySelectorAll('.p9-line').length === 5");
+    const sent = hub.requests.at(-1).body.targets;
+    assert.equal(sent.length, 5);
+    assert.equal(sent[4].id, 0);
+    assert.equal(sent[4].host, "probe.example.com");
+    assert.equal(sent[4].scope, "only");
+    assert.deepEqual(sent[4].ids, ["de-01"]);
+    assert.equal(sent[4].interval_sec, 30);
+    await page.click("#probe-5");
+    await page.waitFor("document.querySelector('#probe-editor')?.contains(document.activeElement)");
+    await page.click("#probe-editor .arm");
+    await page.waitFor("document.querySelector('#probe-editor .arm.armed')");
     await sleep(400);
-    await page.waitFor("document.querySelectorAll('.tg > .tg-r:not(.tg-h):not(.tg-new)')[4]?.querySelector('.arm.armed')");
-    await page.eval(`document.querySelectorAll(".tg > .tg-r:not(.tg-h):not(.tg-new)")[4].querySelector(".arm").click();`);
-    await page.waitFor("document.querySelectorAll('.tg > .tg-r:not(.tg-h):not(.tg-new)').length === 4");
+    await page.click("#probe-editor .arm");
+    await page.waitFor("document.querySelectorAll('.p9-line').length === 4");
   });
 
   test("E2E-AD-03b: resource thresholds and report schedules validate before save and survive a reload", async () => {
     hub.reset();
     await open("/admin/alerts", LANG);
+    await page.click(".p9-resource .r7-disclose");
     const input = (key) => `input[name="${key}"]`;
     const switches = () => page.eval(`return [...document.querySelectorAll(".reports .sw")].map((el) => el.getAttribute("aria-checked") === "true");`);
     assert.deepEqual(await switches(), [false, false, false]);
@@ -171,6 +208,7 @@ for (const LANG of LANGS) describe(`culse back office [${LANG}]`, () => {
     assert.equal(path, "/api/admin/settings");
     for (const [key, v] of Object.entries({ ...values, report_daily: true, report_weekly: false, report_monthly: true })) assert.equal(body[key], v, key);
     await open("/admin/alerts", LANG);
+    await page.click(".p9-resource .r7-disclose");
     assert.deepEqual(await switches(), [true, false, true]);
     for (const [key, n] of Object.entries(values)) assert.equal(await value(input(key)), String(n), key);
   });
@@ -244,12 +282,12 @@ for (const LANG of LANGS) describe(`culse back office [${LANG}]`, () => {
     const words = LANG === "en"
       ? { none: /Fill in Telegram or a webhook/, token: /Telegram rejected this token/, down: /Cannot reach the webhook/, notFound: /webhook address does not exist/ }
       : { none: /先填写 Telegram 或 Webhook/, token: /Telegram 拒绝了这个 Token/, down: /连不上 Webhook/, notFound: /Webhook 地址不存在/ };
-    const TEST_BTN = ".sheet-f > button:first-child";
+    const TEST_BTN = ".channel-actions .lead";
     const fields = { tgToken: `${SEC(1)} .field:nth-child(1) input`, tgChat: `${SEC(1)} .field:nth-child(2) input`, wh: `${SEC(1)} .field:nth-child(3) input` };
     const foot = () => page.eval(`
-      const f = document.querySelector(".sheet-f").getBoundingClientRect();
+      const f = document.querySelector(".channel-actions").getBoundingClientRect();
       const box = (el) => { const r = el.getBoundingClientRect(); return [r.left, r.top, r.width, r.height].map((v) => Math.round(v * 10) / 10); };
-      return { f: box(document.querySelector(".sheet-f")), test: box(document.querySelector(${JSON.stringify(TEST_BTN)})), save: box(document.querySelector(${JSON.stringify(SAVE)})) };
+      return { f: box(document.querySelector(".channel-actions")), test: box(document.querySelector(${JSON.stringify(TEST_BTN)})), save: box(document.querySelector(".channel-actions .btn.primary")) };
     `);
     // The history section below the form leaves room to scroll. Match click()'s
     // scroll position before comparing the footer across the three states.
@@ -342,6 +380,7 @@ for (const LANG of LANGS) describe(`culse back office [${LANG}]`, () => {
       const box = (el) => { const r = el.getBoundingClientRect(); return [r.left, r.top, r.width, r.height].map((v) => Math.round(v * 10) / 10); };
       return [".ph", ".sheet-f", ".sheet-f .btn.primary", ${JSON.stringify(deleteBtn)}, ${JSON.stringify(reissueBtn)}].map((s) => box(document.querySelector(s)));
     `);
+    await page.eval(`document.querySelector(${JSON.stringify(reissueBtn)}).scrollIntoView({block:"center"});`);
     const idle = await geometry();
     const before = hub.requests.length;
 
@@ -463,7 +502,7 @@ for (const LANG of LANGS) describe(`culse back office [${LANG}]`, () => {
     await page.waitFor("location.pathname === '/admin/alerts'");
     assert.equal(await prevented(), false, "after discarding nothing holds the tab");
     await page.click(".nav a[href='/admin/nodes']");
-    await page.waitFor("document.querySelector('.tbl.stack')");
+    await page.waitFor("document.querySelector('.p9-nodes')");
 
     // Save from the question saves, then goes on
     await open("/admin/nodes/de-01", LANG);
@@ -503,7 +542,7 @@ for (const LANG of LANGS) describe(`culse back office [${LANG}]`, () => {
     await page.waitFor("document.querySelector('.sheet-f .note.held')");
     await page.click(discardBtn);
     await page.waitFor("location.pathname === '/admin/settings'");
-    await page.waitFor("document.querySelector('.tg')");
+    await page.waitFor("document.querySelector('.p9-probes')");
     assert.equal(await quiet(), true);
     await setInput(`${SEC(1)} .field input`, "culse two");
     await page.waitFor(`document.querySelector(${JSON.stringify(SAVE)}).getAttribute("aria-disabled") !== "true"`);
@@ -625,10 +664,10 @@ for (const LANG of LANGS) describe(`culse back office [${LANG}]`, () => {
   test("E2E-AD-08: the node list searches, a row opens its editor, and detail and editor link to each other", async () => {
     hub.reset();
     await open("/admin/nodes", LANG);
-    const rows = () => page.eval(`return document.querySelectorAll(".tbl.stack tbody tr").length;`);
+    const rows = () => page.eval(`return document.querySelectorAll(".p9-nodes .x-node").length;`);
     const all = await rows();
     assert.ok(all >= 4);
-    assert.equal(await page.eval(`return document.querySelector(".ph .r .search .input").getBoundingClientRect().height;`), 32, "the search matches the 32px controls");
+    assert.equal(await page.eval(`return document.querySelector(".x-filter .search .input").getBoundingClientRect().height;`), 34, "the search matches the 34px group picker");
 
     // The same field and shortcut as the board: "/" focuses it, Escape clears it
     await page.eval(`document.body.focus(); document.dispatchEvent(new KeyboardEvent("keydown", { key: "/", bubbles: true }));`);
@@ -642,34 +681,34 @@ for (const LANG of LANGS) describe(`culse back office [${LANG}]`, () => {
     assert.equal(await rows(), 0);
     assert.ok(await text(".empty"), "an empty result says so");
     await page.eval(`document.querySelector("#culse-search").dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));`);
-    await page.waitFor(`document.querySelectorAll(".tbl.stack tbody tr").length === ${all}`);
+    await page.waitFor(`document.querySelectorAll(".p9-nodes .x-node").length === ${all}`);
     assert.equal(await value("#culse-search"), "");
 
     // Clicking a row opens its editor; its own controls keep their own jobs; a text selection is not a click
     await page.eval(`
-      const r = document.querySelector(".tbl.stack tbody tr .sub");
+      const r = document.querySelector(".p9-nodes .x-node .x-id div span");
       const range = document.createRange(); range.selectNodeContents(r);
       getSelection().removeAllRanges(); getSelection().addRange(range);
     `);
-    await page.eval(`document.querySelector(".tbl.stack tbody tr .nm-n").dispatchEvent(new MouseEvent("click", { bubbles: true }));`);
+    await page.eval(`document.querySelector(".p9-nodes .x-node .x-id b").dispatchEvent(new MouseEvent("click", { bubbles: true }));`);
     await sleep(150);
     assert.equal(await page.eval(`return location.pathname;`), "/admin/nodes", "ending a selection does not open the row");
     await page.eval(`getSelection().removeAllRanges();`);
     await setInput("#culse-search", "de-02");
-    await page.click(".tbl.stack tbody tr .ip .cp");
+    await page.click(".p9-nodes .x-node .ip .cp");
     await sleep(150);
     assert.equal(await page.eval(`return location.pathname;`), "/admin/nodes", "copying an address does not open the row");
-    await page.click(".tbl.stack tbody tr .nm-n");
+    await page.click(".p9-nodes .x-node .x-id b");
     await page.waitFor(`location.pathname === "/admin/nodes/de-02"`);
     await page.waitFor("document.querySelector('.pane.sheet')");
 
     // Editor head -> public detail, detail head -> editor; a new node has no detail to link to
-    assert.equal(await page.eval(`return document.querySelector(".ph .r a")?.getAttribute("href");`), "/node/de-02");
-    await page.click(".ph .r a");
+    assert.equal(await page.eval(`return document.querySelector(".ph .r a:last-child")?.getAttribute("href");`), "/node/de-02");
+    await page.click(".ph .r a:last-child");
     await page.waitFor(`location.pathname === "/node/de-02"`);
     await page.waitFor("document.querySelector('.detail .ph .r a')");
     assert.equal(await page.eval(`return document.querySelector(".detail .ph .r a").getAttribute("href");`), "/admin/nodes/de-02");
-    assert.equal(await page.eval(`return document.querySelector(".detail .ph .r a").getBoundingClientRect().height;`), 32);
+    assert.equal(await page.eval(`return document.querySelector(".detail .ph .r a").getBoundingClientRect().height;`), 34);
     await page.click(".detail .ph .r a");
     await page.waitFor(`location.pathname === "/admin/nodes/de-02"`);
     await open("/admin/add", LANG, 1440, ".pane.sheet, .install");
@@ -687,9 +726,9 @@ for (const LANG of LANGS) describe(`culse back office [${LANG}]`, () => {
     const head = await page.eval(`
       const ph = document.querySelector(".ph").getBoundingClientRect();
       const kids = [...document.querySelector(".ph").children].map((c) => c.getBoundingClientRect());
-      return { h: ph.height, tops: kids.map((k) => Math.round(k.top)), over: document.documentElement.scrollWidth - innerWidth, search: document.querySelector(".ph .search").getBoundingClientRect().width };
+      return { h: ph.height, tops: kids.map((k) => Math.round(k.top)), over: document.documentElement.scrollWidth - innerWidth, search: document.querySelector(".x-filter .search").getBoundingClientRect().width };
     `);
-    assert.equal(head.h, 36);
+    assert.ok(head.h >= 34 && head.h <= 40, JSON.stringify(head));
     assert.ok(head.over <= 0, `no overflow: ${JSON.stringify(head)}`);
     assert.ok(head.search >= 110, `the search stays usable: ${head.search}`);
   });
@@ -792,8 +831,13 @@ for (const LANG of LANGS) describe(`culse back office [${LANG}]`, () => {
     assert.equal(r.d[2], r.i[2], "delete and reissue share a line");
     assert.equal(r.d[2], r.v[2], "and so does save");
     assert.ok(r.d[1] <= r.i[0] && r.i[1] <= r.v[0] && r.v[1] <= r.foot[1], `side by side without overlap: ${JSON.stringify(r)}`);
-    assert.equal(r.d[3], 32);
-    assert.equal(r.i[3], 32);
+    assert.equal(r.d[3], 34);
+    assert.equal(r.i[3], 34);
+    await page.click(".arm-g .arm");
+    await page.waitFor("document.querySelector('.arm-g .arm.armed') && document.querySelector('.sheet-f .note[aria-live]')");
+    assert.equal(await page.eval(`return document.querySelector(".arm-g .arm.armed")?.offsetHeight;`), 34,
+      "showing a hint must not hide the confirmation button");
+    await page.click(".ph h1");
     hub.reset();
   });
 

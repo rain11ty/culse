@@ -21,7 +21,7 @@ export interface RegionSummary {
 export function summariseRegions(nodes: NodeState[]): RegionSummary[] {
   const map = new Map<string, RegionSummary>();
   for (const n of nodes) {
-    if (!n.region || n.lat === undefined || n.lon === undefined) continue;
+    if (!n.region || n.lat == null || n.lon == null || !Number.isFinite(n.lat) || !Number.isFinite(n.lon)) continue;
     let r = map.get(n.region);
     if (!r) {
       r = { code: n.region, name: regionName(n.region, n.region_name), lat: n.lat, lon: n.lon, nodes: [], online: 0, rx: 0, tx: 0 };
@@ -29,7 +29,7 @@ export function summariseRegions(nodes: NodeState[]): RegionSummary[] {
     }
     r.nodes.push(n);
     if (n.online) r.online++;
-    if (!hasLiveMetrics(n)) continue;
+    if (!hasLiveMetrics(n) || n.net_invalid) continue;
     r.rx += n.rx_bps || 0;
     r.tx += n.tx_bps || 0;
   }
@@ -603,7 +603,7 @@ export function Globe({ regions, theme, selected, onSelect, hovered = null, onHo
     ro.observe(cv);
 
     const io = new IntersectionObserver((entries) => {
-      st.current.visible = entries[0]?.isIntersecting ?? true;
+      st.current.visible = entries.at(-1)?.isIntersecting ?? true;
       if (st.current.visible) { st.current.dirty = true; wake(); }
       else if (raf) { cancelAnimationFrame(raf); raf = 0; lastTs = 0; }
     });

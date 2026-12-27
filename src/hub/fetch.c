@@ -42,6 +42,7 @@ struct culse_fetch {
     char                 url[CULSE_FETCH_URL_MAX];
     char                 dest[288];
     char                 part[296];
+    char                *xml;
 };
 
 typedef enum {
@@ -191,6 +192,7 @@ static void fetch_unref(culse_fetch_t *f) {
     pthread_mutex_unlock(&f->lock);
     if (last) {
         pthread_mutex_destroy(&f->lock);
+        free(f->xml);
         free(f);
     }
 }
@@ -204,8 +206,12 @@ static bool run_fail(fetch_run_t *r, const char *code) {
 static bool sink(fetch_run_t *r, const uint8_t *p, size_t n) {
     if (n == 0U) return true;
     if (r->received + (uint64_t)n > CULSE_FETCH_MAX_BYTES) return run_fail(r, "too_large");
+    if (r->f->xml) {
+        if (n > CULSE_FX_MAX_BYTES-r->received || memchr(p, 0, n)) return run_fail(r, "invalid_rates");
+        memcpy(r->f->xml+r->received, p, n);
+    }
     size_t off = 0;
-    while (off < n) {
+    while (!r->f->xml && off < n) {
         ssize_t w = write(r->fd, p + off, n - off);
         if (w < 0 && errno == EINTR) continue;
         if (w <= 0) return run_fail(r, "write_failed");
@@ -432,7 +438,7 @@ static int fetch_hop(fetch_run_t *r) {
         dec.mode = BODY_CHUNKED;
         dec.cst = CH_SIZE;
     } else if (has_len) {
-        if (clen > CULSE_FETCH_MAX_BYTES) { (void)run_fail(r, "too_large"); goto out; }
+        if (clen > (r->f->xml ? CULSE_FX_MAX_BYTES : CULSE_FETCH_MAX_BYTES)) { (void)run_fail(r, "too_large"); goto out; }
         dec.mode = BODY_LEN;
         dec.left = clen;
         dec.done = (clen == 0ULL);
@@ -444,8 +450,10 @@ static int fetch_hop(fetch_run_t *r) {
     r->f->st.total = (dec.mode == BODY_LEN) ? clen : 0ULL;
     pthread_mutex_unlock(&r->f->lock);
 
-    r->fd = open(r->f->part, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
-    if (r->fd < 0) { (void)run_fail(r, "write_failed"); goto out; }
+    if (!r->f->xml) {
+        r->fd = open(r->f->part, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (r->fd < 0) { (void)run_fail(r, "write_failed"); goto out; }
+    }
 
     if (have > head_len && !body_feed(r, &dec, (const uint8_t *)r->head + head_len, have - head_len)) goto out;
     while (!dec.done) {
@@ -517,7 +525,7 @@ static void *fetch_thread_fn(void *arg) {
     } else {
         r->f = f;
         r->fd = -1;
-        r->deadline_ms = culse_now_mono_ms() + (uint64_t)CULSE_FETCH_DEADLINE_SEC * 1000ULL;
+        r->deadline_ms = culse_now_mono_ms() + (f->xml ? 20000ULL : (uint64_t)CULSE_FETCH_DEADLINE_SEC * 1000ULL);
 
         bool stored = false;
         if (loc_from_url(f->url, &r->cur) != CULSE_OK) {
@@ -527,30 +535,30 @@ static void *fetch_thread_fn(void *arg) {
                 int rc = fetch_hop(r);
                 if (rc == 0) { stored = true; break; }
                 if (rc < 0) break;
-                if (redirects >= CULSE_FETCH_MAX_REDIRECTS) { (void)run_fail(r, "too_many_redirects"); break; }
+                if (f->xml || redirects >= CULSE_FETCH_MAX_REDIRECTS) { (void)run_fail(r, "too_many_redirects"); break; }
                 r->cur = r->next;
             }
         }
 
         bool owns_part = r->fd >= 0;
         bool ok = stored;
-        if (ok && !part_has_marker(r)) ok = run_fail(r, "not_mmdb");
-        if (ok && fsync(r->fd) != 0) ok = run_fail(r, "write_failed");
+        if (ok && !f->xml && !part_has_marker(r)) ok = run_fail(r, "not_mmdb");
+        if (ok && !f->xml && fsync(r->fd) != 0) ok = run_fail(r, "write_failed");
         if (r->fd >= 0) {
             if (close(r->fd) != 0 && ok) ok = run_fail(r, "write_failed");
             r->fd = -1;
         }
 #if CULSE_HAVE_MAXMINDDB
-        if (ok) {
+        if (ok && !f->xml) {
             culse_geoip_t *check = culse_geoip_open(f->part);
             if (!culse_geoip_is_mmdb_active(check)) ok = run_fail(r, "not_mmdb");
             culse_geoip_close(check);
         }
 #endif
         if (ok && run_stopped(r)) ok = false;
-        if (ok && rename(f->part, f->dest) != 0) ok = run_fail(r, "write_failed");
+        if (ok && !f->xml && rename(f->part, f->dest) != 0) ok = run_fail(r, "write_failed");
         if (ok) {
-            sync_parent_dir(f->dest);
+            if (!f->xml) sync_parent_dir(f->dest);
         } else {
             if (owns_part) (void)unlink(f->part);
             (void)snprintf(errbuf, sizeof(errbuf), "%s", r->err != NULL ? r->err : "failed");
@@ -568,12 +576,12 @@ static void *fetch_thread_fn(void *arg) {
         if (f->st.total == 0ULL) f->st.total = f->st.received;
     }
     pthread_mutex_unlock(&f->lock);
-    if (err != NULL) CULSE_LOGW("fetch", "mmdb download failed: %s", err);
+    if (err != NULL) CULSE_LOGW("fetch", "%s download failed: %s", f->xml ? "rates" : "mmdb", err);
     fetch_unref(f);
     return NULL;
 }
 
-culse_err_t culse_fetch_start(const char *url, const char *dest_path, culse_fetch_t **out) {
+static culse_err_t fetch_start(const char *url, const char *dest_path, culse_fetch_t **out, bool rates) {
     if (out == NULL || dest_path == NULL || dest_path[0] == '\0') return CULSE_ERR_INVAL;
     *out = NULL;
     culse_err_t err = culse_fetch_url_check(url);
@@ -592,6 +600,14 @@ culse_err_t culse_fetch_start(const char *url, const char *dest_path, culse_fetc
         free(f);
         return CULSE_ERR_IO;
     }
+    if (rates) {
+        f->xml = calloc(CULSE_FX_MAX_BYTES+1U, 1);
+        if (!f->xml) {
+            pthread_mutex_destroy(&f->lock);
+            free(f);
+            return CULSE_ERR_NOMEM;
+        }
+    }
     f->refs = 2U;
     f->st.state = CULSE_FETCH_RUNNING;
 
@@ -604,11 +620,26 @@ culse_err_t culse_fetch_start(const char *url, const char *dest_path, culse_fetc
     pthread_attr_destroy(&attr);
     if (trc != 0) {
         pthread_mutex_destroy(&f->lock);
+        free(f->xml);
         free(f);
         return CULSE_ERR_IO;
     }
     *out = f;
     return CULSE_OK;
+}
+
+culse_err_t culse_fetch_start(const char *url, const char *dest_path, culse_fetch_t **out) {
+    return fetch_start(url, dest_path, out, false);
+}
+
+culse_err_t culse_fetch_fx_start(culse_fetch_t **out) {
+    return fetch_start("https://www.ecb.europa.eu/stats/eurofxref/eurofxref-daily.xml", "rates", out, true);
+}
+
+const char *culse_fetch_fx_xml(culse_fetch_t *f) {
+    culse_fetch_status_t st;
+    culse_fetch_status(f, &st);
+    return st.state == CULSE_FETCH_DONE ? f->xml : NULL;
 }
 
 void culse_fetch_status(culse_fetch_t *f, culse_fetch_status_t *out) {

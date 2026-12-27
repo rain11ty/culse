@@ -1,10 +1,11 @@
-#include "culse/hub.h"
+#include "hub_internal.h"
 #include "culse/version.h"
 
 #include "yyjson.h"
 
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 /*
  * Adds a copy of a text value. Text the hub accepts today is valid UTF-8, but a database written by
@@ -28,10 +29,158 @@ static void add_text(yyjson_mut_doc *doc, yyjson_mut_val *obj, const char *key, 
     free(clean);
 }
 
+static void add_list(yyjson_mut_doc *doc, yyjson_mut_val *obj, const char *key, const char *csv) {
+    yyjson_mut_val *items = yyjson_mut_arr(doc);
+    while (*csv) {
+        size_t n = strcspn(csv, ",");
+        if (n) yyjson_mut_arr_append(items, yyjson_mut_strncpy(doc, csv, n));
+        csv += n;
+        if (*csv) ++csv;
+    }
+    yyjson_mut_obj_add_val(doc, obj, key, items);
+}
+
+/* Only the three published carrier slots may link a target to a public node. */
+static bool visible_probe(const culse_ping_cfg_t *p, bool admin) {
+    return p && (admin || (p->enabled && p->carrier >= 1 && p->carrier <= 3));
+}
+
+/* Aliases may share the default hostname. Suppress it even if the
+ * administrator changed only the casing of the DNS name. */
+static const char *public_alias(const culse_ping_cfg_t *p) {
+    if (!p->name[0]) return "Probe";
+    size_t len = strlen(p->host);
+    /* Older configurations copied a missing alias into a shorter name field. */
+    if (len >= sizeof(p->name) && !strncasecmp(p->name, p->host, sizeof(p->name)-1))
+        return "Probe";
+    if (len) {
+        for (const char *s = p->name; *s; ++s)
+            if (!strncasecmp(s, p->host, len)) return "Probe";
+    }
+    return p->name;
+}
+
+static void add_network_admin(yyjson_mut_doc *doc, yyjson_mut_val *o, const culse_config_t *cfg,
+                              const culse_node_cfg_t *n, const culse_node_live_t *lv) {
+    yyjson_mut_obj_add_bool(doc, o, "public_labels", n->public_labels);
+    add_list(doc, o, "interfaces", n->interfaces);
+    yyjson_mut_obj_add_bool(doc, o, "net_v1", lv && lv->net_v1);
+    if (lv && lv->metrics.net_v1) {
+        const char *a = lv->metrics.available;
+        add_list(doc, o, "available_interfaces", !strcmp(a, "-") ? "" : a);
+        add_list(doc, o, "effective_interfaces", lv->metrics.effective);
+        add_list(doc, o, "applied_interfaces", lv->metrics.selected);
+    }
+    yyjson_mut_val *overrides = yyjson_mut_obj(doc);
+    for (size_t i = 0; i < CULSE_OVERRIDE_COUNT; ++i)
+        if (n->override_mask & (1U << i))
+            yyjson_mut_obj_add_uint(doc, overrides, culse_override_keys[i], n->overrides[i]);
+    yyjson_mut_obj_add_val(doc, o, "overrides", overrides);
+    yyjson_mut_val *ids = yyjson_mut_arr(doc);
+    for (size_t i = 0; i < cfg->ping_count; ++i)
+        if (culse_ping_assigned(n, &cfg->pings[i]))
+            yyjson_mut_arr_append(ids, yyjson_mut_uint(doc, cfg->pings[i].id));
+    yyjson_mut_obj_add_val(doc, o, "probe_ids", ids);
+}
+
+static void add_rates(yyjson_mut_doc *doc, yyjson_mut_val *site, const culse_fx_t *fx) {
+    if (!fx->date[0] || !(fx->cny > 0 && fx->usd > 0 && fx->gbp > 0 && fx->cad > 0 && fx->jpy > 0)) return;
+    yyjson_mut_val *o = yyjson_mut_obj(doc);
+    add_text(doc, o, "date", fx->date);
+    yyjson_mut_obj_add_bool(doc, o, "cached", fx->checked < 0);
+    yyjson_mut_obj_add_real(doc, o, "CNY", 1.0);
+    yyjson_mut_obj_add_real(doc, o, "EUR", fx->cny);
+    yyjson_mut_obj_add_real(doc, o, "USD", fx->cny/fx->usd);
+    yyjson_mut_obj_add_real(doc, o, "GBP", fx->cny/fx->gbp);
+    yyjson_mut_obj_add_real(doc, o, "CAD", fx->cny/fx->cad);
+    yyjson_mut_obj_add_real(doc, o, "JPY", fx->cny/fx->jpy);
+    yyjson_mut_obj_add_val(doc, site, "fx", o);
+}
+
+typedef struct {
+    const char *key;
+    int step;
+    size_t count;
+} latency_window_t;
+
+static const latency_window_t *latency_window(const char *range) {
+    static const latency_window_t windows[] = {
+        {"p10m", 60, 10}, {"p30m", 60, 30}, {"p1h", 60, 60}, {"p6h", 180, 120},
+        {"p12h", 300, 144}, {"p24h", 600, 144}, {"p2d", 1200, 144},
+        {"p4d", 2400, 144}, {"p7d", 3600, 168}, {"p30d", 14400, 180}, {"p1y", 86400, 365}
+    };
+    for (size_t i = 0; i < sizeof(windows)/sizeof(windows[0]); ++i)
+        if (!strcmp(range, windows[i].key)) return &windows[i];
+    return NULL;
+}
+
+/* Short series are rolling minute windows. The hour tier cannot be split:
+ * align long series to natural UTC+8 hours, four-hour blocks and calendar
+ * days. The exclusive end may fall inside the last, incomplete bucket. */
+int64_t hub_latency_start(int64_t end, int step, size_t count) {
+    if (step >= 3600) end = ((end+28800+step-1)/step)*step-28800;
+    return end-(int64_t)count*step;
+}
+
+/* Compact sparse series. Each point is [bucket index, sent, answered, mean ms].
+ * Never encode the destination, execution scope, or raw error details. */
+static char *latency_json(culse_hub_t *hub, const char *id, const latency_window_t *w, int64_t now) {
+    const culse_node_cfg_t *n = hub_find_node_cfg(hub, id);
+    yyjson_mut_doc *d = yyjson_mut_doc_new(NULL);
+    if (!d) return NULL;
+    yyjson_mut_val *o = yyjson_mut_obj(d), *series = yyjson_mut_arr(d);
+    yyjson_mut_doc_set_root(d, o);
+    int64_t end = now/60*60;
+    int64_t start = hub_latency_start(end, w->step, w->count);
+    yyjson_mut_obj_add_int(d, o, "end", end);
+    yyjson_mut_obj_add_int(d, o, "start", start);
+    yyjson_mut_obj_add_int(d, o, "step", w->step);
+    yyjson_mut_obj_add_uint(d, o, "count", w->count);
+    yyjson_mut_obj_add_val(d, o, "series", series);
+    for (size_t j = 0; j < hub->cfg.ping_count; ++j) {
+        const culse_ping_cfg_t *p = &hub->cfg.pings[j];
+        if (!p->carrier || !p->enabled || !culse_ping_assigned(n, p)) continue;
+        culse_latency_t b[366] = {0};
+        if (hub->storage && !culse_storage_latency(hub->storage, id, p->id, start, end, w->step, b, w->count)) {
+            yyjson_mut_doc_free(d);
+            return NULL;
+        }
+        for (size_t k = 0; k < hub->flush_ping_cnt; ++k) {
+            const culse_ping_row_t *r = &hub->flush_pings[k];
+            if (r->target_id != p->id || r->ts < start || r->ts >= end || strcmp(id, r->node_id)) continue;
+            culse_latency_t *v = &b[(r->ts-start)/w->step];
+            ++v->sent;
+            if (r->ok) { ++v->answered; v->sum_us += r->rtt_us; }
+        }
+        yyjson_mut_val *line = yyjson_mut_obj(d), *points = yyjson_mut_arr(d);
+        yyjson_mut_obj_add_uint(d, line, "carrier", p->carrier);
+        yyjson_mut_obj_add_val(d, line, "points", points);
+        for (size_t i = 0; i < w->count; ++i) {
+            if (!b[i].sent) continue;
+            yyjson_mut_val *row = yyjson_mut_arr(d);
+            yyjson_mut_arr_append(row, yyjson_mut_uint(d, i));
+            yyjson_mut_arr_append(row, yyjson_mut_uint(d, b[i].sent));
+            yyjson_mut_arr_append(row, yyjson_mut_uint(d, b[i].answered));
+            yyjson_mut_arr_append(row, b[i].answered ?
+                yyjson_mut_real(d, b[i].sum_us/(double)b[i].answered/1000.0) : yyjson_mut_null(d));
+            yyjson_mut_arr_append(points, row);
+        }
+        yyjson_mut_arr_append(series, line);
+    }
+    char *body = yyjson_mut_write(d, 0, NULL);
+    yyjson_mut_doc_free(d);
+    return body;
+}
+
 /* Every visitor gets the same windows; what a guest may not see is decided per node, not per range. */
 static bool range_known(const char *range) {
-    static const char *const known[] = { "1h", "24h", "7d", "30d", "1y" };
+    static const char *const known[] = { "1h", "24h", "7d", "30d", "1y", "up24h", "up7d", "up30d" };
     if (range == NULL) return false;
+    if (latency_window(range)) return true;
+    if (*range == 'm') {
+        ++range;
+        if (!strncmp(range, "up", 2)) return false;
+    }
     for (size_t i = 0; i < sizeof(known) / sizeof(known[0]); i++) {
         if (strcmp(range, known[i]) == 0) return true;
     }
@@ -53,7 +202,8 @@ char *culse_proj_state_json_ex(culse_hub_t *hub, bool is_admin, bool include_pin
         add_text(doc, root, "version", CULSE_VERSION);
     }
     yyjson_mut_obj_add_bool(doc, root, "is_admin", is_admin);
-    yyjson_mut_obj_add_int(doc, root, "server_ts", culse_now_utc_sec());
+    int64_t now = culse_now_utc_sec();
+    yyjson_mut_obj_add_int(doc, root, "server_ts", now);
 
     yyjson_mut_val *site = yyjson_mut_obj(doc);
     add_text(doc, site, "title", cfg->site_title);
@@ -61,6 +211,7 @@ char *culse_proj_state_json_ex(culse_hub_t *hub, bool is_admin, bool include_pin
     yyjson_mut_obj_add_bool(doc, site, "globe_open", cfg->globe_default_open);
     /* Public: the board colours a traffic bar from this, and a visitor must see the same colours the admin does. */
     yyjson_mut_obj_add_uint(doc, site, "traffic_warn_pct", cfg->traffic_warn_pct);
+    add_rates(doc, site, &hub->fx);
     if (is_admin) {
         char mmdb_path[sizeof(cfg->sqlite_path) + 16U];
         culse_hub_mmdb_path(hub, mmdb_path, sizeof(mmdb_path));
@@ -79,9 +230,24 @@ char *culse_proj_state_json_ex(culse_hub_t *hub, bool is_admin, bool include_pin
         add_text(doc, dlo, "error", dl.state == CULSE_FETCH_ERROR ? dl.error : "");
         yyjson_mut_obj_add_val(doc, site, "mmdb_dl", dlo);
         add_text(doc, site, "admin_username", culse_hub_auth(hub)->admin_user);
+        yyjson_mut_obj_add_uint(doc, site, "nodes_revision", hub->nodes_revision);
+        yyjson_mut_obj_add_uint(doc, site, "settings_revision", hub->settings_revision);
         yyjson_mut_obj_add_uint(doc, site, "sqlite_bytes", culse_hub_sqlite_bytes(hub));
         yyjson_mut_obj_add_uint(doc, site, "offline_grace_sec", cfg->offline_grace_sec);
         yyjson_mut_obj_add_uint(doc, site, "expiry_warn_days", cfg->expiry_warn_days);
+        yyjson_mut_obj_add_bool(doc, site, "network_enabled", cfg->rules.network_enabled);
+        yyjson_mut_obj_add_uint(doc, site, "network_ms", cfg->rules.network_ms);
+        yyjson_mut_obj_add_uint(doc, site, "network_count", cfg->rules.network_count);
+        yyjson_mut_obj_add_uint(doc, site, "network_mask", cfg->rules.network_mask);
+        yyjson_mut_obj_add_uint(doc, site, "renewal_hour", cfg->rules.renewal_hour);
+        yyjson_mut_val *days = yyjson_mut_arr(doc);
+        if (cfg->rules.renewal_custom) {
+            for (size_t i = 0; i < cfg->rules.renewal_count; ++i)
+                yyjson_mut_arr_append(days, yyjson_mut_uint(doc, cfg->rules.renewal_days[i]));
+        } else if (cfg->expiry_warn_days) {
+            yyjson_mut_arr_append(days, yyjson_mut_uint(doc, cfg->expiry_warn_days));
+        }
+        yyjson_mut_obj_add_val(doc, site, "renewal_days", days);
         yyjson_mut_obj_add_uint(doc, site, "cpu_warn_pct", cfg->rules.cpu_warn_pct);
         yyjson_mut_obj_add_uint(doc, site, "ram_warn_pct", cfg->rules.ram_warn_pct);
         yyjson_mut_obj_add_uint(doc, site, "disk_warn_pct", cfg->rules.disk_warn_pct);
@@ -109,19 +275,38 @@ char *culse_proj_state_json_ex(culse_hub_t *hub, bool is_admin, bool include_pin
     }
     yyjson_mut_obj_add_val(doc, root, "site", site);
 
-    /* Read-only TCPing target labels */
+    /* Guest target labels never fall back to an address or include a member list. */
     yyjson_mut_val *ptargs = yyjson_mut_arr(doc);
     for (size_t i = 0; i < cfg->ping_count; i++) {
         const culse_ping_cfg_t *p = &cfg->pings[i];
-        if (!is_admin && !p->enabled) continue;
+        if (!visible_probe(p, is_admin)) continue;
+        if (!is_admin) {
+            bool visible = false;
+            for (size_t j = 0; j < cfg->node_count; ++j)
+                if (!cfg->nodes[j].hidden && culse_ping_assigned(&cfg->nodes[j], p)) visible = true;
+            if (!visible) continue;
+        }
         yyjson_mut_val *po = yyjson_mut_obj(doc);
         yyjson_mut_obj_add_uint(doc, po, "id", p->id);
-        add_text(doc, po, "name", p->name[0] ? p->name : p->host);
+        add_text(doc, po, "name", is_admin ? p->name : public_alias(p));
         if (is_admin) {
             add_text(doc, po, "host", p->host);
             yyjson_mut_obj_add_uint(doc, po, "port", p->port);
             yyjson_mut_obj_add_uint(doc, po, "interval_sec", p->interval_sec);
             yyjson_mut_obj_add_bool(doc, po, "enabled", p->enabled);
+        }
+        yyjson_mut_obj_add_uint(doc, po, "carrier", p->carrier);
+        add_text(doc, po, "protocol", p->icmp ? "icmp" : "tcp");
+        if (is_admin) {
+            yyjson_mut_val *ids = yyjson_mut_arr(doc);
+            bool except = false;
+            for (size_t j = 0; j < cfg->node_count; ++j) {
+                if (culse_ping_assigned(&cfg->nodes[j], p) != p->only) continue;
+                except = true;
+                yyjson_mut_arr_append(ids, yyjson_mut_str(doc, cfg->nodes[j].id));
+            }
+            add_text(doc, po, "scope", p->only ? "only" : except ? "exclude" : "all");
+            yyjson_mut_obj_add_val(doc, po, "ids", ids);
         }
         yyjson_mut_arr_append(ptargs, po);
     }
@@ -169,6 +354,25 @@ char *culse_proj_state_json_ex(culse_hub_t *hub, bool is_admin, bool include_pin
             yyjson_mut_obj_add_int(doc, no, "last_seen", lv->last_seen_utc);
         }
         add_text(doc, no, "public_remark", nc->public_remark);
+        if (is_admin || nc->public_labels) {
+            add_text(doc, no, "group", nc->group_name);
+            add_list(doc, no, "tags", nc->tags);
+        }
+        if (lv && lv->observation.start && now >= lv->observation.start) {
+            if (lv->observation.down) {
+                yyjson_mut_obj_add_uint(doc, no, "offline_sec", (uint64_t)(now-lv->observation.start));
+            } else if (online && lv->last_metric_ms && now-lv->observation.sample < 10) {
+                yyjson_mut_obj_add_uint(doc, no, "online_sec", (uint64_t)(now-lv->observation.start));
+            }
+        }
+        if (lv && lv->today_start == hub_window_start(now, 1, 8)) {
+            if (lv->today.hours) {
+                yyjson_mut_obj_add_uint(doc, no, "today_rx_bytes", lv->today.rx);
+                yyjson_mut_obj_add_uint(doc, no, "today_tx_bytes", lv->today.tx);
+            }
+            if (lv->today_gap || lv->today_retry) yyjson_mut_obj_add_bool(doc, no, "today_incomplete", true);
+        }
+        if (lv && lv->metrics.net_invalid) yyjson_mut_obj_add_bool(doc, no, "net_invalid", true);
 
         /* Billing is public, as on any probe: price, cycle, expiry and cycle usage */
         if (nc->price > 0.0) {
@@ -239,26 +443,36 @@ char *culse_proj_state_json_ex(culse_hub_t *hub, bool is_admin, bool include_pin
         if (lv != NULL) {
             for (size_t k = 0; k < cfg->ping_count; k++) {
                 const culse_ping_cfg_t *pc = &cfg->pings[k];
-                if (!pc->enabled) continue;
+                if (!pc->enabled || !visible_probe(pc, is_admin) || !culse_ping_assigned(nc, pc)) continue;
                 for (uint8_t j = 0; j < lv->ping_count && j < CULSE_MAX_PING_TARGETS; j++) {
                     if (lv->pings[j].target_id != pc->id) continue;
+                    bool unavailable = !lv->pings[j].ok && lv->pings[j].rtt_us >= CULSE_PING_UNAVAILABLE;
+                    if (!is_admin && unavailable) break;
                     yyjson_mut_val *po = yyjson_mut_obj(doc);
                     yyjson_mut_obj_add_uint(doc, po, "target_id", lv->pings[j].target_id);
-                    yyjson_mut_obj_add_real(doc, po, "rtt_ms", (double)lv->pings[j].rtt_us / 1000.0);
+                    yyjson_mut_obj_add_real(doc, po, "rtt_ms", unavailable ? 0 : (double)lv->pings[j].rtt_us / 1000.0);
+                    if (unavailable) add_text(doc, po, "error",
+                        lv->pings[j].rtt_us == CULSE_PING_DENIED ? "permission" :
+                        lv->pings[j].rtt_us == CULSE_PING_DNS ? "dns" : "unavailable");
                     yyjson_mut_obj_add_bool(doc, po, "ok", lv->pings[j].ok != 0U);
-                    if (include_ping_hist) {
-                        yyjson_mut_val *harr = yyjson_mut_arr(doc);
-                        for (uint8_t hi = 0; hi < lv->ping_hist_count && hi < CULSE_MAX_PING_TARGETS; hi++) {
-                            if (lv->ping_hist[hi].target_id != pc->id) continue;
-                            const culse_ping_hist_t *ph = &lv->ping_hist[hi];
+                    /* The sample timestamp distinguishes equal readings within one minute. */
+                    yyjson_mut_val *harr = include_ping_hist ? yyjson_mut_arr(doc) : NULL;
+                    for (uint8_t hi = 0; hi < lv->ping_hist_count && hi < CULSE_MAX_PING_TARGETS; hi++) {
+                        const culse_ping_hist_t *ph = &lv->ping_hist[hi];
+                        if (ph->target_id != pc->id) continue;
+                        if (!unavailable && ph->len) {
+                            yyjson_mut_obj_add_int(doc, po, "minute", ph->last_sample / 60);
+                            yyjson_mut_obj_add_int(doc, po, "sample_ts", ph->last_sample);
+                        }
+                        if (harr) {
                             for (uint8_t m = 0; m < ph->len && m < CULSE_PING_HIST_CAP; m++) {
                                 uint8_t idx = (uint8_t)((ph->head + m) % CULSE_PING_HIST_CAP);
                                 yyjson_mut_arr_append(harr, yyjson_mut_sint(doc, ph->rtt_ms[idx]));
                             }
-                            break;
                         }
-                        yyjson_mut_obj_add_val(doc, po, "hist", harr);
+                        break;
                     }
+                    if (harr) yyjson_mut_obj_add_val(doc, po, "hist", harr);
                     yyjson_mut_arr_append(parr, po);
                     break;
                 }
@@ -268,6 +482,7 @@ char *culse_proj_state_json_ex(culse_hub_t *hub, bool is_admin, bool include_pin
 
         /* Admin-only sensitive metadata (omitted cleanly from Guest JSON) */
         if (is_admin) {
+            add_network_admin(doc, no, cfg, nc, lv);
             yyjson_mut_obj_add_bool(doc, no, "hidden", nc->hidden);
             add_text(doc, no, "ip4", (lv != NULL) ? lv->ip4 : "");
             add_text(doc, no, "ip6", (lv != NULL) ? lv->ip6 : "");
@@ -309,9 +524,24 @@ char *culse_proj_history_json(culse_hub_t *hub, const char *node_id,
     culse_storage_t *db = culse_hub_storage(hub);
     int64_t now = culse_now_utc_sec();
 
+    const latency_window_t *w = latency_window(range);
+    if (w) {
+        char *body = latency_json(hub, node_id, w, now);
+        if (!body && out_err) *out_err = CULSE_ERR_IO;
+        return body;
+    }
+    if (!strncmp(range, "up", 2)) {
+        char *body = hub_uptime_json(hub, node_id, range, now);
+        if (!body && out_err) *out_err = CULSE_ERR_IO;
+        return body;
+    }
+    /* Unprefixed ranges keep the legacy response; the charts request metrics and
+     * carrier history independently so a CPU range change never re-reads pings. */
+    bool metrics_only = *range == 'm';
+    if (metrics_only) ++range;
     culse_hist_point_t *mpts = calloc(360U, sizeof(*mpts));
-    culse_ping_point_t *ppts = calloc(1024U, sizeof(*ppts));
-    if (mpts == NULL || ppts == NULL) {
+    culse_ping_point_t *ppts = metrics_only ? NULL : calloc(1024U, sizeof(*ppts));
+    if (!mpts || (!metrics_only && !ppts)) {
         free(mpts);
         free(ppts);
         if (out_err) *out_err = CULSE_ERR_NOMEM;
@@ -320,7 +550,7 @@ char *culse_proj_history_json(culse_hub_t *hub, const char *node_id,
 
     size_t mcnt = 0, pcnt = 0;
     if (db && (culse_storage_query_metrics(db, node_id, range, now, mpts, 360U, &mcnt) != CULSE_OK ||
-               culse_storage_query_ping(db, node_id, range, now, ppts, 1024U, &pcnt) != CULSE_OK)) {
+               (!metrics_only && culse_storage_query_ping(db, node_id, range, now, ppts, 1024U, &pcnt) != CULSE_OK))) {
         free(mpts);
         free(ppts);
         if (out_err) *out_err = CULSE_ERR_IO;
@@ -351,20 +581,26 @@ char *culse_proj_history_json(culse_hub_t *hub, const char *node_id,
         yyjson_mut_obj_add_uint(doc, o, "mem", mpts[i].mem_avg);
         yyjson_mut_obj_add_uint(doc, o, "zram", mpts[i].zram_avg);
         yyjson_mut_obj_add_uint(doc, o, "swap", mpts[i].swap_avg);
-        yyjson_mut_obj_add_uint(doc, o, "rx", mpts[i].rx_avg);
-        yyjson_mut_obj_add_uint(doc, o, "tx", mpts[i].tx_avg);
+        if (mpts[i].net_missing) {
+            yyjson_mut_obj_add_null(doc, o, "rx");
+            yyjson_mut_obj_add_null(doc, o, "tx");
+        } else {
+            yyjson_mut_obj_add_uint(doc, o, "rx", mpts[i].rx_avg);
+            yyjson_mut_obj_add_uint(doc, o, "tx", mpts[i].tx_avg);
+            yyjson_mut_obj_add_uint(doc, o, "rx_max", mpts[i].rx_max);
+            yyjson_mut_obj_add_uint(doc, o, "tx_max", mpts[i].tx_max);
+        }
         yyjson_mut_obj_add_real(doc, o, "cpu_min", (double)mpts[i].cpu_min / 10.0);
         yyjson_mut_obj_add_real(doc, o, "cpu_max", (double)mpts[i].cpu_max / 10.0);
         yyjson_mut_obj_add_uint(doc, o, "mem_min", mpts[i].mem_min);
         yyjson_mut_obj_add_uint(doc, o, "mem_max", mpts[i].mem_max);
-        yyjson_mut_obj_add_uint(doc, o, "rx_max", mpts[i].rx_max);
-        yyjson_mut_obj_add_uint(doc, o, "tx_max", mpts[i].tx_max);
         yyjson_mut_arr_append(marr, o);
     }
     yyjson_mut_obj_add_val(doc, root, "metrics", marr);
 
     yyjson_mut_val *parr = yyjson_mut_arr(doc);
     for (size_t i = 0; i < pcnt; i++) {
+        if (!visible_probe(hub_assigned_ping(hub, node_id, ppts[i].target_id), is_admin)) continue;
         yyjson_mut_val *o = yyjson_mut_obj(doc);
         yyjson_mut_obj_add_int(doc, o, "ts", ppts[i].ts);
         yyjson_mut_obj_add_uint(doc, o, "target_id", ppts[i].target_id);

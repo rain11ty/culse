@@ -725,6 +725,10 @@ static void test_schema_versions(void) {
         culse_config_init_defaults(got);
         assert(culse_storage_config_load(db, got) == CULSE_OK);
         assert(strcmp(got->site_title, "old-lab") == 0 && got->ping_count == 1U && got->node_count == 1U);
+        /* An upgrade never opts an existing installation into new reminders or reports. */
+        assert(!got->rules.cpu_warn_pct && !got->rules.ram_warn_pct && !got->rules.disk_warn_pct);
+        assert(!got->rules.daily_warn_gib && !got->rules.network_enabled && !got->rules.renewal_custom);
+        assert(!got->rules.report_daily && !got->rules.report_weekly && !got->rules.report_monthly);
         assert(strcmp(got->nodes[0].id, "v19-1") == 0 && strcmp(got->nodes[0].name, "Old Node") == 0);
         culse_traffic_ledger_t lg;
         assert(culse_storage_load_ledger(db, "v19-1", &lg) && lg.rx_bytes == 10U && lg.total_tx == 22U);
@@ -827,15 +831,17 @@ typedef struct {
     int64_t  ts[4];
     uint32_t rtt[4];
     uint8_t  ok[4];
+    bool     lost[4];
 } seen_pings_t;
 
-static void see_ping(const char *node_id, uint16_t target_id, int64_t ts_min, uint32_t rtt_us, uint8_t ok, void *ud) {
+static void see_ping(const char *node_id, uint16_t target_id, int64_t ts_min, uint32_t rtt_us, uint8_t ok, bool lost, void *ud) {
     (void)node_id; (void)target_id;
     seen_pings_t *s = ud;
     if (s->n < 4U) {
         s->ts[s->n] = ts_min;
         s->rtt[s->n] = rtt_us;
         s->ok[s->n] = ok;
+        s->lost[s->n] = lost;
         s->n++;
     }
 }
@@ -904,6 +910,7 @@ static void test_minute_merge(void) {
     memset(&seen, 0, sizeof(seen));
     assert(culse_storage_load_recent_pings(db, "mm-1", 3U, 4U, see_ping, &seen) == CULSE_OK && seen.n == 2U);
     assert(seen.ts[0] == minute && seen.ok[0] == 1U && seen.rtt[0] == 30000U && seen.ok[1] == 0U);
+    assert(seen.lost[0] && seen.lost[1]);
 
     /* The coarser tiers weigh by the same counts */
     assert(culse_storage_rollup_and_prune(db, now) == CULSE_OK);
@@ -1548,6 +1555,13 @@ static void test_hub_agent_e2e_and_projection(void) {
     uint16_t port = culse_hub_port(hub);
     assert(port > 0U);
 
+    /* The history fixture belongs to a currently assigned target. The
+     * previous schema allowed orphaned historical series to be projected. */
+    culse_hub_config(hub)->ping_count = 1;
+    culse_hub_config(hub)->pings[0] = (culse_ping_cfg_t){
+        .id=1, .carrier=1, .enabled=true, .port=port, .interval_sec=5, .name="p1", .host="127.0.0.1"
+    };
+
     hub_run_ctx_t hctx = { .hub = hub, .stop = 0 };
     pthread_t hth;
     assert(pthread_create(&hth, NULL, hub_thread_fn, &hctx) == 0);
@@ -1762,10 +1776,12 @@ static void test_hub_agent_e2e_and_projection(void) {
     assert(http_call(port, "GET", "/api/state", sid, NULL, resp, sizeof(resp), NULL, 0U) == 200);
     assert(strstr(resp, "\"id\":\"jp-1\",\"name\":\"Tokyo\",\"priority\":50,\"region\":\"\",\"region_name\":\"\"") != NULL);
     assert(strstr(resp, "\"JP\"") == NULL);
-    assert(http_call(port, "POST", "/api/admin/nodes", sid, "{\"id\":\"pub-1\",\"name\":\"Public VIE 2\",\"region\":\"CN\",\"priority\":7}",
+    assert(http_call(port, "POST", "/api/admin/nodes", sid,
+                     "{\"id\":\"pub-1\",\"name\":\"Public VIE 2\",\"region\":\"CN\",\"priority\":7,\"currency\":\"CAD\"}",
                      resp, sizeof(resp), NULL, 0U) == 200);
     assert(http_call(port, "GET", "/api/state", NULL, NULL, resp, sizeof(resp), NULL, 0U) == 200);
     assert(strstr(resp, "\"id\":\"pub-1\",\"name\":\"Public VIE 2\",\"priority\":7,\"region\":\"AT\"") != NULL);
+    assert(strstr(resp, "\"currency\":\"CAD\"") != NULL);
 
     /* Priority: an integer, clamped to -9999..9999; anything else is refused and changes nothing */
     static const char *const bad_priority[] = {
@@ -1854,6 +1870,7 @@ static void test_hub_agent_e2e_and_projection(void) {
         assert(disk.nodes[2].priority == -3 && disk.nodes[2].region[0] == '\0');
         assert(disk.nodes[2].bill_cycle == CULSE_CYCLE_QUARTER && strcmp(disk.nodes[2].currency, "JPY") == 0);
         assert(disk.nodes[0].priority == 7 && strcmp(disk.nodes[0].region, "AT") == 0);
+        assert(strcmp(disk.nodes[0].currency, "CAD") == 0 && disk.nodes[0].price == 7.5);
         assert(strcmp(disk.nodes[0].name, "Public VIE 2") == 0 && strcmp(disk.nodes[0].private_remark, "TOP_SECRET_REMARK") == 0);
     }
 
@@ -1958,8 +1975,8 @@ static void test_hub_agent_e2e_and_projection(void) {
         char pbody[512];
         (void)snprintf(pbody, sizeof(pbody),
                        "{\"targets\":["
-                       "{\"id\":1,\"name\":\"p1\",\"host\":\"127.0.0.1\",\"port\":%u,\"interval_sec\":5,\"enabled\":true},"
-                       "{\"id\":2,\"name\":\"p2\",\"host\":\"127.0.0.1\",\"port\":%u,\"interval_sec\":5,\"enabled\":true}]}",
+                       "{\"carrier\":1,\"id\":1,\"name\":\"p1\",\"host\":\"127.0.0.1\",\"port\":%u,\"interval_sec\":5,\"enabled\":true},"
+                       "{\"carrier\":2,\"id\":2,\"name\":\"p2\",\"host\":\"127.0.0.1\",\"port\":%u,\"interval_sec\":5,\"enabled\":true}]}",
                        (unsigned)port, (unsigned)port);
         assert(http_call(port, "POST", "/api/admin/pings", sid2, pbody, resp, sizeof(resp), NULL, 0U) == 200);
         bool got_both = false;
@@ -2007,7 +2024,7 @@ static void test_hub_agent_e2e_and_projection(void) {
     /* A target without an id takes the lowest free one; an id named twice keeps its first use */
     assert(strstr(resp, "\"ping_targets\":[{\"id\":2,\"name\":\"new\",") != NULL);
     assert(strstr(resp, "{\"id\":1,\"name\":\"one\",") != NULL && strstr(resp, "\"dup\"") == NULL);
-    assert(strstr(resp, "{\"id\":9,\"name\":\"192.0.2.4\",\"host\":\"192.0.2.4\",\"port\":22,\"interval_sec\":60,\"enabled\":false}") != NULL);
+    assert(strstr(resp, "{\"id\":9,\"name\":\"Probe\",\"host\":\"192.0.2.4\",\"port\":22,\"interval_sec\":60,\"enabled\":false,") != NULL);
     {
         culse_config_t disk;
         load_db_config(db_path, &disk);
@@ -2015,7 +2032,8 @@ static void test_hub_agent_e2e_and_projection(void) {
         assert(disk.offline_grace_sec == 120U && disk.traffic_warn_pct == 80U && disk.expiry_warn_days == 10U);
         assert(strcmp(disk.telegram_chat_id, "-42") == 0 && strcmp(disk.webhook_url, "https://hooks.example/x") == 0);
         assert(disk.ping_count == 3U && disk.pings[0].id == 2U && disk.pings[1].id == 1U && disk.pings[2].id == 9U);
-        assert(strcmp(disk.pings[0].name, "new") == 0 && !disk.pings[0].enabled && disk.pings[2].interval_sec == 60U);
+        assert(strcmp(disk.pings[0].name, "new") == 0 && !disk.pings[0].enabled);
+        assert(disk.pings[0].interval_sec == 30U && disk.pings[2].interval_sec == 60U);
     }
     /* A target that replaces a removed one in the same save does not take over its id or history */
     assert(http_call(port, "POST", "/api/admin/pings", sid2,
@@ -2073,6 +2091,7 @@ static void test_hub_agent_e2e_and_projection(void) {
         char *guest = culse_proj_state_json(hub, false);
         assert(guest != NULL && strstr(guest, "\"title\":\"E2E Board\"") != NULL);
         assert(strstr(guest, "\"id\":\"pub-1\",\"name\":\"Public VIE 2\",\"priority\":7,\"region\":\"AT\"") != NULL);
+        assert(strstr(guest, "\"currency\":\"CAD\"") != NULL);
         assert(strstr(guest, "priv-1") == NULL && strstr(guest, "192.0.2.") == NULL);
         free(guest);
         /* An agent keeps the token its node was created with; a deleted node's token stays dead */
@@ -2183,10 +2202,13 @@ static void test_auto_renew(void) {
     /* Nothing is due any more, so nothing is rewritten */
     assert(culse_hub_auto_renew(hub, "2026-03-15") == 0U);
     assert(culse_hub_auto_renew(hub, "not-a-date") == 0U);
+    /* The contract clock rolls over at midnight UTC+8, just like the board. */
+    assert(hub_renewal_tick(hub, 1774972799LL) == 1U); /* today-1 has lapsed */
+    assert(strcmp(node_expiry(live_cfg, "on-1"), "2026-03-31") == 0);
 
-    /* The day after: on-1 and today-1 move on; the agent of off-1 comes back and it catches up */
+    /* Midnight: on-1 moves on and the returning off-1 catches up. */
     off->presence = CULSE_NODE_ONLINE;
-    assert(culse_hub_auto_renew(hub, "2026-04-01") == 3U);
+    assert(hub_renewal_tick(hub, 1774972800LL) == 2U);
     assert(strcmp(node_expiry(live_cfg, "on-1"), "2026-04-30") == 0);
     assert(strcmp(node_expiry(live_cfg, "today-1"), "2026-06-15") == 0);
     assert(strcmp(node_expiry(live_cfg, "off-1"), "2026-04-30") == 0);
@@ -2898,9 +2920,9 @@ static void test_prod_hardening(void) {
         /* Configured targets: id=5 (enabled), id=3 (disabled), id=1 (enabled); live holds 1, 99(deleted), 3, 5 */
         culse_config_t *pcfg = culse_hub_config(hub);
         pcfg->ping_count = 3U;
-        pcfg->pings[0] = (culse_ping_cfg_t){ .id = 5U, .name = "five", .host = "192.0.2.5", .port = 443U, .interval_sec = 30U, .enabled = true };
+        pcfg->pings[0] = (culse_ping_cfg_t){ .id = 5U, .carrier = 2, .name = "five", .host = "192.0.2.5", .port = 443U, .interval_sec = 30U, .enabled = true };
         pcfg->pings[1] = (culse_ping_cfg_t){ .id = 3U, .name = "off",  .host = "192.0.2.3", .port = 443U, .interval_sec = 30U, .enabled = false };
-        pcfg->pings[2] = (culse_ping_cfg_t){ .id = 1U, .name = "one",  .host = "192.0.2.1", .port = 443U, .interval_sec = 30U, .enabled = true };
+        pcfg->pings[2] = (culse_ping_cfg_t){ .id = 1U, .carrier = 1, .name = "one",  .host = "192.0.2.1", .port = 443U, .interval_sec = 30U, .enabled = true };
         nlv->ping_count = 4U;
         nlv->pings[0] = (culse_ping_sample_t){ .target_id = 1U,  .rtt_us = 12000U, .ok = 1U };
         nlv->pings[1] = (culse_ping_sample_t){ .target_id = 99U, .rtt_us = 5000U,  .ok = 1U };
@@ -3628,11 +3650,11 @@ static void test_ping_history_and_edit_redispatch(void) {
         culse_config_init_defaults(cfg);
         cfg->ping_count = 2U;
         cfg->pings[0] = (culse_ping_cfg_t){
-            .id = 1U, .name = "OrigTarget", .host = "127.0.0.1",
+            .id = 1U, .carrier = 1, .name = "OrigTarget", .host = "127.0.0.1",
             .port = closed_port, .interval_sec = 3600U, .enabled = true
         };
         cfg->pings[1] = (culse_ping_cfg_t){
-            .id = 2U, .name = "DropTarget", .host = "127.0.0.1",
+            .id = 2U, .carrier = 2, .name = "DropTarget", .host = "127.0.0.1",
             .port = closed_port, .interval_sec = 3600U, .enabled = true
         };
         assert(culse_storage_pings_save(db, cfg) == CULSE_OK);
@@ -3791,24 +3813,31 @@ static void test_ping_history_and_edit_redispatch(void) {
     }
     assert(saw_fail);
 
-    /* 5. Edit existing target #1 (keep id=1, change name/port->hub_port/interval->5):
-     *    - Must preserve SQLite ping_1m & ping_1h history for target #1
-     *    - Must immediately push PING_CONFIG to agent (agent must NOT wait 3600s!) and flip ok -> true */
+    /* A label/interval-only change retains the target's complete history. */
+    (void)snprintf(pbody, sizeof(pbody),
+                   "{\"targets\":[{\"id\":1,\"name\":\"RenamedProbe\",\"host\":\"127.0.0.1\","
+                   "\"port\":%u,\"interval_sec\":1800,\"enabled\":true}]}",
+                   (unsigned)closed_port);
+    assert(http_call(port, "POST", "/api/admin/pings", sid, pbody, resp, sizeof(resp), NULL, 0U) == 200);
+    assert(http_call(port, "GET", "/api/nodes/hist-1/history?range=7d", sid, NULL, resp, sizeof(resp), NULL, 0U) == 200);
+    assert(strstr(resp, "\"target_id\":1") != NULL);
+
+    /* 5. A port change gets a clean series and must be dispatched immediately. */
     (void)snprintf(pbody, sizeof(pbody),
                    "{\"targets\":[{\"id\":1,\"name\":\"EditedProbe\",\"host\":\"127.0.0.1\","
                    "\"port\":%u,\"interval_sec\":5,\"enabled\":true}]}",
                    (unsigned)port);
     assert(http_call(port, "POST", "/api/admin/pings", sid, pbody, resp, sizeof(resp), NULL, 0U) == 200);
 
-    /* Confirm target metadata updated & SQLite history preserved */
+    /* Confirm target metadata updated and old series absent */
     assert(http_call(port, "GET", "/api/state", sid, NULL, resp, sizeof(resp), NULL, 0U) == 200);
-    assert(strstr(resp, "\"id\":1,\"name\":\"EditedProbe\"") != NULL);
+    assert(strstr(resp, "\"id\":2,\"name\":\"EditedProbe\"") != NULL);
     assert(strstr(resp, "\"interval_sec\":5") != NULL);
 
     assert(http_call(port, "GET", "/api/nodes/hist-1/history?range=1h", sid, NULL, resp, sizeof(resp), NULL, 0U) == 200);
-    assert(strstr(resp, "\"target_id\":1") != NULL);
+    assert(strstr(resp, "\"target_id\":1") == NULL);
     assert(http_call(port, "GET", "/api/nodes/hist-1/history?range=7d", sid, NULL, resp, sizeof(resp), NULL, 0U) == 200);
-    assert(strstr(resp, "\"target_id\":1") != NULL);
+    assert(strstr(resp, "\"target_id\":1") == NULL);
 
     /* Connected agent must immediately probe the new port and report ok:true + non-negative hist tail */
     bool saw_recovered = false;
@@ -3820,7 +3849,7 @@ static void test_ping_history_and_edit_redispatch(void) {
         yyjson_val *p0 = yyjson_arr_get_first(yyjson_obj_get(node, "pings"));
         if (p0 != NULL && yyjson_get_bool(yyjson_obj_get(p0, "ok"))) {
             yyjson_val *hist = yyjson_obj_get(p0, "hist");
-            assert(yyjson_is_arr(hist) && yyjson_arr_size(hist) == CULSE_PING_HIST_CAP);
+            assert(yyjson_is_arr(hist) && yyjson_arr_size(hist) == 1);
             assert(yyjson_get_sint(yyjson_arr_get_last(hist)) >= 0);
             saw_recovered = true;
             yyjson_doc_free(doc);
@@ -5494,6 +5523,8 @@ static void test_history_lost_buckets(void) {
     culse_config_t *cfg = culse_hub_config(hub);
     cfg->node_count = 1U;
     culse_node_cfg_init(&cfg->nodes[0], "lost-1");
+    cfg->ping_count = 1;
+    cfg->pings[0] = (culse_ping_cfg_t){.id=2, .carrier=2, .enabled=true, .port=443, .host="127.0.0.1"};
 
     /* Minute A: one answer, one loss. Minute B: only losses */
     const int64_t a = (culse_now_utc_sec() / 60 - 10) * 60, b = a + 60;
@@ -5628,7 +5659,7 @@ static void test_history_cache(void) {
     static char j1[65536], j2[65536], resp[65536];
     char sid[96];
     static const char targets[] =
-        "{\"targets\":[{\"id\":1,\"name\":\"A\",\"host\":\"127.0.0.1\",\"port\":9,\"interval_sec\":30,\"enabled\":true}]}";
+        "{\"targets\":[{\"id\":1,\"carrier\":1,\"name\":\"A\",\"host\":\"127.0.0.1\",\"port\":9,\"interval_sec\":30,\"enabled\":true}]}";
     assert(http_call(port, "POST", "/api/login", NULL, "{\"username\":\"admin\",\"password\":\"hcache-admin-pass\"}",
                      resp, sizeof(resp), sid, sizeof(sid)) == 200);
     assert(http_call(port, "POST", "/api/admin/nodes", sid, "{\"id\":\"hc-1\"}", resp, sizeof(resp), NULL, 0U) == 200);
@@ -5639,13 +5670,13 @@ static void test_history_cache(void) {
     assert(http_call(port, "GET", "/api/nodes/hc-1/history?range=1h", NULL, NULL, j1, sizeof(j1), NULL, 0U) == 200);
     assert(hc_ping_count(j1) == 1U);
 
-    /* New data does not show until the cached answer expires; admins get the same answer */
+    /* Guests retain their cached answer; the administrator gets a separate entry */
     hc_ping(hub, &hctx, &hth, m0 + 61);
     sleep_ms(1100); /* a fresh answer would carry a later "now" */
     assert(http_call(port, "GET", "/api/nodes/hc-1/history?range=1h", NULL, NULL, j2, sizeof(j2), NULL, 0U) == 200);
     assert(strcmp(j1, j2) == 0);
     assert(http_call(port, "GET", "/api/nodes/hc-1/history?range=1h", sid, NULL, j2, sizeof(j2), NULL, 0U) == 200);
-    assert(strcmp(j1, j2) == 0);
+    assert(hc_ping_count(j2) == 2U);
     /* Another range is its own entry */
     assert(http_call(port, "GET", "/api/nodes/hc-1/history?range=24h", NULL, NULL, j2, sizeof(j2), NULL, 0U) == 200);
     assert(strstr(j2, "\"range\":\"24h\"") != NULL && hc_ping_count(j2) >= 1U);
@@ -5655,7 +5686,7 @@ static void test_history_cache(void) {
     assert(http_call(port, "GET", "/api/nodes/hc-1/history?range=1h", NULL, NULL, resp, sizeof(resp), NULL, 0U) == 404);
     assert(strcmp(resp, "{\"error\":\"not_found\"}") == 0);
     assert(http_call(port, "GET", "/api/nodes/hc-1/history?range=1h", sid, NULL, j2, sizeof(j2), NULL, 0U) == 200);
-    assert(strcmp(j1, j2) == 0);
+    assert(hc_ping_count(j2) == 2U);
     assert(http_call(port, "GET", "/api/nodes/hc-1/history?range=2h", sid, NULL, resp, sizeof(resp), NULL, 0U) == 400);
 
     /* Saving the ping targets drops the cache */
@@ -5953,6 +5984,19 @@ static void test_outage_history(void) {
         assert(hub_notify(h, &full, "test", "alpha", "", "fill queue"));
     assert(!hub_notify_offline(h, lv, 91000, now));
     assert(!lv->outages[1].waiting);
+    /* A saturated transport must never leave a recovered incident open. */
+    h->cfg.rules.cpu_warn_pct = 90;
+    h->cfg.rules.resource_hold_sec = 4;
+    lv->metrics.cpu_permille = 950;
+    hub_check_resources(h, lv, &h->cfg.nodes[0], 1000);
+    hub_check_resources(h, lv, &h->cfg.nodes[0], 5000);
+    assert(raw_int(path,"SELECT count(*) FROM node_events WHERE detail='CPU' AND status=0") == 1);
+    assert(!lv->resources[0].alerted);
+    lv->metrics.cpu_permille = 100;
+    hub_check_resources(h, lv, &h->cfg.nodes[0], 7000);
+    hub_check_resources(h, lv, &h->cfg.nodes[0], 11000);
+    assert(raw_int(path,"SELECT count(*) FROM node_events WHERE detail='CPU' AND status=1") == 1);
+    assert(!raw_int(path,"SELECT count(*) FROM node_events WHERE detail='CPU' AND status=0"));
     /* The worker can drain before the loop collects its receipts. Preserve
      * the report intent until there is room to record the delivery. */
     unsigned before_tg, before_wh;
@@ -5984,6 +6028,49 @@ static void test_outage_history(void) {
     settle_events(h);
     assert(!lv->outages[1].since);
     culse_wipe(&full, sizeof(full));
+
+    /* Both the resource and network paths must suppress orphan recovery
+     * messages. Only the acknowledged destination of the same alarm qualifies. */
+    strcpy(h->cfg.telegram_chat_id, "42");
+    alert_srv_set(&srv, 403, 200, true);
+    culse_notify_rules_t *rules = &h->cfg.rules;
+    rules->cpu_warn_pct = 90;
+    rules->resource_hold_sec = 4;
+    lv->metrics.cpu_permille = 920;
+    hub_check_resources(h, lv, &h->cfg.nodes[0], 1000);
+    hub_check_resources(h, lv, &h->cfg.nodes[0], 5000);
+    assert(lv->resources[0].route.waiting);
+    lv->metrics.cpu_permille = 300;
+    hub_check_resources(h, lv, &h->cfg.nodes[0], 7000);
+    hub_check_resources(h, lv, &h->cfg.nodes[0], 11000);
+    assert(lv->resources[0].alerted);
+    assert(!raw_int(path, "SELECT COUNT(*) FROM alert_events WHERE kind='resource_recovered'"));
+    alert_srv_set(&srv, 403, 200, false);
+    settle_events(h);
+    assert(!lv->resources[0].route.accepted[0] && lv->resources[0].route.accepted[1]);
+    hub_check_resources(h, lv, &h->cfg.nodes[0], 13000);
+    settle_events(h);
+    assert(!lv->resources[0].alerted);
+    assert(raw_int(path, "SELECT COUNT(*) FROM alert_events WHERE kind='resource_recovered'") == 1);
+    assert(raw_int(path, "SELECT COUNT(*) FROM alert_events WHERE kind='resource_recovered' AND channel=1 AND state=1") == 1);
+
+    culse_ping_cfg_t target = {.id=1, .carrier=1, .interval_sec=60, .enabled=true};
+    culse_ping_sample_t point = {.target_id=1};
+    rules->network_enabled = true;
+    rules->network_mask = 1;
+    rules->network_count = 3;
+    lv->presence = CULSE_NODE_ONLINE;
+    for (int i = 0; i < 3; i++) hub_check_quality(h, lv, &target, &point, now + i*60, 13000);
+    settle_events(h);
+    assert(lv->quality[0].notified && lv->quality[0].route.accepted[1]);
+    strcat(h->cfg.webhook_url, "-moved");
+    point.ok = 1;
+    point.rtt_us = 5000;
+    hub_check_quality(h, lv, &target, &point, now + 180, 13000);
+    hub_check_quality(h, lv, &target, &point, now + 240, 13000);
+    settle_events(h);
+    assert(!lv->quality[0].since && !lv->quality[0].notified);
+    assert(!raw_int(path, "SELECT COUNT(*) FROM alert_events WHERE kind='network_recovered'"));
 
     culse_event_t e = { .ts = now, .kind = "test", .state = CULSE_EVENT_QUEUED };
     for (size_t i = 0; i < CULSE_EVENT_LIMIT + 2; i++) assert(culse_storage_event_add(h->storage, &e));
@@ -6017,6 +6104,8 @@ static void test_resource_alerts_and_reports(void) {
     culse_node_cfg_init(&h->cfg.nodes[1], "beta");
     culse_node_live_t *lv = &h->live[0];
     culse_notify_rules_t *r = &h->cfg.rules;
+    h->live_count = 1;
+    strcpy(lv->node_id, nc->id);
     r->cpu_warn_pct = 90;
     r->resource_hold_sec = 4;
     lv->metrics.cpu_permille = 900;
@@ -6030,6 +6119,7 @@ static void test_resource_alerts_and_reports(void) {
     hub_check_resources(h, lv, nc, 24000);
     hub_check_resources(h, lv, nc, 26000);
     expect_webhook(&srv, 1, "resource_high", "CPU超限");
+    settle_events(h);
     lv->metrics.cpu_permille = 400;
     hub_check_resources(h, lv, nc, 28000);
     lv->metrics.cpu_permille = 950;

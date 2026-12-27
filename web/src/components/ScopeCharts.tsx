@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { getCanvasPalette, syncCanvasSize, withAlpha, type CanvasPalette } from "../canvas";
-import type { HistoryRange, NodeHistoryResponse, PingTarget, ThemeId } from "../types";
+import type { HistoryRange, NodeHistoryResponse, ThemeId } from "../types";
 import {
-  axisTicks, decimalAxis, pctAxis, pickTicks, rateAxis, rateTickLabel, timeTickSets, type ValueAxis
+  axisTicks, pctAxis, pickTicks, rateAxis, rateTickLabel, timeTickSets, type ValueAxis
 } from "../axis";
 import { rateDigits, rateUnit, rateUnitLabel } from "../format";
 import { RANGE_SPAN } from "../latency";
@@ -18,13 +18,11 @@ export type ChartViewState =
 
 interface ScopeChartsProps {
   state: ChartViewState;
-  pingTargets: PingTarget[];
   theme: ThemeId;
   onRetry: () => void;
 }
 
-/** A series colour: a theme token, or s1..s8, the TCPing chart's own categorical series */
-type Tok = "bar" | "ink3" | "rx" | "tx" | "warn" | `s${number}`;
+type Tok = "bar" | "ink3" | "rx" | "tx" | "warn";
 
 interface SeriesSpec {
   label: string;
@@ -34,8 +32,6 @@ interface SeriesSpec {
   fill?: boolean;
   /** Envelope boundary series: participates in band fill without legend or thick stroke. */
   bound?: boolean;
-  /** Points where nothing answered: no value (a gap in the line), a tick on the baseline, "timeout" in the readout. */
-  lost?: boolean[];
 }
 
 interface BandSpec {
@@ -56,8 +52,6 @@ const PAD_L = 48;
 const PAD_R = 16;
 const PAD_T = 8;
 const PAD_B = 22;
-/** Height of the baseline mark under a bucket that lost every probe. */
-const LOST_TICK = 6;
 /** Clear space between two time labels. */
 const LABEL_GAP = 14;
 /** Two points further apart than this many typical steps have no data between them: the line breaks. */
@@ -99,7 +93,7 @@ function typicalStep(ts: number[]): number {
 }
 
 function tokColor(p: CanvasPalette, tok: Tok): string {
-  return tok[0] === "s" ? p.series[Number(tok.slice(1)) - 1] ?? p.ink3 : p[tok as Exclude<Tok, `s${number}`>];
+  return p[tok];
 }
 
 function Chart({ title, ts, series, bands = [], y, range, domain, theme, viewState, hoverTs, onHover, onRetry }: {
@@ -261,15 +255,6 @@ function Chart({ title, ts, series, bands = [], y, range, domain, theme, viewSta
       ctx.setLineDash([]);
     }
 
-    // Buckets in which every probe was lost: a short tick on the baseline, under the gap in the line
-    ctx.fillStyle = pal.err;
-    for (const s of legend) {
-      if (!s.lost) continue;
-      for (let i = 0; i < ts.length; i++) {
-        if (s.lost[i]) ctx.fillRect(Math.round(xOf(ts[i])) - 1, PAD_T + ph - LOST_TICK, 2, LOST_TICK);
-      }
-    }
-
     // Synced hover crosshair + points
     if (hoverIdx >= 0 && hoverIdx < ts.length) {
       const hx = Math.round(xOf(ts[hoverIdx])) + 0.5;
@@ -322,26 +307,25 @@ function Chart({ title, ts, series, bands = [], y, range, domain, theme, viewSta
     onHover(domain[0] + ratio * (domain[1] - domain[0]));
   };
 
-  let readout: string | null = null;
+  let readout = null;
   if (hoverIdx >= 0) {
     const parts = legend
       .map((s) => {
-        if (s.lost?.[hoverIdx]) return `${s.label} ${common().timeout}`;
         const v = s.values[hoverIdx];
         return v === null ? null : `${s.label} ${y.read(v)}`;
       })
       .filter(Boolean);
     const at = fmtHoverTime(ts[hoverIdx], domain[1] - domain[0]);
-    readout = parts.length > 0 ? `${at} · ${parts.join(" · ")}` : at;
+    readout = <span class="chart-ro">
+      {at}{parts.length > 0 && <span class="chart-values">{parts.join(" · ")}</span>}
+    </span>;
   }
 
   return (
     <div class="chart">
       <div class="chart-h">
         <span class="t">{title}</span>
-        {readout ? (
-          <span class="chart-ro">{readout}</span>
-        ) : (
+        {readout ?? (
           <span class="lg">
             {legend.map((s) => (
               <span key={s.label}><i class={s.dash ? "d" : ""} style={{ color: `var(--${s.tok === "ink3" ? "ink-3" : s.tok})` }} />{s.label}</span>
@@ -373,11 +357,6 @@ function peak(series: SeriesSpec[]): number {
 }
 
 const pctScale = (series: SeriesSpec[]): YScale => ({ axis: pctAxis(peak(series)), tick: (v) => `${v}`, read: (v) => `${Math.round(v)}%` });
-const msScale = (series: SeriesSpec[]): YScale => ({
-  axis: decimalAxis(peak(series)),
-  tick: (v) => String(Number(v.toFixed(2))),
-  read: (v) => `${Math.round(v)}`
-});
 /** Rates: gridlines on binary steps in the unit of the top one (named in the title); the readout picks its own unit. */
 function rateScale(series: SeriesSpec[]): YScale & { unit: number } {
   const axis = rateAxis(peak(series));
@@ -389,14 +368,11 @@ function rateScale(series: SeriesSpec[]): YScale & { unit: number } {
   };
 }
 
-/** The TCPing series in this order; from the sixth target on the lines are dashed as well. */
-const PING_TOKS: Tok[] = ["s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8"];
 const EMPTY_TS: number[] = [];
 
-export function ScopeCharts({ state, pingTargets, theme, onRetry }: ScopeChartsProps) {
+export function ScopeCharts({ state, theme, onRetry }: ScopeChartsProps) {
   const [hoverTs, setHoverTs] = useState<number | null>(null);
   const history = state.kind === "ready" ? state.history : null;
-  const targetKey = pingTargets.map((t) => `${t.id}:${t.name}`).join("|");
   const curLang = lang();
   const L = detail();
   const S = L.series;
@@ -423,18 +399,14 @@ export function ScopeCharts({ state, pingTargets, theme, onRetry }: ScopeChartsP
           { label: S.up, tok: "tx" as Tok, values: [], dash: true }
         ],
         netBands: [] as BandSpec[],
-        netY: rateScale(none),
-        pTs: EMPTY_TS,
-        pingSeries: [] as SeriesSpec[],
-        pingBands: [] as BandSpec[],
-        pingY: msScale(none)
+        netY: rateScale(none)
       };
     }
 
     // Every chart spans the requested range up to the hub's now, so they line up and missing edges show as gaps
     const range = history.range;
     const pts = history.metrics || [];
-    const end = history.now > 0 ? history.now : Math.max(pts[pts.length - 1]?.ts ?? 0, ...(history.pings || []).map((p) => p.ts));
+    const end = history.now > 0 ? history.now : (pts[pts.length - 1]?.ts ?? 0);
     const domain: [number, number] = [end - (RANGE_SPAN[range] ?? RANGE_SPAN["24h"]), end];
     const ts = pts.map((p) => p.ts);
 
@@ -477,43 +449,13 @@ export function ScopeCharts({ state, pingTargets, theme, onRetry }: ScopeChartsP
       ? [{ high: 2, low: 0, tok: "rx", alpha: 0.08 }, { high: 3, low: 1, tok: "tx", alpha: 0.08 }]
       : [];
 
-    // A bucket in which nothing answered has no latency (older hubs sent 0 for it): it is a gap
-    type PingAt = { rtt: number | null; min?: number; max?: number };
-    const byTs = new Map<number, Map<number, PingAt>>();
-    let hasPingEnv = false;
-    for (const p of history.pings || []) {
-      let row = byTs.get(p.ts);
-      if (!row) { row = new Map(); byTs.set(p.ts, row); }
-      const lost = p.rtt_ms === undefined || p.loss >= 100;
-      row.set(p.target_id, lost ? { rtt: null } : { rtt: p.rtt_ms!, min: p.rtt_min, max: p.rtt_max });
-      if (!lost && (p.rtt_min !== undefined || p.rtt_max !== undefined)) hasPingEnv = true;
-    }
-    const pTs = [...byTs.keys()].sort((a, b) => a - b);
-    const pingSeries: SeriesSpec[] = [];
-    const pingBands: BandSpec[] = [];
-    pingTargets.forEach((t, i) => {
-      const tok = PING_TOKS[i % PING_TOKS.length];
-      const dash = i >= 5;
-      const at = pTs.map((x) => byTs.get(x)?.get(t.id));
-      const lost = at.map((v) => v !== undefined && v.rtt === null);
-      pingSeries.push({ label: t.name, tok, dash, values: at.map((v) => v?.rtt ?? null), lost: lost.some(Boolean) ? lost : undefined });
-      if (hasPingEnv) {
-        const hi = pingSeries.length;
-        pingSeries.push({ label: L.targetPeak(t.name), tok, bound: true, values: at.map((v) => (v && v.rtt !== null ? v.max ?? v.rtt : null)) });
-        const lo = pingSeries.length;
-        pingSeries.push({ label: L.targetLow(t.name), tok, bound: true, values: at.map((v) => (v && v.rtt !== null ? v.min ?? v.rtt : null)) });
-        pingBands.push({ high: hi, low: lo, tok, alpha: 0.07 });
-      }
-    });
-
     return {
       range, domain, ts,
       cpuSeries, cpuBands, cpuY: pctScale(cpuSeries),
       memSeries, memBands, memY: pctScale(memSeries),
-      netSeries, netBands, netY: rateScale(netSeries),
-      pTs, pingSeries, pingBands, pingY: msScale(pingSeries)
+      netSeries, netBands, netY: rateScale(netSeries)
     };
-  }, [history, targetKey, curLang]);
+  }, [history, curLang]);
 
   const shared = { theme, viewState: state, hoverTs, onHover: setHoverTs, onRetry, range: d.range, domain: d.domain };
   return (
@@ -521,7 +463,6 @@ export function ScopeCharts({ state, pingTargets, theme, onRetry }: ScopeChartsP
       <Chart title={L.charts.cpu} {...shared} y={d.cpuY} ts={d.ts} series={d.cpuSeries} bands={d.cpuBands} />
       <Chart title={L.charts.mem} {...shared} y={d.memY} ts={d.ts} series={d.memSeries} bands={d.memBands} />
       <Chart title={history ? L.netIn(rateUnitLabel(d.netY.unit)) : L.charts.net} {...shared} y={d.netY} ts={d.ts} series={d.netSeries} bands={d.netBands} />
-      <Chart title={L.charts.ping} {...shared} y={d.pingY} ts={d.pTs} series={d.pingSeries} bands={d.pingBands} />
     </div>
   );
 }

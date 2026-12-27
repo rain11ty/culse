@@ -15,6 +15,9 @@ export function fmtBytes(bytes = 0): string {
 
 const BYTE_UNITS = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
 
+/** Choose precision after allowing for rounding up into the next decade. */
+const compactDigits = (n: number) => n.toFixed(n >= 99.95 ? 0 : n >= 9.995 ? 1 : 2);
+
 /** A byte total as [digits, unit] to three significant figures, for figures set in fixed-width boxes. */
 export function bytesParts(bytes = 0): [string, string] {
   let v = Math.max(0, bytes);
@@ -24,7 +27,7 @@ export function bytesParts(bytes = 0): [string, string] {
     i++;
   }
   if (i === 0) return [String(Math.round(v)), BYTE_UNITS[0]];
-  return [v >= 100 ? v.toFixed(0) : v >= 10 ? v.toFixed(1) : v.toFixed(2), BYTE_UNITS[i]];
+  return [compactDigits(v), BYTE_UNITS[i]];
 }
 
 export function fmtGiB(gb = 0): string {
@@ -67,8 +70,7 @@ export const rateUnitLabel = (unit: number): string => RATE_UNITS[unit];
 /** Digits for a rate in a fixed unit; three significant figures so the width barely changes. */
 export function rateDigits(bps: number, unit: number): string {
   const v = Math.max(0, bps) / 1024 ** unit;
-  if (unit === 0 || v >= 100) return v.toFixed(0);
-  return v >= 10 ? v.toFixed(1) : v.toFixed(2);
+  return unit === 0 ? v.toFixed(0) : compactDigits(v);
 }
 
 const CYCLE_MONTHS: Record<BillCycle, number> = { month: 1, quarter: 3, halfyear: 6, year: 12, "2year": 24, "3year": 36, once: 0 };
@@ -78,12 +80,13 @@ const CURRENCY_SYMBOL: Record<Currency, string> = {
   CNY: "¥",
   EUR: "€",
   GBP: "£",
-  JPY: "¥"
+  JPY: "¥",
+  CAD: "CA$"
 };
 const NUM_FMT_0 = new Intl.NumberFormat("en-US", { minimumFractionDigits: 0, maximumFractionDigits: 0 });
 const NUM_FMT_2 = new Intl.NumberFormat("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
-/** Uniform single-glyph currency formatting independent of browser CLDR locale prefixes (no US$/JP¥). */
+/** Stable symbols across locales. CA$ distinguishes Canadian dollars from USD. */
 export function fmtMoney(amount: number, currency: Currency = "USD"): string {
   const sym = Object.hasOwn(CURRENCY_SYMBOL, currency) ? CURRENCY_SYMBOL[currency] : "$";
   const fmt = currency === "JPY" || Number.isInteger(amount) ? NUM_FMT_0 : NUM_FMT_2;
@@ -106,7 +109,7 @@ export function monthlyPrice(price: number | undefined, cycle: BillCycle): numbe
   return price / months;
 }
 
-/** Whole days until the end of the expiry date (local time); null when unset or unparsable. */
+/** Whole days until the end of the expiry date (UTC+8); null when unset or unparsable. */
 export function daysLeft(expiresAt: string | undefined, now = Date.now()): number | null {
   if (!expiresAt) return null;
   const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(expiresAt);
@@ -114,8 +117,7 @@ export function daysLeft(expiresAt: string | undefined, now = Date.now()): numbe
   const y = Number(m[1]), mon = Number(m[2]) - 1, day = Number(m[3]);
   const expiry = new Date(Date.UTC(y, mon, day));
   if (expiry.getUTCFullYear() !== y || expiry.getUTCMonth() !== mon || expiry.getUTCDate() !== day || !Number.isFinite(now)) return null;
-  const today = new Date(now);
-  const start = Date.UTC(today.getFullYear(), today.getMonth(), today.getDate());
+  const start = Math.floor((now + 8 * 3600000) / 86400000) * 86400000;
   return (expiry.getTime() - start) / 86400000;
 }
 
@@ -186,6 +188,8 @@ export function spanGrade(rtt: number | null, lossPct: number): PingGrade {
 
 /** Loss as a short percentage: "<0.1%", "0.4%", "12%". */
 export function fmtLoss(pct: number): string {
+  if (pct === 0) return "0%";
   if (pct < 0.1) return "<0.1%";
+  if (pct >= 99.5 && pct < 100) return ">99%";
   return pct >= 10 ? `${Math.round(pct)}%` : `${pct.toFixed(1)}%`;
 }

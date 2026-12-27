@@ -257,6 +257,10 @@ static struct addrinfo *resolve_tcp(const char *host, uint16_t port, int family,
 }
 
 struct addrinfo *culse_resolve_tcp(const char *host, uint16_t port, int family, uint64_t deadline_ms) {
+#ifdef CULSE_TEST_LOOPBACK
+    /* Deterministic resolver failure without using DNS, even on wildcard networks. */
+    if (host && !strcmp(host, "unresolved.invalid")) { errno = EHOSTUNREACH; return NULL; }
+#endif
     return resolve_tcp(host, port, family, deadline_ms, CULSE_DNS_NORMAL);
 }
 

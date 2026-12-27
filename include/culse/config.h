@@ -5,6 +5,10 @@
 #include "culse/version.h"
 
 #define CULSE_MAX_NODES 256U
+#define CULSE_MAX_TARGETS 32U /* site library; wire and per-node cap stays eight */
+#define CULSE_MAX_TAGS 6U
+#define CULSE_OVERRIDE_COUNT 6U
+#define CULSE_RENEW_LIMIT 5U
 
 typedef enum {
     CULSE_THEME_AUTO  = 0, /* follow the visitor's OS colour scheme */
@@ -19,7 +23,8 @@ typedef enum {
 typedef enum {
     CULSE_BILL_BOTH     = 0, /* rx + tx */
     CULSE_BILL_OUTBOUND = 1, /* tx only */
-    CULSE_BILL_MAX      = 2  /* max(rx, tx) */
+    CULSE_BILL_MAX      = 2, /* max(rx, tx) */
+    CULSE_BILL_INBOUND  = 3  /* rx only */
 } culse_billing_mode_t;
 
 typedef enum {
@@ -39,6 +44,9 @@ typedef struct {
     uint16_t port;
     uint16_t interval_sec;
     bool     enabled;
+    bool     icmp;
+    bool     only;       /* whitelist, otherwise all except the per-node exceptions */
+    uint8_t  carrier;    /* 0 custom, 1 telecom, 2 unicom, 3 mobile */
 } culse_ping_cfg_t;
 
 typedef struct {
@@ -55,12 +63,19 @@ typedef struct {
     uint64_t             traffic_quota_gb;
     uint8_t              reset_day;       /* 1..28 */
     double               price;           /* per bill_cycle, 0 => free / unset */
-    char                 currency[4];     /* USD | CNY | EUR | GBP | JPY */
+    char                 currency[4];     /* USD | CNY | EUR | GBP | JPY | CAD */
     culse_bill_cycle_t   bill_cycle;
     char                 expires_at[16];  /* YYYY-MM-DD */
     bool                 auto_renew;      /* roll expires_at forward by bill_cycle while the node is online */
     char                 public_remark[128];
     char                 private_remark[128];
+    char                 group_name[65];
+    char                 tags[6 * 49];    /* comma separated, max 12 Unicode characters each */
+    bool                 public_labels;
+    char                 interfaces[CULSE_IFACE_LIST_SIZE]; /* empty = auto */
+    uint16_t             exceptions[CULSE_MAX_TARGETS]; /* IDs differing from default assignment */
+    uint8_t              override_mask; /* a set bit with zero value explicitly disables a rule */
+    uint32_t             overrides[CULSE_OVERRIDE_COUNT];
 } culse_node_cfg_t;
 
 typedef struct {
@@ -76,6 +91,14 @@ typedef struct {
     bool     report_monthly;
     uint8_t  report_hour;        /* 0..23 in the configured fixed UTC offset */
     int8_t   report_utc_offset;  /* -12..14 hours */
+    bool     network_enabled;
+    uint8_t  network_count;
+    uint16_t network_ms;       /* 0 = timeouts only */
+    uint8_t  network_mask;     /* one bit per carrier */
+    bool     renewal_custom;   /* false = continue to honor legacy single-day setting */
+    uint8_t  renewal_hour;
+    uint8_t  renewal_count;
+    uint16_t renewal_days[CULSE_RENEW_LIMIT];
 } culse_notify_rules_t;
 
 /* Validate before narrowing, for both API requests and persisted settings. */
@@ -106,13 +129,18 @@ typedef struct {
 
     /* ping_targets table */
     size_t             ping_count;
-    culse_ping_cfg_t   pings[CULSE_MAX_PING_TARGETS];
+    culse_ping_cfg_t   pings[CULSE_MAX_TARGETS];
 
     /* nodes table */
     size_t             node_count;
     culse_node_cfg_t   nodes[CULSE_MAX_NODES];
 } culse_config_t;
 
+extern const char *const culse_override_keys[CULSE_OVERRIDE_COUNT];
+void culse_effective_rules(const culse_notify_rules_t *base, const culse_node_cfg_t *n,
+                           culse_notify_rules_t *out);
+bool culse_ping_assigned(const culse_node_cfg_t *n, const culse_ping_cfg_t *p);
+bool culse_ping_assignment(culse_node_cfg_t *n, const culse_ping_cfg_t *p, bool assigned);
 void culse_config_init_defaults(culse_config_t *cfg);
 /* Zeroes a node and gives it the defaults of a freshly added one (name = id, USD, monthly, renewing). */
 void culse_node_cfg_init(culse_node_cfg_t *node, const char *id);

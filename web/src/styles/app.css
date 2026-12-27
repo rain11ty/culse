@@ -662,13 +662,23 @@ main { flex: 1; min-width: 0; }
 .charts-h { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; }
 .charts-h h2 { margin: 0; }
 .charts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 30px 40px; margin-top: 20px; }
-.chart { min-width: 0; }
+.chart { min-width: 0; position: relative; container-type: inline-size; }
 .chart-h { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; min-height: 20px; margin-bottom: 6px; }
 .chart-h .t { flex: none; font-size: 12.5px; color: var(--ink-2); white-space: nowrap; }
 .chart-h .lg { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 4px 12px; font-size: 11.5px; color: var(--ink-3); }
 .chart-h .lg i { display: inline-block; width: 12px; height: 0; margin-right: 5px; vertical-align: middle; border-top: 1.5px solid; }
 .chart-h .lg i.d { border-top-style: dashed; }
 .chart-ro { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink-2); text-align: right; }
+.chart-values::before { content: " · "; }
+/* Reuse the tick-label band for the values on compact plots. The time stays by the title. */
+@container (max-width: 440px) {
+  .chart-ro { overflow: visible; }
+  .chart-values {
+    position: absolute; z-index: 1; inset-inline: 0; bottom: 0; line-height: 16px;
+    text-align: center; pointer-events: none; background: var(--surface);
+  }
+  .chart-values::before { content: none; }
+}
 .chart-cv { position: relative; height: 168px; cursor: crosshair; touch-action: pan-y; transition: opacity 160ms; }
 /* The range being replaced stays put while the next one loads; it dims only if that takes a moment */
 .chart-cv.stale, .pings.wide.stale { opacity: 0.45; transition-delay: 150ms; }
@@ -933,7 +943,7 @@ main { flex: 1; min-width: 0; }
   /* A failure note may take two lines inside the 32px row instead of being cut off */
   .note { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; max-height: 30px; line-height: 15px; white-space: normal; }
   /* No room for the question beside the row's other buttons: while it is asked, the leading control gives way */
-  .sheet-f:has(.note.held) > :is(.arm-g, .lead) { display: none; }
+  .sheet-f:has(.note.held[role="status"]) > :is(.arm-g, .lead) { display: none; }
 }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { transition: none !important; animation: none !important; }

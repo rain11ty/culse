@@ -13,6 +13,58 @@ static inline uint64_t culse_limit_rate(uint64_t n) {
 
 typedef struct culse_storage culse_storage_t;
 
+/* The public projection is built from these bounded time buckets. Exact events
+ * are a separate, authenticated query, independent of delivery receipts. */
+typedef struct {
+    int64_t start, stop, up, down;
+    uint32_t incidents;
+    bool continued;
+} culse_uptime_bucket_t;
+
+/* Snapshot the triggering rule, independent of later edits. No addresses or credentials. */
+typedef struct {
+    uint32_t threshold; /* %, Mbps or ms, according to kind and detail */
+    uint32_t hold_sec;
+    double observed; /* %, Mbps, ms, or the count of grouped boot changes. */
+    bool threshold_override, hold_override;
+    uint8_t consecutive;
+    bool icmp;
+} culse_event_rule_t;
+
+typedef struct {
+    int64_t id, start, stop;
+    char kind[16], detail[48], reason[32];
+    culse_event_rule_t rule;
+    int status; /* 0 active, 1 recovered, 2 ended without observation, 3 point event */
+} culse_node_event_t;
+
+typedef struct {
+    int64_t checked;
+    char date[11];
+    double usd, gbp, cad, cny, jpy; /* units per EUR */
+} culse_fx_t;
+
+/* Coalesce each open interval, visible immediately in buckets. The next
+ * successful batch commits it atomically with the corresponding samples. */
+bool culse_storage_interval(culse_storage_t *db, const char *node, int64_t start, int64_t stop, bool up);
+bool culse_storage_buckets(culse_storage_t *db, const char *node, culse_uptime_bucket_t *buckets, size_t count);
+bool culse_storage_reboot_count(culse_storage_t *db, const char *node, int64_t start, uint32_t count);
+bool culse_storage_incident_rule(culse_storage_t *db, const char *node, int64_t when, const char *kind,
+                                 const char *detail, const char *reason, int status,
+                                 const culse_event_rule_t *rule);
+static inline bool culse_storage_incident(culse_storage_t *db, const char *node, int64_t when,
+                                          const char *kind, const char *detail, const char *reason, int status) {
+    return culse_storage_incident_rule(db, node, when, kind, detail, reason, status, NULL);
+}
+bool culse_storage_timeline(culse_storage_t *db, const char *node, const char *kind, int64_t since,
+                            int64_t before, culse_node_event_t *events, size_t cap, size_t *count);
+bool culse_storage_monitor_start(culse_storage_t *db);
+bool culse_storage_monitor_prune(culse_storage_t *db, int64_t now);
+bool culse_storage_mark_gap(culse_storage_t *db, const char *node, int64_t hour);
+bool culse_storage_renewal(culse_storage_t *db, const char *node, const char *expiry, unsigned days,
+                           int channel, int *status, bool write);
+bool culse_storage_fx(culse_storage_t *db, culse_fx_t *fx, bool write);
+
 typedef struct {
     char     node_id[32];
     int64_t  ts;
@@ -26,6 +78,7 @@ typedef struct {
     uint64_t rx_bps;
     uint64_t tx_bps;
     uint32_t samples;    /* agent samples the means above cover; 0 counts as 1 */
+    uint32_t net_missing; /* exclude unavailable interfaces from rates and hourly coverage */
     uint64_t rx_delta, tx_delta; /* actual interface increments, not averaged rates */
     bool     traffic_only; /* reserve row when minute history is full */
 } culse_metric_row_t;
@@ -45,6 +98,7 @@ typedef struct {
     uint8_t  zram_avg, swap_avg;
     uint64_t rx_avg, rx_max;
     uint64_t tx_avg, tx_max;
+    bool net_missing;
 } culse_hist_point_t;
 
 typedef struct {
@@ -55,6 +109,14 @@ typedef struct {
     uint32_t rtt_max_us;
     uint16_t loss_permille;
 } culse_ping_point_t;
+
+typedef struct {
+    uint64_t sent, answered;
+    double sum_us;
+} culse_latency_t;
+
+bool culse_storage_latency(culse_storage_t *db, const char *node, uint16_t id, int64_t start,
+                           int64_t end, int64_t step, culse_latency_t *buckets, size_t count);
 
 typedef struct {
     char     node_id[32];
@@ -71,7 +133,7 @@ typedef struct {
 } culse_traffic_ledger_t;
 
 /* The schema this build writes, kept in the file as PRAGMA user_version */
-#define CULSE_STORAGE_SCHEMA_VERSION 7
+#define CULSE_STORAGE_SCHEMA_VERSION 8
 
 /* Notification history holds only structured, non-secret metadata. */
 #define CULSE_EVENT_LIMIT 500U
@@ -105,6 +167,7 @@ bool culse_storage_outage_set(culse_storage_t *db, const char *node, int channel
 typedef struct {
     uint64_t rx, tx;
     uint32_t hours;
+    bool partial; /* At least one known break in network accounting in [start, end). */
 } culse_period_bytes_t;
 
 /* UTC hour boundaries, start inclusive and end exclusive. */
@@ -147,6 +210,7 @@ culse_err_t culse_storage_reschedule_node(culse_storage_t *db, const culse_node_
                                           uint8_t old_day, int64_t now_utc, culse_traffic_ledger_t *ledger);
 /* Calls fn for every node that has a token hash, in creation order. */
 typedef void (*culse_node_token_fn)(const char *node_id, const uint8_t *token_hash, void *ud);
+culse_err_t culse_storage_nodes_save(culse_storage_t *db, const culse_node_cfg_t *nodes, size_t count);
 culse_err_t culse_storage_node_tokens_each(culse_storage_t *db, culse_node_token_fn fn, void *ud);
 /* Removes the node, its token hash, its traffic ledger and all of its metric and TCPing history. */
 culse_err_t culse_storage_node_delete(culse_storage_t *db, const char *node_id);
@@ -213,7 +277,7 @@ culse_err_t culse_storage_query_ping(culse_storage_t *db, const char *node_id,
 
 /* Load up to `limit` most-recent 1-minute ping_1m rows for (node_id, target_id), oldest -> newest */
 typedef void (*culse_ping_hist_fn)(const char *node_id, uint16_t target_id,
-                                   int64_t ts_min, uint32_t rtt_us, uint8_t ok, void *ud);
+                                   int64_t ts_min, uint32_t rtt_us, uint8_t ok, bool lost, void *ud);
 culse_err_t culse_storage_load_recent_pings(culse_storage_t *db, const char *node_id,
                                             uint16_t target_id, size_t limit,
                                             culse_ping_hist_fn fn, void *ud);

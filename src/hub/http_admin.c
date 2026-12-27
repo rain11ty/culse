@@ -24,11 +24,6 @@ typedef struct {
     char          webhook_url[256];
 } settings_snapshot_t;
 
-typedef struct {
-    size_t           ping_count;
-    culse_ping_cfg_t pings[CULSE_MAX_PING_TARGETS];
-} pings_snapshot_t;
-
 /* Streams a finished backup file (taking over bfd) as the answer to c */
 static void send_backup_file(culse_hub_t *hub, hub_conn_t *c, int bfd) {
     struct stat sb;
@@ -152,6 +147,10 @@ void hub_admin_node_save(culse_hub_t *hub, hub_conn_t *c, const hub_http_ctx_t *
         return;
     }
     yyjson_val *root = yyjson_doc_get_root(doc);
+    if (!hub_revision_matches(hub, c, root, hub->nodes_revision)) {
+        yyjson_doc_free(doc);
+        return;
+    }
     const char *id = yyjson_get_str(yyjson_obj_get(root, "id"));
     const char *name = yyjson_get_str(yyjson_obj_get(root, "name"));
     /*
@@ -238,6 +237,28 @@ void hub_admin_node_save(culse_hub_t *hub, hub_conn_t *c, const hub_http_ctx_t *
     if (pubr) culse_strlcpy_clean(nd.public_remark, sizeof(nd.public_remark), pubr);
     const char *privr = yyjson_get_str(yyjson_obj_get(root, "private_remark"));
     if (privr) culse_strlcpy_clean(nd.private_remark, sizeof(nd.private_remark), privr);
+    if (!hub_node_policy(&hub->cfg, &nd, root)) {
+        yyjson_doc_free(doc);
+        hub_send_json(hub, c, 400, "Bad Request", NULL, "{\"error\":\"invalid_policy\"}");
+        return;
+    }
+    if (cur && !hub_icmp_compatible(hub, &hub->cfg, &nd)) {
+        yyjson_doc_free(doc);
+        hub_send_json(hub, c, 400, "Bad Request", NULL, "{\"error\":\"icmp_blocked\"}");
+        return;
+    }
+    if (*nd.interfaces && (!cur || strcmp(cur->interfaces, nd.interfaces))) {
+        const culse_node_live_t *lv = cur ? culse_hub_find_live(hub, cur->id, false) : NULL;
+        if (!lv || !lv->net_v1 || !lv->metrics.net_v1 || !culse_node_is_online(lv) ||
+            !lv->last_metric_ms || culse_now_mono_ms()-lv->last_metric_ms >= 10000 ||
+            !culse_iface_selection_allowed(lv->metrics.available, nd.interfaces)) {
+            yyjson_doc_free(doc);
+            hub_send_json(hub, c, 400, "Bad Request", NULL, "{\"error\":\"invalid_interfaces\"}");
+            return;
+        }
+    }
+    bool changed = cur && (strcmp(cur->interfaces, nd.interfaces) ||
+                            memcmp(cur->exceptions, nd.exceptions, sizeof(nd.exceptions)));
     yyjson_doc_free(doc);
 
     /*
@@ -265,6 +286,11 @@ void hub_admin_node_save(culse_hub_t *hub, hub_conn_t *c, const hub_http_ctx_t *
         culse_wipe(token_hash, sizeof(token_hash));
     }
     *cur = nd;
+    ++hub->nodes_revision;
+    if (changed) {
+        hub_forget_unknown_ping_samples(hub);
+        hub_push_ping_config_node(hub, nd.id);
+    }
 
     /* Both id and generated token have restricted alphabets. No fallible JSON allocation
      * between committing the token hash and returning the one-time credential. */
@@ -272,7 +298,8 @@ void hub_admin_node_save(culse_hub_t *hub, hub_conn_t *c, const hub_http_ctx_t *
     if (is_new) {
         (void)snprintf(out, sizeof(out), "{\"ok\":true,\"id\":\"%s\",\"token\":\"%s\"}", cur->id, token_plain);
     } else {
-        (void)snprintf(out, sizeof(out), "{\"ok\":true,\"id\":\"%s\"}", cur->id);
+        (void)snprintf(out, sizeof(out), "{\"ok\":true,\"id\":\"%s\",\"revision\":%llu}",
+                       cur->id, (unsigned long long)hub->nodes_revision);
     }
     culse_wipe(token_plain, sizeof(token_plain));
     hub_send_json(hub, c, 200, "OK", NULL, out);
@@ -394,6 +421,7 @@ void hub_admin_node_delete(culse_hub_t *hub, hub_conn_t *c, const hub_http_ctx_t
                         (hub->cfg.node_count - i - 1U) * sizeof(hub->cfg.nodes[0]));
             }
             hub->cfg.node_count--;
+            ++hub->nodes_revision;
             (void)culse_auth_revoke_node_token(&hub->auth, id);
             for (size_t k = 0; k < CULSE_MAX_CONNS; k++) {
                 if (hub->conns[k].state == CONN_ST_WS_AGENT && strcmp(hub->conns[k].node_id, id) == 0) {
@@ -419,9 +447,10 @@ static bool read_notify_rules(yyjson_val *root, culse_notify_rules_t *rules) {
     static const char *const numbers[] = {
         "cpu_warn_pct", "ram_warn_pct", "disk_warn_pct",
         "rx_warn_mbps", "tx_warn_mbps", "daily_warn_gib",
-        "resource_hold_sec", "report_hour", "report_utc_offset"
+        "resource_hold_sec", "report_hour", "report_utc_offset",
+        "network_count", "network_ms", "network_mask", "renewal_hour"
     };
-    static const char *const flags[] = { "report_daily", "report_weekly", "report_monthly" };
+    static const char *const flags[] = { "report_daily", "report_weekly", "report_monthly", "network_enabled" };
     for (size_t i = 0; i < sizeof(numbers) / sizeof(numbers[0]); i++) {
         yyjson_val *v = yyjson_obj_get(root, numbers[i]);
         if (v == NULL) continue;
@@ -433,6 +462,29 @@ static bool read_notify_rules(yyjson_val *root, culse_notify_rules_t *rules) {
         yyjson_val *v = yyjson_obj_get(root, flags[i]);
         if (v == NULL) continue;
         if (!yyjson_is_bool(v) || !culse_notify_rule_set(rules, flags[i], yyjson_get_bool(v))) return false;
+    }
+    yyjson_val *dates = yyjson_obj_get(root, "renewal_days");
+    if (dates) {
+        if (!yyjson_is_arr(dates) || yyjson_arr_size(dates) > CULSE_RENEW_LIMIT) return false;
+        rules->renewal_custom = true;
+        rules->renewal_count = 0;
+        memset(rules->renewal_days, 0, sizeof(rules->renewal_days));
+        size_t i, max;
+        yyjson_val *day;
+        bool custom_day = false;
+        yyjson_arr_foreach(dates, i, max, day) {
+            if (!yyjson_is_uint(day) || yyjson_get_uint(day) > 365) return false;
+            uint64_t value = yyjson_get_uint(day);
+            if (value != 7 && value != 3 && value != 1 && value != 0) {
+                if (custom_day) return false;
+                custom_day = true;
+            }
+            for (size_t j = 0; j < i; ++j)
+                if (rules->renewal_days[j] == value) return false;
+            rules->renewal_days[rules->renewal_count++] = (uint16_t)value;
+        }
+    } else if (ew) {
+        rules->renewal_custom = false; /* a legacy client updating the single reminder */
     }
     return true;
 }
@@ -460,6 +512,10 @@ void hub_admin_settings(culse_hub_t *hub, hub_conn_t *c, const hub_http_ctx_t *x
         return;
     }
     yyjson_val *root = yyjson_doc_get_root(doc);
+    if (!hub_revision_matches(hub, c, root, hub->settings_revision)) {
+        yyjson_doc_free(doc);
+        return;
+    }
     /* Checked before anything is applied, so a rejected request changes nothing */
     culse_notify_rules_t rules = hub->cfg.rules;
     if (!yyjson_is_obj(root) || !read_notify_rules(root, &rules)) {
@@ -591,6 +647,9 @@ void hub_admin_settings(culse_hub_t *hub, hub_conn_t *c, const hub_http_ctx_t *x
         if (!hub_store_settings(hub)) CULSE_LOGE("hub", "failed to restore settings after file error");
         goto prepare_failed;
     }
+    if (prev.rules.network_enabled != rules.network_enabled ||
+        prev.rules.network_count != rules.network_count || prev.rules.network_ms != rules.network_ms ||
+        prev.rules.network_mask != rules.network_mask) hub_refresh_quality(hub, true);
     if (next) {
         hub->auth = *next;
         culse_wipe(next, sizeof(*next));
@@ -598,7 +657,10 @@ void hub_admin_settings(culse_hub_t *hub, hub_conn_t *c, const hub_http_ctx_t *x
     }
     culse_wipe(&ac, sizeof(ac));
     yyjson_doc_free(doc);
-    hub_send_json(hub, c, 200, "OK", NULL, "{\"ok\":true}");
+    char result[96];
+    (void)snprintf(result, sizeof(result), "{\"ok\":true,\"revision\":%llu}",
+                   (unsigned long long)++hub->settings_revision);
+    hub_send_json(hub, c, 200, "OK", NULL, result);
     return;
 
 prepare_failed:
@@ -647,103 +709,6 @@ void hub_admin_geoip_download(culse_hub_t *hub, hub_conn_t *c, const hub_http_ct
     memset(&hub->mmdb_last_st, 0, sizeof(hub->mmdb_last_st));
     CULSE_LOGI("hub", "mmdb download started -> %s", dest);
     hub_send_json(hub, c, 202, "Accepted", NULL, "{\"ok\":true}");
-}
-
-/* POST /api/admin/pings: the TCPing targets, replaced as a whole */
-void hub_admin_pings(culse_hub_t *hub, hub_conn_t *c, const hub_http_ctx_t *x) {
-    const char *body = x->body;
-    size_t body_len = x->body_len;
-    yyjson_doc *doc = hub_read_json(body, body_len);
-    if (doc == NULL) {
-        hub_send_json(hub, c, 400, "Bad Request", NULL, "{\"error\":\"bad_json\"}");
-        return;
-    }
-    yyjson_val *arr = yyjson_obj_get(yyjson_doc_get_root(doc), "targets");
-    if (!yyjson_is_arr(arr)) {
-        yyjson_doc_free(doc);
-        hub_send_json(hub, c, 400, "Bad Request", NULL, "{\"error\":\"missing_targets\"}");
-        return;
-    }
-    /* Validate the full list before replacing even one target. Disabled entries can
-     * describe dormant placeholders, but must pass the destination check on enable. */
-    if (yyjson_arr_size(arr) > CULSE_MAX_PING_TARGETS) goto invalid_ping;
-    size_t check_i, check_max;
-    yyjson_val *entry;
-    yyjson_arr_foreach(arr, check_i, check_max, entry) {
-        yyjson_val *id = yyjson_obj_get(entry, "id");
-        yyjson_val *iv = yyjson_obj_get(entry, "interval_sec");
-        yyjson_val *en = yyjson_obj_get(entry, "enabled");
-        const char *host = yyjson_get_str(yyjson_obj_get(entry, "host"));
-        uint64_t port = yyjson_get_uint(yyjson_obj_get(entry, "port"));
-        if (!host || !host[0] || strlen(host) >= sizeof(hub->cfg.pings[0].host) ||
-            !port || port > 65535U || (en && !yyjson_is_bool(en)) ||
-            ((!en || yyjson_get_bool(en)) && !culse_ping_host(host)) ||
-            (id && (!yyjson_is_uint(id) || yyjson_get_uint(id) > 65535U)) ||
-            (iv && (!yyjson_is_uint(iv) || yyjson_get_uint(iv) < 5U || yyjson_get_uint(iv) > 3600U)))
-            goto invalid_ping;
-    }
-    pings_snapshot_t prev;
-    prev.ping_count = hub->cfg.ping_count;
-    memcpy(prev.pings, hub->cfg.pings, sizeof(prev.pings));
-
-    hub->cfg.ping_count = 0U;
-    size_t idx, max;
-    yyjson_val *item;
-    yyjson_arr_foreach(arr, idx, max, item) {
-        const char *host = yyjson_get_str(yyjson_obj_get(item, "host"));
-        uint64_t port = yyjson_get_uint(yyjson_obj_get(item, "port"));
-        /* The id keys the stored history and the table row; a repeated one is dropped */
-        uint64_t tid = yyjson_get_uint(yyjson_obj_get(item, "id"));
-        bool repeat = false;
-        for (size_t k = 0; tid != 0ULL && k < hub->cfg.ping_count; k++) {
-            if (hub->cfg.pings[k].id == (uint16_t)tid) repeat = true;
-        }
-        if (repeat) continue;
-        culse_ping_cfg_t *p = &hub->cfg.pings[hub->cfg.ping_count++];
-        memset(p, 0, sizeof(*p));
-        p->id = (uint16_t)tid;
-        const char *nm = yyjson_get_str(yyjson_obj_get(item, "name"));
-        culse_strlcpy_clean(p->name, sizeof(p->name), (nm && nm[0]) ? nm : host);
-        culse_strlcpy_clean(p->host, sizeof(p->host), host);
-        p->port = (uint16_t)port;
-        uint64_t iv = yyjson_get_uint(yyjson_obj_get(item, "interval_sec"));
-        p->interval_sec = (uint16_t)(iv ? iv : 30U);
-        yyjson_val *en = yyjson_obj_get(item, "enabled");
-        p->enabled = yyjson_is_bool(en) ? yyjson_get_bool(en) : true;
-    }
-    yyjson_doc_free(doc);
-    /*
-     * Targets sent without an id get the lowest one that neither this list nor the one it
-     * replaces uses: a new target never takes over the id, and with it the history, of a
-     * target removed in the same save.
-     */
-    for (size_t i = 0; i < hub->cfg.ping_count; i++) {
-        if (hub->cfg.pings[i].id != 0U) continue;
-        for (uint16_t cand = 1U; cand != 0U; cand++) {
-            bool taken = false;
-            for (size_t k = 0; k < hub->cfg.ping_count; k++) {
-                if (hub->cfg.pings[k].id == cand) { taken = true; break; }
-            }
-            for (size_t k = 0; !taken && k < prev.ping_count; k++) {
-                if (prev.pings[k].id == cand) taken = true;
-            }
-            if (!taken) { hub->cfg.pings[i].id = cand; break; }
-        }
-    }
-    if (!hub_store_pings(hub)) {
-        hub->cfg.ping_count = prev.ping_count;
-        memcpy(hub->cfg.pings, prev.pings, sizeof(prev.pings));
-        hub_send_json(hub, c, 500, "Internal Server Error", NULL, "{\"error\":\"save_failed\"}");
-        return;
-    }
-    hub_forget_unknown_ping_samples(hub);
-    hub_push_ping_config_all(hub);
-    hub_send_json(hub, c, 200, "OK", NULL, "{\"ok\":true}");
-    return;
-
-invalid_ping:
-    yyjson_doc_free(doc);
-    hub_send_json(hub, c, 400, "Bad Request", NULL, "{\"error\":\"invalid_ping\"}");
 }
 
 /*

@@ -63,4 +63,13 @@ void culse_strlcpy_clean(char *dst, size_t cap, const char *src);
 char *culse_trim_inplace(char *s);
 uint8_t culse_pct_u64(uint64_t used, uint64_t total);
 
+#define CULSE_IFACE_MAX 8U
+#define CULSE_IFACE_LEN 16U
+#define CULSE_IFACE_LIST_SIZE (CULSE_IFACE_MAX * CULSE_IFACE_LEN)
+bool culse_iface_valid(const char *name);
+bool culse_iface_contains(const char *list, const char *name);
+bool culse_iface_list_valid(const char *list);
+/* A !-marked virtual/upper device may be counted alone, never combined with a lower device. */
+bool culse_iface_selection_allowed(const char *available, const char *selected);
+
 #endif /* CULSE_COMMON_H */

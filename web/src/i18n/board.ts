@@ -2,7 +2,7 @@ import { defineMessages } from "./index";
 
 /** The public board: summary strip, region atlas, node cards and the node list. */
 export const board = defineMessages({
-  sort: { rank: "默认排序", cpu: "按 CPU", ram: "按 RAM", traffic: "按流量", uptime: "按运行时间", quota: "按流量使用率", expiry: "按到期时间" },
+  sort: { rank: "默认排序", cpu: "按 CPU", ram: "按 RAM", traffic: "按流量", uptime: "按连续在线", quota: "按流量使用率", expiry: "按到期时间" },
   filterLabel: "按状态筛选",
   filter: { all: "全部", offline: "离线", warning: "流量预警", expiring: "临近到期" },
   sortLabel: "排序",
@@ -27,12 +27,12 @@ export const board = defineMessages({
   colNode: "节点",
   colUp: "上行",
   colDown: "下行",
-  colUptime: "运行",
+  colUptime: "连续在线",
   search: "搜索",
   searchLabel: "搜索节点",
   none: "没有符合条件的节点"
 }, {
-  sort: { rank: "Default order", cpu: "By CPU", ram: "By RAM", traffic: "By traffic", uptime: "By uptime", quota: "By quota used", expiry: "By expiry" },
+  sort: { rank: "Default order", cpu: "By CPU", ram: "By RAM", traffic: "By traffic", uptime: "By online streak", quota: "By quota used", expiry: "By expiry" },
   filterLabel: "Filter by status",
   filter: { all: "All", offline: "Offline", warning: "Traffic alert", expiring: "Due soon" },
   sortLabel: "Sort",
@@ -57,7 +57,7 @@ export const board = defineMessages({
   colNode: "Node",
   colUp: "Up",
   colDown: "Down",
-  colUptime: "Uptime",
+  colUptime: "Online streak",
   search: "Search",
   searchLabel: "Search nodes",
   none: "No matching nodes"

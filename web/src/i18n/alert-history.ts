@@ -13,10 +13,11 @@ export const alertHistory = defineMessages({
   kind: {
     node_offline: "节点离线", node_recovered: "恢复上线", node_expiry: "临近到期",
     traffic_threshold: "周期流量预警", traffic_daily_limit: "当日流量超限",
+    network_high: "网络质量异常", network_recovered: "网络质量恢复",
     resource_high: "资源超限", resource_recovered: "资源恢复", test: "测试通知",
     traffic_daily: "流量日报", traffic_weekly: "流量周报", traffic_monthly: "流量月报"
   },
-  metric: { CPU: "CPU", RAM: "内存", Disk: "磁盘", Download: "下载", Upload: "上传" },
+  metric: { CPU: "CPU", RAM: "内存", Disk: "磁盘", Download: "下载", Upload: "上传", telecom: "电信", unicom: "联通", mobile: "移动" },
   duration: (s: number) => s < 60 ? `${s} 秒` : `${Math.floor(s / 60)} 分 ${s % 60} 秒`
 }, {
   title: "Alert history",
@@ -31,9 +32,10 @@ export const alertHistory = defineMessages({
   kind: {
     node_offline: "Node offline", node_recovered: "Back online", node_expiry: "Expiring soon",
     traffic_threshold: "Cycle usage alert", traffic_daily_limit: "Daily limit exceeded",
+    network_high: "Network degraded", network_recovered: "Network recovered",
     resource_high: "High usage", resource_recovered: "Usage recovered", test: "Test message",
     traffic_daily: "Daily traffic", traffic_weekly: "Weekly traffic", traffic_monthly: "Monthly traffic"
   },
-  metric: { CPU: "CPU", RAM: "RAM", Disk: "Disk", Download: "Download", Upload: "Upload" },
+  metric: { CPU: "CPU", RAM: "RAM", Disk: "Disk", Download: "Download", Upload: "Upload", telecom: "Telecom", unicom: "Unicom", mobile: "Mobile" },
   duration: (s) => s < 60 ? `${s}s` : `${Math.floor(s / 60)}m ${s % 60}s`
 });

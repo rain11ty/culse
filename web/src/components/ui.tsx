@@ -134,6 +134,7 @@ export function popoverPos(el: HTMLElement | null, needW: number, needH: number)
 /* --------------------------------------------------------------- segmented */
 
 interface SegOption<T extends string> {
+  disabled?: boolean;
   value: T;
   label?: ComponentChildren;
   icon?: IconName;
@@ -155,25 +156,29 @@ export function Seg<T extends string>({ value, options, onChange, label }: {
     if (!d || options.length === 0) return;
     e.preventDefault();
     const i = options.findIndex((o) => o.value === value);
-    const next = options[(i + d + options.length) % options.length];
-    onChange(next.value);
+    let index = i < 0 && d < 0 ? 0 : i;
+    for (let tried = 0; tried < options.length; ++tried) {
+      index = (index + d + options.length) % options.length;
+      if (!options[index].disabled) { onChange(options[index].value); break; }
+    }
     requestAnimationFrame(() => box.current?.querySelector<HTMLElement>('[aria-checked="true"]')?.focus());
   };
   return (
     <div ref={box} class={`seg${live ? " live" : ""}`} role="radiogroup" aria-label={label} onKeyDown={step}>
       <i class="seg-th" aria-hidden="true" />
-      {options.map((o) => {
+      {options.map((o, i) => {
         const on = o.value === value;
         return (
           <button
             key={o.value}
             type="button"
             role="radio"
+            disabled={o.disabled}
             aria-checked={on}
             aria-label={o.tip}
             data-tip={o.tip}
             data-tip-align={o.tipAlign}
-            tabIndex={on ? 0 : -1}
+            tabIndex={on || (!i && !options.some(x => x.value === value)) ? 0 : -1}
             class={o.icon && o.label === undefined ? "sq" : undefined}
             onClick={() => { if (!on) onChange(o.value); }}
           >
@@ -303,6 +308,11 @@ export function Select<T extends string>({ value, options, onChange, label, trig
  * A password field with a reveal toggle of our own inside it, like the calendar button of a date field.
  * The field keeps its height; the toggle is a pressed-state icon button named in the page language.
  */
+/** Native multi-select semantics and keyboard handling with a shared appearance. */
+export function Checkbox(props: Omit<InputHTMLAttributes<HTMLInputElement>, "type" | "role">) {
+  return <input type="checkbox" {...props} />;
+}
+
 export function PasswordInput(props: Omit<InputHTMLAttributes<HTMLInputElement>, "type" | "role" | "list">) {
   const [shown, setShown] = useState(false);
   const t = common().reveal;

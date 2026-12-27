@@ -1,6 +1,21 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { bytesParts, daysLeft, fmtMemPair, fmtOffline, pingGrade, rateUnit, spanGrade } from "../../src/format.ts";
+import { bytesParts, daysLeft, fmtLoss, fmtMemPair, fmtMoney, fmtOffline, monthlyPrice, pingGrade, rateDigits, rateUnit, spanGrade } from "../../src/format.ts";
+
+test("Canadian dollars keep their own symbol and cents, including monthly equivalents", () => {
+  assert.equal(fmtMoney(45, "CAD"), "CA$45");
+  assert.equal(fmtMoney(9.5, "CAD"), "CA$9.50");
+  assert.equal(fmtMoney(monthlyPrice(45, "year"), "CAD"), "CA$3.75");
+  assert.equal(fmtMoney(45, "USD"), "$45");
+  assert.equal(fmtMoney(45), "$45");
+});
+
+test("loss distinguishes clean, partial and complete timeouts after rounding", () => {
+  assert.equal(fmtLoss(0), "0%");
+  assert.equal(fmtLoss(0.001), "<0.1%");
+  assert.equal(fmtLoss(99.8), ">99%");
+  assert.equal(fmtLoss(100), "100%");
+});
 
 test("pingGrade: good below 120 ms, fair below 220 ms, slow beyond, x for a timeout", () => {
   assert.equal(pingGrade(0), "g");
@@ -35,8 +50,8 @@ test("rateUnit: picks the unit, then holds it between 0.85 and 1200 of that unit
   assert.equal(rateUnit(5000 * 1024 ** 3, 3), 3, "GiB/s is the last unit");
 });
 
-test("daysLeft: whole days to the end of the expiry date in local time", () => {
-  const noon = new Date(2026, 11, 12, 12, 0, 0).getTime();
+test("daysLeft: whole days to the end of the expiry date in Beijing time", () => {
+  const noon = Date.UTC(2026, 11, 12, 4);
   assert.equal(daysLeft("2026-12-12", noon), 0);
   assert.equal(daysLeft("2026-12-13", noon), 1);
   assert.equal(daysLeft("2027-01-11", noon), 30);
@@ -44,8 +59,17 @@ test("daysLeft: whole days to the end of the expiry date in local time", () => {
   assert.equal(daysLeft("", noon), null);
   assert.equal(daysLeft(undefined, noon), null);
   assert.equal(daysLeft("12/12/2026", noon), null);
-  const lastSecond = new Date(2026, 11, 12, 23, 59, 58).getTime();
+  const lastSecond = Date.UTC(2026, 11, 12, 15, 59, 59);
   assert.equal(daysLeft("2026-12-12", lastSecond), 0);
+  assert.equal(daysLeft("2026-12-12", lastSecond + 1000), -1);
+  assert.equal(daysLeft("2027-01-01", Date.UTC(2026, 11, 31, 16)), 0);
+});
+
+test("live values stay within four digits when rounding across a decimal boundary", () => {
+  for (const [v,expected] of [[9.999,"10.0"],[99.999,"100"],[1023.9,"1024"]]) {
+    assert.equal(rateDigits(v * 1024,1),expected);
+    assert.equal(bytesParts(v * 1024)[0],expected);
+  }
 });
 
 test("bytesParts: three significant figures in binary units", () => {

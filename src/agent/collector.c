@@ -565,12 +565,22 @@ static bool iface_is_upper(const char *root, const char *name) {
     return upper;
 }
 
-culse_err_t culse_net_totals_from(const char *proc_net_dev, const char *sys_class_net,
-                                  uint64_t *rx_total, uint64_t *tx_total, uint64_t *iface_hash) {
-    if (proc_net_dev == NULL || sys_class_net == NULL || rx_total == NULL || tx_total == NULL ||
-        iface_hash == NULL) {
+static void append_iface(char *list, size_t cap, const char *name, bool upper) {
+    size_t n = strlen(list);
+    size_t need = strlen(name) + (n ? 1U : 0U) + (upper ? 1U : 0U);
+    if (n + need >= cap) return;
+    if (n) list[n++] = ',';
+    if (upper) list[n++] = '!';
+    memcpy(list+n, name, strlen(name)+1);
+}
+
+culse_err_t culse_net_selected_from(const char *proc_net_dev, const char *sys_class_net,
+                                    const char *selected, culse_msg_metrics_t *out) {
+    if (!proc_net_dev || !sys_class_net || !out || !culse_iface_list_valid(selected))
         return CULSE_ERR_INVAL;
-    }
+    out->available[0] = out->effective[0] = 0;
+    uint64_t *rx_total = &out->net_rx_total, *tx_total = &out->net_tx_total;
+    uint64_t *iface_hash = &out->iface_hash;
     *rx_total = 0;
     *tx_total = 0;
     *iface_hash = 0;
@@ -591,8 +601,19 @@ culse_err_t culse_net_totals_from(const char *proc_net_dev, const char *sys_clas
             *colon = '\0';
             char *name = line;
             while (*name != '\0' && isspace((unsigned char)*name)) name++;
-            if (*name == '\0' || is_virtual_iface(name)) continue;
-            if (strchr(name, '/') != NULL || iface_is_upper(sys_class_net, name)) continue;
+            if (!*name || strchr(name, '/') || !strcmp(name, "lo")) continue;
+            bool manual = *selected != 0;
+            bool picked = manual && culse_iface_contains(selected, name);
+            bool virtual_device = is_virtual_iface(name);
+            bool upper = (!virtual_device || picked) && iface_is_upper(sys_class_net, name);
+            if (culse_iface_valid(name))
+                append_iface(out->available, sizeof(out->available), name, upper || virtual_device);
+            if (manual ? !picked : (virtual_device || upper)) continue;
+            /* Recheck locally. Topology can change after the operator reviewed the inventory. */
+            if (manual && (virtual_device || upper) && strchr(selected, ',')) {
+                status = CULSE_ERR_INVAL;
+                continue;
+            }
 
             unsigned long long rx_b = 0, tx_b = 0, dummy = 0;
             if (sscanf(colon + 1, " %llu %llu %llu %llu %llu %llu %llu %llu %llu",
@@ -620,28 +641,62 @@ culse_err_t culse_net_totals_from(const char *proc_net_dev, const char *sys_clas
     }
     if (ifcnt > 1U) qsort(names, ifcnt, sizeof(names[0]), compare_names);
     uint64_t h = 14695981039346656037ULL;
-    for (size_t i = 0; i < ifcnt; i++) h = fnv1a_64(h, names[i]);
+    if (*selected) h = fnv1a_64(h, "manual:");
+    for (size_t i = 0; i < ifcnt; ++i) {
+        h = fnv1a_64(h, names[i]);
+        if (culse_iface_valid(names[i])) append_iface(out->effective, sizeof(out->effective), names[i], false);
+    }
+    if (*selected) {
+        size_t required = 1;
+        for (const char *s = selected; *s; ++s) if (*s == ',') ++required;
+        if (ifcnt != required) status = CULSE_ERR_IO;
+    }
     if (names != local) free(names);
     if (status != CULSE_OK) return status;
     *iface_hash = h;
     return CULSE_OK;
 }
 
-static void collect_network(culse_collector_t *c,
-                            uint64_t *rx_bps, uint64_t *tx_bps,
-                            uint64_t *rx_total, uint64_t *tx_total,
-                            uint64_t *iface_hash_out) {
-    *rx_bps = 0;
-    *tx_bps = 0;
-    if (culse_net_totals_from("/proc/net/dev", "/sys/class/net", rx_total, tx_total, iface_hash_out) != CULSE_OK) {
+culse_err_t culse_net_totals_from(const char *proc_net_dev, const char *sys_class_net,
+                                  uint64_t *rx_total, uint64_t *tx_total, uint64_t *iface_hash) {
+    if (!rx_total || !tx_total || !iface_hash) return CULSE_ERR_INVAL;
+    culse_msg_metrics_t m = {0};
+    culse_err_t e = culse_net_selected_from(proc_net_dev, sys_class_net, "", &m);
+    *rx_total = m.net_rx_total;
+    *tx_total = m.net_tx_total;
+    *iface_hash = m.iface_hash;
+    return e;
+}
+
+static void collect_network(culse_collector_t *c, culse_msg_metrics_t *out) {
+    uint64_t *rx_total = &out->net_rx_total, *tx_total = &out->net_tx_total;
+    uint64_t *rx_bps = &out->net_rx_bps, *tx_bps = &out->net_tx_bps;
+    *rx_bps = *tx_bps = 0;
+    out->net_v1 = c && c->net_v1;
+    if (out->net_v1) culse_strlcpy(out->selected, sizeof(out->selected), c->interfaces);
+    culse_err_t status = culse_net_selected_from("/proc/net/dev", "/sys/class/net", out->selected, out);
+    uint64_t now_ms = culse_now_mono_ms();
+    if (out->net_v1) {
+        /* Inventory is stable on most machines. Do not upload it every two seconds. */
+        if (c->inventory_ms && now_ms-c->inventory_ms < 60000 &&
+            !strcmp(c->available, out->available) && !strcmp(c->effective, out->effective)) {
+            out->available[0] = out->effective[0] = 0;
+        } else {
+            culse_strlcpy(c->available, sizeof(c->available), out->available);
+            culse_strlcpy(c->effective, sizeof(c->effective), out->effective);
+            c->inventory_ms = now_ms;
+            if (!out->available[0]) culse_strlcpy(out->available, sizeof(out->available), "-");
+        }
+    }
+    if (status != CULSE_OK) {
+        out->net_invalid = true;
         *rx_total = c ? c->prev_net_rx : 0;
         *tx_total = c ? c->prev_net_tx : 0;
-        *iface_hash_out = c ? c->prev_iface_hash : 0;
+        out->iface_hash = c ? c->prev_iface_hash : 0;
+        if (c) c->has_net_prev = false;
         return;
     }
-    uint64_t h = *iface_hash_out;
-
-    uint64_t now_ms = culse_now_mono_ms();
+    uint64_t h = out->iface_hash;
     if (c != NULL && c->has_net_prev && c->prev_iface_hash == h && now_ms > c->prev_net_ms) {
         uint64_t dt_ms = now_ms - c->prev_net_ms;
         if (*rx_total >= c->prev_net_rx) {
@@ -986,8 +1041,7 @@ culse_err_t culse_collect_metrics(culse_collector_t *c, culse_msg_metrics_t *out
             c->cached_disk_total = out->disk_total_bytes;
         }
     }
-    collect_network(c, &out->net_rx_bps, &out->net_tx_bps,
-                    &out->net_rx_total, &out->net_tx_total, &out->iface_hash);
+    collect_network(c, out);
     collect_conns(c, &out->tcp_conns, &out->udp_conns);
     return CULSE_OK;
 }

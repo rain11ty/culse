@@ -1,5 +1,10 @@
 import { render } from "preact";
 import "./styles/app.css";
+import "./styles/overview.css";
+import "./styles/management.css";
+import "./styles/rules.css";
+import "./styles/layout.css";
+import "./styles/history.css";
 import { bootTheme } from "./theme";
 import { bootLang } from "./i18n";
 import { App } from "./App";

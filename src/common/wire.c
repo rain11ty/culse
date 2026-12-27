@@ -5,6 +5,56 @@
 #define METRICS_PID_COUNT 0x0001U /* procs counts PIDs, legacy frames counted threads */
 #define METRICS_DISK_IO   0x0002U /* two extra big-endian u64 byte rates */
 
+#define NETWORK_V1 0x0010U
+
+bool culse_iface_valid(const char *name) {
+    if (!name || !*name || strlen(name) >= CULSE_IFACE_LEN || name[0] == '.' || !strcmp(name,"lo")) return false;
+    return strspn(name, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-") == strlen(name);
+}
+
+bool culse_iface_contains(const char *list, const char *name) {
+    size_t n = strlen(name);
+    while (*list) {
+        size_t len = strcspn(list, ",");
+        if (len == n && !memcmp(name, list, n)) return true;
+        list += len;
+        if (*list) ++list;
+    }
+    return false;
+}
+
+bool culse_iface_list_valid(const char *list) {
+    if (!list || strnlen(list, CULSE_IFACE_LIST_SIZE) >= CULSE_IFACE_LIST_SIZE) return false;
+    size_t count = 0;
+    while (*list) {
+        char name[CULSE_IFACE_LEN];
+        size_t n = strcspn(list, ",");
+        if (++count > CULSE_IFACE_MAX || !n || n >= sizeof(name)) return false;
+        memcpy(name, list, n);
+        name[n] = 0;
+        if (!culse_iface_valid(name)) return false;
+        list += n;
+        if (*list && (!*++list || culse_iface_contains(list, name))) return false;
+    }
+    return true;
+}
+
+bool culse_iface_selection_allowed(const char *available, const char *selected) {
+    if (!available || !culse_iface_list_valid(selected)) return false;
+    const bool multi = strchr(selected, ',') != NULL;
+    while (*selected) {
+        size_t len = strcspn(selected, ",");
+        char marked[CULSE_IFACE_LEN+1] = "!";
+        memcpy(marked+1, selected, len);
+        marked[len+1] = 0;
+        if (!culse_iface_contains(available, marked+1) &&
+            (multi || !culse_iface_contains(available, marked))) return false;
+        selected += len;
+        if (*selected) ++selected;
+    }
+    return true;
+}
+
 typedef struct {
     uint8_t *buf;
     size_t   cap;
@@ -146,7 +196,8 @@ culse_err_t culse_wire_peek_header(const uint8_t *buf, size_t len, culse_wire_hd
         r_u32(&r, &out_hdr->seq) != CULSE_OK) {
         return CULSE_ERR_PROTO;
     }
-    unsigned allowed = out_hdr->type == CULSE_MSG_METRICS ? METRICS_PID_COUNT | METRICS_DISK_IO : 0U;
+    unsigned allowed = out_hdr->type == CULSE_MSG_METRICS ? METRICS_PID_COUNT | METRICS_DISK_IO | NETWORK_V1 :
+                       out_hdr->type == CULSE_MSG_PING_CONFIG ? NETWORK_V1 : 0U;
     if (out_hdr->version != CULSE_WIRE_VERSION || (out_hdr->flags & ~allowed) != 0U) {
         return CULSE_ERR_PROTO;
     }
@@ -221,6 +272,7 @@ culse_err_t culse_wire_encode_metrics(uint32_t seq, const culse_msg_metrics_t *m
     if (msg->cpu_permille > 1000U) return CULSE_ERR_INVAL;
     wire_writer_t w = { .buf = out, .cap = cap > CULSE_MAX_FRAME_BYTES ? CULSE_MAX_FRAME_BYTES : cap, .pos = 0 };
     uint16_t flags = (msg->has_processes ? METRICS_PID_COUNT : 0U) | (msg->has_disk_io ? METRICS_DISK_IO : 0U);
+    if (msg->net_v1) flags |= NETWORK_V1;
     culse_err_t err = w_hdr(&w, CULSE_MSG_METRICS, flags, seq);
     if (err == CULSE_OK) err = w_u64(&w, msg->ts_mono_ms);
     if (err == CULSE_OK) err = w_u64(&w, msg->uptime_sec);
@@ -248,6 +300,13 @@ culse_err_t culse_wire_encode_metrics(uint32_t seq, const culse_msg_metrics_t *m
     if (err == CULSE_OK) err = w_u32(&w, msg->procs);
     if (err == CULSE_OK && msg->has_disk_io) err = w_u64(&w, msg->disk_read_bps);
     if (err == CULSE_OK && msg->has_disk_io) err = w_u64(&w, msg->disk_write_bps);
+    if (msg->net_v1) {
+        if (!culse_iface_list_valid(msg->selected)) return CULSE_ERR_INVAL;
+        if (err == CULSE_OK) err = w_u8(&w, msg->net_invalid ? 1U : 0U);
+        if (err == CULSE_OK) err = w_str(&w, msg->selected, sizeof(msg->selected));
+        if (err == CULSE_OK) err = w_str(&w, msg->effective, sizeof(msg->effective));
+        if (err == CULSE_OK) err = w_str(&w, msg->available, sizeof(msg->available));
+    }
     if (err == CULSE_OK) *out_len = w.pos;
     return err;
 }
@@ -289,6 +348,17 @@ culse_err_t culse_wire_decode_metrics(const uint8_t *buf, size_t len,
     if (err == CULSE_OK) err = r_u32(&r, &out_msg->procs);
     if (err == CULSE_OK && out_msg->has_disk_io) err = r_u64(&r, &out_msg->disk_read_bps);
     if (err == CULSE_OK && out_msg->has_disk_io) err = r_u64(&r, &out_msg->disk_write_bps);
+    if (hdr.flags & NETWORK_V1) {
+        uint8_t invalid = 0;
+        out_msg->net_v1 = true;
+        if (err == CULSE_OK) err = r_u8(&r, &invalid);
+        if (invalid > 1) return CULSE_ERR_PROTO;
+        out_msg->net_invalid = invalid != 0;
+        if (err == CULSE_OK) err = r_str(&r, out_msg->selected, sizeof(out_msg->selected));
+        if (err == CULSE_OK) err = r_str(&r, out_msg->effective, sizeof(out_msg->effective));
+        if (err == CULSE_OK) err = r_str(&r, out_msg->available, sizeof(out_msg->available));
+        if (err == CULSE_OK && !culse_iface_list_valid(out_msg->selected)) return CULSE_ERR_PROTO;
+    }
     if (err == CULSE_OK && (r.pos != r.len || out_msg->cpu_permille > 1000U)) {
         return CULSE_ERR_PROTO;
     }
@@ -363,14 +433,18 @@ culse_err_t culse_wire_encode_ping_config(uint32_t seq, const culse_msg_ping_con
     if (msg == NULL || out == NULL || out_len == NULL) return CULSE_ERR_INVAL;
     if (msg->count > CULSE_MAX_PING_TARGETS) return CULSE_ERR_LIMIT;
     wire_writer_t w = { .buf = out, .cap = cap > CULSE_MAX_FRAME_BYTES ? CULSE_MAX_FRAME_BYTES : cap, .pos = 0 };
-    culse_err_t err = w_hdr(&w, CULSE_MSG_PING_CONFIG, 0U, seq);
+    culse_err_t err = w_hdr(&w, CULSE_MSG_PING_CONFIG, msg->net_v1 ? NETWORK_V1 : 0U, seq);
     if (err == CULSE_OK) err = w_u8(&w, msg->count);
     for (uint8_t i = 0; err == CULSE_OK && i < msg->count; i++) {
-        if (!msg->items[i].host[0] || msg->items[i].port == 0U || msg->items[i].interval_sec == 0U) return CULSE_ERR_INVAL;
+        if (!msg->items[i].host[0] || (!msg->net_v1 && !msg->items[i].port) || msg->items[i].interval_sec == 0U) return CULSE_ERR_INVAL;
         err = w_u16(&w, msg->items[i].target_id);
         if (err == CULSE_OK) err = w_u16(&w, msg->items[i].port);
         if (err == CULSE_OK) err = w_u16(&w, msg->items[i].interval_sec);
         if (err == CULSE_OK) err = w_str(&w, msg->items[i].host, sizeof(msg->items[i].host));
+    }
+    if (msg->net_v1 && err == CULSE_OK) {
+        if (!culse_iface_list_valid(msg->interfaces)) return CULSE_ERR_INVAL;
+        err = w_str(&w, msg->interfaces, sizeof(msg->interfaces));
     }
     if (err == CULSE_OK) *out_len = w.pos;
     return err;
@@ -381,7 +455,11 @@ culse_err_t culse_wire_decode_ping_config(const uint8_t *buf, size_t len,
     if (out_msg == NULL) return CULSE_ERR_INVAL;
     memset(out_msg, 0, sizeof(*out_msg));
     wire_reader_t r;
-    culse_err_t err = begin_decode(buf, len, CULSE_MSG_PING_CONFIG, out_hdr, &r);
+    culse_wire_hdr_t hdr;
+    culse_err_t err = begin_decode(buf, len, CULSE_MSG_PING_CONFIG, &hdr, &r);
+    if (err != CULSE_OK) return err;
+    if (out_hdr) *out_hdr = hdr;
+    out_msg->net_v1 = (hdr.flags & NETWORK_V1) != 0;
     if (err == CULSE_OK) err = r_u8(&r, &out_msg->count);
     if (err == CULSE_OK && out_msg->count > CULSE_MAX_PING_TARGETS) return CULSE_ERR_LIMIT;
     for (uint8_t i = 0; err == CULSE_OK && i < out_msg->count; i++) {
@@ -389,10 +467,17 @@ culse_err_t culse_wire_decode_ping_config(const uint8_t *buf, size_t len,
         if (err == CULSE_OK) err = r_u16(&r, &out_msg->items[i].port);
         if (err == CULSE_OK) err = r_u16(&r, &out_msg->items[i].interval_sec);
         if (err == CULSE_OK) err = r_str(&r, out_msg->items[i].host, sizeof(out_msg->items[i].host));
-        if (err == CULSE_OK && (out_msg->items[i].port == 0U || out_msg->items[i].interval_sec == 0U ||
+        if (err == CULSE_OK && ((!out_msg->net_v1 && !out_msg->items[i].port) ||
+                                !out_msg->items[i].interval_sec ||
+                                (out_msg->net_v1 && (out_msg->items[i].interval_sec < 5 ||
+                                                     out_msg->items[i].interval_sec > 3600)) ||
                                 out_msg->items[i].host[0] == '\0')) {
             return CULSE_ERR_PROTO;
         }
+    }
+    if (out_msg->net_v1 && err == CULSE_OK) {
+        err = r_str(&r, out_msg->interfaces, sizeof(out_msg->interfaces));
+        if (err == CULSE_OK && !culse_iface_list_valid(out_msg->interfaces)) return CULSE_ERR_PROTO;
     }
     if (err == CULSE_OK && r.pos != r.len) return CULSE_ERR_PROTO;
     return err;

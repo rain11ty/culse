@@ -26,6 +26,7 @@ culse_theme_t culse_theme_from_str(const char *s) {
 const char *culse_billing_mode_to_str(culse_billing_mode_t m) {
     switch (m) {
         case CULSE_BILL_OUTBOUND: return "outbound";
+        case CULSE_BILL_INBOUND:  return "inbound";
         case CULSE_BILL_MAX:      return "max";
         case CULSE_BILL_BOTH:
         default:                  return "both";
@@ -35,6 +36,7 @@ const char *culse_billing_mode_to_str(culse_billing_mode_t m) {
 culse_billing_mode_t culse_billing_mode_from_str(const char *s) {
     if (s != NULL) {
         if (strcmp(s, "outbound") == 0) return CULSE_BILL_OUTBOUND;
+        if (strcmp(s, "inbound") == 0) return CULSE_BILL_INBOUND;
         if (strcmp(s, "max") == 0) return CULSE_BILL_MAX;
     }
     return CULSE_BILL_BOTH;
@@ -65,7 +67,7 @@ culse_bill_cycle_t culse_bill_cycle_from_str(const char *s) {
 }
 
 void culse_currency_normalize(char dst[4], const char *src) {
-    static const char *const known[] = { "USD", "CNY", "EUR", "GBP", "JPY" };
+    static const char *const known[] = { "USD", "CNY", "EUR", "GBP", "JPY", "CAD" };
     const char *pick = known[0];
     if (src != NULL) {
         for (size_t i = 0; i < sizeof(known) / sizeof(known[0]); i++) {
@@ -181,6 +183,14 @@ void culse_config_init_defaults(culse_config_t *cfg) {
     cfg->rules.resource_hold_sec = 300U;
     cfg->rules.report_hour = 9U;
     cfg->rules.report_utc_offset = 8;
+    cfg->rules.network_count = 3;
+    cfg->rules.network_ms = 250;
+    cfg->rules.network_mask = 7;
+    cfg->rules.renewal_hour = 9;
+    cfg->rules.renewal_count = 3;
+    cfg->rules.renewal_days[0] = 7;
+    cfg->rules.renewal_days[1] = 3;
+    cfg->rules.renewal_days[2] = 1;
 }
 
 bool culse_notify_rule_set(culse_notify_rules_t *rules, const char *key, int64_t value) {
@@ -188,6 +198,18 @@ bool culse_notify_rule_set(culse_notify_rules_t *rules, const char *key, int64_t
     if (strcmp(key, "resource_hold_sec") == 0) {
         if (value < 1 || value > 86400) return false;
         rules->resource_hold_sec = (uint32_t)value;
+    } else if (strcmp(key, "network_ms") == 0) {
+        if (value < 0 || value > 5000) return false;
+        rules->network_ms = (uint16_t)value;
+    } else if (strcmp(key, "network_count") == 0) {
+        if (value < 2 || value > 10) return false;
+        rules->network_count = (uint8_t)value;
+    } else if (strcmp(key, "network_mask") == 0) {
+        if (value < 1 || value > 7) return false;
+        rules->network_mask = (uint8_t)value;
+    } else if (strcmp(key, "renewal_hour") == 0) {
+        if (value < 0 || value > 23) return false;
+        rules->renewal_hour = (uint8_t)value;
     } else if (strcmp(key, "report_hour") == 0) {
         if (value < 0 || value > 23) return false;
         rules->report_hour = (uint8_t)value;
@@ -215,9 +237,44 @@ bool culse_notify_rule_set(culse_notify_rules_t *rules, const char *key, int64_t
     } else {
         if (value != 0 && value != 1) return false;
         if (strcmp(key, "report_daily") == 0) rules->report_daily = value != 0;
+        else if (strcmp(key, "network_enabled") == 0) rules->network_enabled = value != 0;
         else if (strcmp(key, "report_weekly") == 0) rules->report_weekly = value != 0;
         else if (strcmp(key, "report_monthly") == 0) rules->report_monthly = value != 0;
         else return false;
+    }
+    return true;
+}
+
+const char *const culse_override_keys[CULSE_OVERRIDE_COUNT] = {
+    "cpu_warn_pct", "ram_warn_pct", "disk_warn_pct", "rx_warn_mbps", "tx_warn_mbps", "resource_hold_sec"
+};
+
+void culse_effective_rules(const culse_notify_rules_t *base, const culse_node_cfg_t *n,
+                           culse_notify_rules_t *out) {
+    *out = *base;
+    for (size_t i = 0; i < CULSE_OVERRIDE_COUNT; ++i) {
+        if (n->override_mask & (1U << i))
+            (void)culse_notify_rule_set(out, culse_override_keys[i], n->overrides[i]);
+    }
+}
+
+bool culse_ping_assigned(const culse_node_cfg_t *n, const culse_ping_cfg_t *p) {
+    if (!n || !p || !p->id) return false;
+    for (size_t i = 0; i < CULSE_MAX_TARGETS && n->exceptions[i]; ++i)
+        if (n->exceptions[i] == p->id) return p->only;
+    return !p->only;
+}
+
+bool culse_ping_assignment(culse_node_cfg_t *n, const culse_ping_cfg_t *p, bool assigned) {
+    if (!n || !p || !p->id) return false;
+    size_t i = 0;
+    while (i < CULSE_MAX_TARGETS && n->exceptions[i] && n->exceptions[i] != p->id) ++i;
+    if (assigned == p->only) {
+        if (i == CULSE_MAX_TARGETS) return false;
+        n->exceptions[i] = p->id;
+    } else if (i < CULSE_MAX_TARGETS && n->exceptions[i]) {
+        memmove(n->exceptions+i, n->exceptions+i+1, (CULSE_MAX_TARGETS-1-i)*sizeof(n->exceptions[0]));
+        n->exceptions[CULSE_MAX_TARGETS-1] = 0;
     }
     return true;
 }

@@ -76,3 +76,32 @@ test("missing timestamps use local seconds and malformed RTTs remain a single lo
   assert.equal(node.rx.len, 2);
   assert.deepEqual(ring(node.ping.get(1).buf), [-1]);
 });
+
+test("slow probes leave the same bar in place until an observed minute advances", () => {
+  const trail = createTrail();
+  function push(now, minute, rtt, hist) {
+    const hub = state(now, { rtt, hist });
+    delete hub.ping_targets[0].interval_sec;
+    hub.nodes[0].pings[0].minute = minute;
+    recordState(trail, hub);
+  }
+  push(600, 9, 32, [32]);
+  push(660, 9, 32);
+  push(720, 9, 32);
+  const values = () => ring(trail.nodes.get("n1").ping.get(1).buf);
+  assert.deepEqual(values(), [32]);
+  push(722, 12, 32);
+  assert.deepEqual(values(), [32, 32]);
+  push(724, 12, 33);
+  assert.deepEqual(values(), [32, 33]);
+});
+
+test("30-second samples preserve a failed probe followed by an identical-minute reply", () => {
+  const trail = createTrail();
+  for (const [ts, sample_ts, ok] of [[120,120,false],[122,120,false],[150,150,true],[152,150,true],[180,180,true]]) {
+    const frame = state(ts, { ok, rtt: ok ? 40 : 0 });
+    Object.assign(frame.nodes[0].pings[0], { minute: Math.floor(sample_ts / 60), sample_ts });
+    recordState(trail, frame);
+  }
+  assert.deepEqual(ring(trail.nodes.get("n1").ping.get(1).buf), [-1, 40, 40]);
+});

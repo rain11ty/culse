@@ -22,6 +22,10 @@ typedef struct {
     uint64_t              prev_cpu_busy;
     uint64_t              prev_cpu_total;
 
+    bool                  net_v1;
+    char                  interfaces[CULSE_IFACE_LIST_SIZE];
+    char                  effective[256], available[256];
+    uint64_t              inventory_ms;
     bool                  has_net_prev;
     uint64_t              prev_net_ms;
     uint64_t              prev_net_rx;
@@ -71,6 +75,8 @@ bool culse_parse_zram_mm_stat(const char *line,
  * sysfs under sys_class_net), so traffic is counted once at the lowest layer. Exposed with
  * explicit paths so tests can use a fake root.
  */
+culse_err_t culse_net_selected_from(const char *proc_net_dev, const char *sys_class_net,
+                                    const char *selected, culse_msg_metrics_t *out);
 culse_err_t culse_net_totals_from(const char *proc_net_dev, const char *sys_class_net,
                                   uint64_t *rx_total, uint64_t *tx_total, uint64_t *iface_hash);
 

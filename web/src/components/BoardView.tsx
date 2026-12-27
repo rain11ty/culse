@@ -1,24 +1,26 @@
 import { useEffect, useMemo, useState } from "preact/hooks";
-import type { HubState, NodeState, ThemeId } from "../types";
+import type { HubState, NodeState, PingTarget, ThemeId } from "../types";
 import {
-  compareExpiry, compareQuota, diskPercent, EXPIRY_SOON_DAYS, FILTERS, hasLiveMetrics, matchesFilter, type NodeFilter
+  compareExpiry, compareQuota, diskPercent, FILTERS, hasLiveMetrics, matchesFilter, type NodeFilter
 } from "../monitor";
 import { EMPTY_RING, HERO_POINTS, NODE_POINTS, PING_POINTS, ringAt, type LiveTrail, type NodeTrail, type RingBuf } from "../live";
 import {
-  cyclePct, daysLeft, fmtBytes, fmtDaysLeft, fmtDiskPair, fmtGiB, fmtMemPair, fmtOffline, fmtPrice,
-  fmtUptimeShort, pingGrade
+  cyclePct, fmtBytes, fmtDiskPair, fmtGiB, fmtMemPair, fmtOffline, pingGrade
 } from "../format";
 import { storageGet, storageSet } from "../theme";
 import { Globe, summariseRegions, type RegionSummary } from "./Globe";
 import { Icon } from "./Icon";
 import { Meter } from "./Meter";
-import { Bytes, Pct, Rate, RateNone, reducedMotion } from "./Num";
+import { Bytes, Pct, Rate, RateNone, columnDigits, reducedMotion } from "./Num";
 import { Spark } from "./Spark";
 import { Seg, Select, memo } from "./ui";
 import { follow, navigate } from "../router";
 import { lang, regionName } from "../i18n";
 import { board } from "../i18n/board";
 import { common } from "../i18n/common";
+
+import { overview } from "../i18n/overview";
+import { BoardTools, CardFoot, CostSummary, labelFor, Regions, StatusText, TodayLine, type Scope } from "./Overview";
 
 interface BoardViewProps {
   hub: HubState;
@@ -51,7 +53,8 @@ export const byRank = (a: NodeState, b: NodeState) =>
 
 /* ------------------------------------------------------------------ summary */
 
-function Summary({ hub, theme, trail, regions, region, setRegion }: {
+function Summary({ hub, theme, trail, regions, region, setRegion, scope }: {
+  scope: Scope;
   hub: HubState;
   theme: ThemeId;
   trail: LiveTrail;
@@ -75,7 +78,7 @@ function Summary({ hub, theme, trail, regions, region, setRegion }: {
     allTx += n.total_tx_bytes || 0;
     if (!n.online) continue;
     onlineCount++;
-    if (!hasLiveMetrics(n)) continue;
+    if (!hasLiveMetrics(n) || n.net_invalid) continue;
     rx += n.rx_bps || 0;
     tx += n.tx_bps || 0;
   }
@@ -114,10 +117,10 @@ function Summary({ hub, theme, trail, regions, region, setRegion }: {
 
   return (
     <>
-      <section class="strip" aria-label={t.totals}>
+      <section class="strip f6-strip" aria-label={t.totals}>
         <span class={`pill lg${health}`}>
           <span class="d" />
-          <span><b class="num">{onlineCount}</b> / {nodes.length} {t.onlineOf}</span>
+          <span>{scope.active && overview().site + " "}<b class="num">{onlineCount}</b> / {nodes.length} {t.onlineOf}</span>
         </span>
         <div class="strip-r">
           <span class="io up" aria-label={t.totalUp}><Icon name="up" size={14} /><Rate bps={tx} /></span>
@@ -126,6 +129,7 @@ function Summary({ hub, theme, trail, regions, region, setRegion }: {
         <div class="strip-tr"><Spark a={trail.rx} b={trail.tx} cap={HERO_POINTS} tick={trail.seq} hero /></div>
         {nodes.length > 0 ? (
           <dl class="ledger" aria-label={t.ledger}>
+            <TodayLine nodes={nodes} />
             <div>
               <dt>{t.thisCycle}</dt>
               <dd class="io up" aria-label={t.upload}><Icon name="up" size={11} /><Bytes bytes={cycleTx} /></dd>
@@ -141,7 +145,7 @@ function Summary({ hub, theme, trail, regions, region, setRegion }: {
         {regions.length > 0 ? (
           <button type="button" class="globe-btn" aria-expanded={open} onClick={toggle}>
             <Globe regions={regions} theme={theme} selected={null} onSelect={NOOP} tick={0} compact paused={open} />
-            <span><span class="num">{regions.length}</span>{t.regions(regions.length)}</span>
+            <span><span class="num">{regions.length}</span>{t.regions(regions.length)} · {overview().summary}</span>
             <Icon name="chevron" size={14} class={open ? "flip" : ""} />
           </button>
         ) : null}
@@ -151,35 +155,17 @@ function Summary({ hub, theme, trail, regions, region, setRegion }: {
         <div class={`atlas-w${open ? " open" : ""}`}>
           <div class="atlas-i">
             {mounted ? (
-              <section class="atlas">
+              <section class="atlas a4">
                 <Globe regions={regions} theme={theme} selected={region} onSelect={setRegion} hovered={hover} onHover={setHover} tick={trail.seq} />
-                <div class="atlas-l" role="group" aria-label={t.regionFilter}>
-                  {regions.map((r) => (
-                    <button
-                      key={r.code}
-                      type="button"
-                      class={`${region === r.code ? "on" : ""}${hover === r.code ? " hov" : ""}`.trim() || undefined}
-                      aria-pressed={region === r.code}
-                      tabIndex={open ? 0 : -1}
-                      onClick={() => setRegion(region === r.code ? null : r.code)}
-                      onPointerEnter={(e) => { if (e.pointerType !== "touch") setHover(r.code); }}
-                      onPointerLeave={() => setHover((h) => (h === r.code ? null : h))}
-                    >
-                      <span class="reg-h">
-                        <span class="tag">{r.code}</span>
-                        <span class="nm" title={r.name}>{r.name}</span>
-                        <span class={`cnt num${r.online < r.nodes.length ? " err" : ""}`}>{r.online}/{r.nodes.length}</span>
-                      </span>
-                      <span class="reg-io">
-                        <span class="io up"><Icon name="up" size={12} /><Rate bps={r.tx} /></span>
-                        <span class="io dn"><Icon name="down" size={12} /><Rate bps={r.rx} /></span>
-                      </span>
-                    </button>
-                  ))}
-                </div>
+                <Regions regions={regions} region={region} setRegion={setRegion} hover={hover} setHover={setHover} open={open} />
+                <CostSummary scope={scope} size={nodes.length} now={hub.server_ts} fx={hub.site.fx} />
               </section>
             ) : null}
           </div>
+        </div>
+      ) : nodes.some(n => n.price && n.price > 0 && n.currency) ? (
+        <div class="a4 cost-only">
+          <CostSummary scope={scope} size={nodes.length} now={hub.server_ts} fx={hub.site.fx} />
         </div>
       ) : null}
     </>
@@ -204,78 +190,61 @@ const PingStrip = memo(
   (a, b) => a.seq === b.seq && a.hist === b.hist
 );
 
-function PingRows({ n, t, targetMap }: { n: NodeState; t: NodeTrail | undefined; targetMap: Map<number, string> }) {
-  if (!n.pings || n.pings.length === 0) return null;
-  const pingSeq = t?.pingSeq ?? 0;
-  return (
-    <div class="pings">
-      {n.pings.map((p) => [
-        <span key={`k${p.target_id}`} class="k">{targetMap.get(p.target_id) || `#${p.target_id}`}</span>,
-        <PingStrip key={`s${p.target_id}`} hist={t?.ping.get(p.target_id)?.buf} seq={pingSeq} />,
-        !hasLiveMetrics(n)
-          ? <span key={`v${p.target_id}`} class="v i3">{NONE}</span>
-          : <span key={`v${p.target_id}`} class={`v${p.ok ? "" : " err"}`}>{p.ok ? `${Math.round(p.rtt_ms)} ms` : common().timeout}</span>
-      ])}
-    </div>
-  );
+function PingRows({ n, t, targetMap }: { n: NodeState; t: NodeTrail | undefined; targetMap: Map<number, PingTarget> }) {
+  const labels = overview();
+  const rows = [labels.telecom, labels.unicom, labels.mobile];
+  return <div class="pings">
+    {rows.map((label, i) => {
+      const p = n.pings?.find(v => targetMap.get(v.target_id)?.carrier === i + 1);
+      const probe = p && targetMap.get(p.target_id);
+      return [
+        <span key={`k${i}`} class="k" title={probe?.name}>{label}{probe?.protocol === "icmp" ? " · ICMP" : ""}</span>,
+        <PingStrip key={`s${i}`} hist={p ? t?.ping.get(p.target_id)?.buf : undefined} seq={t?.pingSeq ?? 0} />,
+        !p || p.error || !hasLiveMetrics(n)
+          ? <span key={`v${i}`} title={!p ? labels.missingProbe : undefined} class="v i3">{NONE}</span>
+          : <span key={`v${i}`} class={`v${p.ok ? "" : " err"}`}>{p.ok ? `${columnDigits(Math.round(p.rtt_ms), 5)} ms` : common().timeout}</span>
+      ];
+    })}
+  </div>;
 }
-
-const Billing = memo(
-  function Billing({ price, currency, cycle, left }: { price?: number; currency?: NodeState["currency"]; cycle: NodeState["bill_cycle"]; left: number | null }) {
-    const p = fmtPrice(price, currency, cycle);
-    if (!p && left === null) return null;
-    const c = common();
-    return (
-      <div class="nc-bill">
-        <span>{p || c.free}</span>
-        {left === null
-          ? <span>{c.noExpiry}</span>
-          : <span class={left < 0 ? "err" : left <= EXPIRY_SOON_DAYS ? "warn" : ""}>{fmtDaysLeft(left)}</span>}
-      </div>
-    );
-  }
-);
 
 /** A live figure of an offline node: the dash the list shows, in the figure's own box. */
 const NONE = "—";
 
-const NodeCard = memo(function NodeCard({ n, now, warnPct, targetMap, t }: { n: NodeState; now: number; warnPct: number; targetMap: Map<number, string>; t: NodeTrail | undefined; tick: number }) {
+const NodeCard = memo(function NodeCard({ n, today, warnPct, targetMap, t }: { n: NodeState; today: number; warnPct: number; targetMap: Map<number, PingTarget>; t: NodeTrail | undefined; tick: number }) {
   const cp = cyclePct(n.cycle_used_bytes, n.cycle_quota_gb);
   const sys = [n.os_family || "Linux", n.arch, n.virt].filter(Boolean).join(" · ");
   const L = board();
   const c = common();
   const on = hasLiveMetrics(n);
-  const stale = n.online && !on;
+  const net = on && !n.net_invalid;
   const disk = diskPercent(n);
   const diskLabel = !on && disk !== null ? c.lastDisk : c.disk;
 
   return (
-    <a class={`nc${n.online ? "" : " off"}`} href={`/node/${encodeURIComponent(n.id)}`} aria-label={L.openNode(n.name)} onClick={follow}>
+    <a class={`nc${n.online ? "" : " off"}`} href={`/node/${encodeURIComponent(n.id)}`} aria-label={L.openNode(n.name) + " · " + labelFor(n)} onClick={follow}>
       <div class="nc-h">
         {n.region ? <span class="tag">{n.region}</span> : null}
         <h3 class="nc-n" title={n.name}>{n.name}</h3>
+        <StatusText node={n} />
       </div>
       <div class="nc-sub">
         <span class="nc-sys" title={sys}>{sys}</span>
-        {stale
-          ? <span class="pill stale"><span class="d" />{n.metric_age_sec === null ? c.awaiting : c.stale}</span>
-          : on ? <span class="pill"><span class="d" />{fmtUptimeShort(n.uptime)}</span>
-          : <span class="pill off"><span class="d" />{fmtOffline(n.last_seen, now)}</span>}
       </div>
 
       <div class="mx">
         <div>
-          <div class="m-t"><span class="k">CPU{n.cores ? <em>{c.cores(n.cores)}</em> : null}</span>{on ? <Pct value={n.cpu ?? 0} class="v" /> : <span class="v i3">{NONE}</span>}</div>
+          <div class="m-t"><span class="k">CPU{n.cores ? <em>{c.cores(n.cores)}</em> : null}</span>{on ? <Pct column value={n.cpu ?? 0} class="v" /> : <span class="v i3">{NONE}</span>}</div>
           <Meter pct={on ? n.cpu ?? 0 : 0} label="CPU" />
           <div class="m-s"><span>{c.load} {on ? `${fmtLoad(n.load1)} ${fmtLoad(n.load5)} ${fmtLoad(n.load15)}` : NONE}</span></div>
         </div>
         <div>
-          <div class="m-t"><span class="k">RAM</span>{on ? <Pct value={n.ram_pct ?? 0} class="v" /> : <span class="v i3">{NONE}</span>}</div>
+          <div class="m-t"><span class="k">RAM</span>{on ? <Pct column value={n.ram_pct ?? 0} class="v" /> : <span class="v i3">{NONE}</span>}</div>
           <Meter pct={on ? n.ram_pct ?? 0 : 0} label="RAM" />
           <div class="m-s"><span>{fmtMemPair(on ? n.ram_used_mb : null, n.ram_total_mb)}</span></div>
         </div>
         <div>
-          <div class="m-t"><span class="k">{diskLabel}</span>{disk === null ? <span class="v i3">{NONE}</span> : <Pct value={disk} class="v" />}</div>
+          <div class="m-t"><span class="k">{diskLabel}</span>{disk === null ? <span class="v i3">{NONE}</span> : <Pct column value={disk} class="v" />}</div>
           <Meter pct={disk ?? 0} label={diskLabel} />
           <div class="m-s"><span>{disk === null ? NONE : fmtDiskPair(n.disk_used_gb, n.disk_total_gb)}</span></div>
         </div>
@@ -283,7 +252,7 @@ const NodeCard = memo(function NodeCard({ n, now, warnPct, targetMap, t }: { n: 
           <div class="m-t">
             <span class="k">{L.traffic}</span>
             {n.cycle_quota_gb
-              ? <Pct value={cp} class={`v${cp >= warnPct ? " warn" : ""}`} />
+              ? <Pct column value={cp} class={`v${cp >= warnPct ? " warn" : ""}`} />
               : <span class="v">{L.unlimited}</span>}
           </div>
           <Meter pct={n.cycle_quota_gb ? cp : 0} warnAt={warnPct} errAt={Math.max(warnPct, 97)} marker={n.cycle_quota_gb ? warnPct : undefined} label={L.traffic} />
@@ -295,14 +264,14 @@ const NodeCard = memo(function NodeCard({ n, now, warnPct, targetMap, t }: { n: 
 
       <div class="net">
         <div class="rs">
-          <span class="io up"><Icon name="up" size={12} />{on ? <Rate bps={n.tx_bps} /> : <RateNone />}</span>
-          <span class="io dn"><Icon name="down" size={12} />{on ? <Rate bps={n.rx_bps} /> : <RateNone />}</span>
+          <span class="io up"><Icon name="up" size={12} />{net ? <Rate bps={n.tx_bps} /> : <RateNone />}</span>
+          <span class="io dn"><Icon name="down" size={12} />{net ? <Rate bps={n.rx_bps} /> : <RateNone />}</span>
         </div>
-        <div class="tr"><Spark a={(on && t?.rx) || EMPTY_RING} b={(on && t?.tx) || EMPTY_RING} cap={NODE_POINTS} tick={t?.n ?? 0} /></div>
+        <div class="tr"><Spark a={(net && t?.rx) || EMPTY_RING} b={(net && t?.tx) || EMPTY_RING} cap={NODE_POINTS} tick={t?.n ?? 0} /></div>
       </div>
 
       <PingRows n={n} t={t} targetMap={targetMap} />
-      <Billing price={n.price} currency={n.currency} cycle={n.bill_cycle} left={daysLeft(n.expires_at)} />
+      <CardFoot node={n} today={today} />
     </a>
   );
 });
@@ -338,7 +307,7 @@ function NodeTable({ list, hub }: { list: NodeState[]; hub: HubState }) {
             const disk = diskPercent(n);
             const diskLabel = fresh ? c.disk : c.lastDisk;
             const none = <span class="i3">{NONE}</span>;
-            const bar = (v: number, lbl: string) => <span class="mb"><Meter pct={v} label={lbl} /><Pct value={v} class="num" /></span>;
+            const bar = (v: number, lbl: string) => <span class="mb"><Meter pct={v} label={lbl} /><Pct column value={v} class="num" /></span>;
             const mb = (v: number, lbl: string) => (fresh ? bar(v, lbl) : none);
             return (
               <tr key={n.id} class="click" onClick={() => navigate({ kind: "detail", nodeId: n.id })}>
@@ -356,13 +325,13 @@ function NodeTable({ list, hub }: { list: NodeState[]; hub: HubState }) {
                   {n.cycle_quota_gb ? (
                     <span class="mb">
                       <Meter pct={cp} warnAt={warnPct} errAt={Math.max(warnPct, 97)} label={t.traffic} />
-                      <Pct value={cp} class={`num${cp >= warnPct ? " warn" : ""}`} />
+                      <Pct column value={cp} class={`num${cp >= warnPct ? " warn" : ""}`} />
                     </span>
                   ) : <span class="i3">{t.unlimited}</span>}
                 </td>
-                <td class="r c-x">{fresh ? <Rate bps={n.tx_bps} /> : none}</td>
-                <td class="r c-x">{fresh ? <Rate bps={n.rx_bps} /> : none}</td>
-                <td class="r c-x num i2">{stale ? <span class="warn">{waiting}</span> : fresh ? fmtUptimeShort(n.uptime) : <span class="err off-t">{fmtOffline(n.last_seen, hub.server_ts)}</span>}</td>
+                <td class="r c-x">{fresh && !n.net_invalid ? <Rate bps={n.tx_bps} /> : none}</td>
+                <td class="r c-x">{fresh && !n.net_invalid ? <Rate bps={n.rx_bps} /> : none}</td>
+                <td class="r c-x num i2">{stale ? <span class="warn">{waiting}</span> : fresh ? labelFor(n) : <span class="err off-t">{fmtOffline(n.last_seen, hub.server_ts)}</span>}</td>
               </tr>
             );
           })}
@@ -377,6 +346,7 @@ function NodeTable({ list, hub }: { list: NodeState[]; hub: HubState }) {
 export function BoardView({ hub, theme, trail }: BoardViewProps) {
   const [region, setRegion] = useState<string | null>(null);
   const [search, setSearch] = useState("");
+  const [group, setGroup] = useState("");
   const [sortBy, setSortBy] = useState<SortKey>("rank");
   const [filter, setFilter] = useState<NodeFilter>("all");
   const [view, setView] = useState<ViewKind>(() =>
@@ -385,12 +355,8 @@ export function BoardView({ hub, theme, trail }: BoardViewProps) {
 
   const curLang = lang();
   const regions = useMemo(() => summariseRegions(hub.nodes), [hub.nodes, curLang]);
-  const targetKey = hub.ping_targets.map((x) => `${x.id}:${x.name}`).join("|");
-  const targetMap = useMemo(() => {
-    const m = new Map<number, string>();
-    for (const p of hub.ping_targets) m.set(p.id, p.name);
-    return m;
-  }, [targetKey]);
+  const targetKey = hub.ping_targets.map(p => [p.id, p.name, p.carrier, p.protocol, p.enabled].join(":")).join("|");
+  const targetMap = useMemo(() => new Map(hub.ping_targets.filter(p => p.enabled !== false).map(p => [p.id, p])), [targetKey]);
   const warnPct = (hub.site.traffic_warn_pct ?? 85) || Infinity;
 
   // Clear stale region filter if that region disappears from the board.
@@ -405,33 +371,41 @@ export function BoardView({ hub, theme, trail }: BoardViewProps) {
     return hub.nodes
       .filter((n) => {
         if (region !== null && n.region !== region) return false;
-        if (q && ![n.name, n.id, n.region, n.region_name || "", regionName(n.region, n.region_name)].some((s) => s.toLowerCase().includes(q))) return false;
+        if (group && n.group?.toLowerCase() !== group.toLowerCase()) return false;
+        if (q && ![n.group || "", ...(n.tags ?? []), n.name, n.id, n.region, n.region_name || "", regionName(n.region, n.region_name)].some((s) => s.toLowerCase().includes(q))) return false;
         return true;
       });
-  }, [hub.nodes, region, search, curLang]);
+  }, [hub.nodes, region, search, curLang, group]);
 
+  // Use the hub's business day. Only invalidate memoized cards at midnight UTC+8.
+  const today = Math.floor((hub.server_ts + 28800) / 86400) * 86400000;
   const list = useMemo(() => {
-    return candidates.filter((n) => matchesFilter(n, filter, warnPct))
+    return candidates.filter((n) => matchesFilter(n, filter, warnPct, today))
       .sort((a, b) => {
         if (sortBy === "rank") return byRank(a, b);
         if (sortBy === "quota") return compareQuota(a, b) || byRank(a, b);
-        if (sortBy === "expiry") return compareExpiry(a, b) || byRank(a, b);
+        if (sortBy === "expiry") return compareExpiry(a, b, today) || byRank(a, b);
         if (a.online !== b.online) return a.online ? -1 : 1;
         if (sortBy !== "traffic" && hasLiveMetrics(a) !== hasLiveMetrics(b)) return hasLiveMetrics(a) ? -1 : 1;
         if (sortBy === "cpu") return (b.cpu ?? 0) - (a.cpu ?? 0) || byRank(a, b);
         if (sortBy === "ram") return (b.ram_pct ?? 0) - (a.ram_pct ?? 0) || byRank(a, b);
         if (sortBy === "traffic") return b.cycle_used_bytes - a.cycle_used_bytes || byRank(a, b);
-        return (b.uptime ?? 0) - (a.uptime ?? 0) || byRank(a, b);
+        return (b.online_sec ?? 0) - (a.online_sec ?? 0) || byRank(a, b);
       });
-  }, [candidates, filter, warnPct, sortBy]);
+  }, [candidates, filter, warnPct, sortBy, today]);
 
   const pickView = (v: ViewKind) => { setView(v); storageSet(VIEW_KEY, v); };
   const t = board();
+  const filters = [regions.find(r => r.code === region)?.name, group, search.trim(), filter === "all" ? "" : t.filter[filter]].filter(Boolean);
+  const scope: Scope = {
+    list, active: !!filters.length, label: filters.length > 1 ? overview().result : filters[0] || overview().all,
+    clear: () => { setRegion(null); setSearch(""); setGroup(""); setFilter("all"); }
+  };
   const sorts = SORT_KEYS.map((k) => ({ value: k, label: t.sort[k] }));
 
   return (
     <>
-      <Summary hub={hub} theme={theme} trail={trail} regions={regions} region={region} setRegion={setRegion} />
+      <Summary hub={hub} theme={theme} trail={trail} regions={regions} region={region} setRegion={setRegion} scope={scope} />
 
       <div class="bar-h">
         <label class="search">
@@ -440,7 +414,7 @@ export function BoardView({ hub, theme, trail }: BoardViewProps) {
             id="culse-search"
             class="input"
             type="text"
-            placeholder={t.search}
+            placeholder={t.searchLabel} title={overview().search}
             aria-label={t.searchLabel}
             value={search}
             onInput={(e) => setSearch((e.target as HTMLInputElement).value)}
@@ -452,23 +426,28 @@ export function BoardView({ hub, theme, trail }: BoardViewProps) {
           {FILTERS.map((key) => (
             <button key={key} type="button" aria-pressed={filter === key}
               data-filter={key} onClick={() => setFilter(key)}>
-              {t.filter[key]}<span class="num">{candidates.filter((n) => matchesFilter(n, key, warnPct)).length}</span>
+              {t.filter[key]}<span class="num">{candidates.filter((n) => matchesFilter(n, key, warnPct, today)).length}</span>
             </button>
           ))}
         </div>
         <div class="r">
-          <Select label={t.sortLabel} value={sortBy} options={sorts} onChange={setSortBy} />
+          <BoardTools group={group} nodes={hub.nodes} change={setGroup} sorted={sortBy !== "rank"}
+            reset={() => { setGroup(""); setSortBy("rank"); }}>
+            <Select label={t.sortLabel} value={sortBy} options={sorts} onChange={setSortBy} />
+          </BoardTools>
           <Seg label={t.viewLabel} value={view} onChange={pickView} options={viewOpts()} />
         </div>
       </div>
 
       {list.length === 0 ? (
-        <div class="empty">{t.none}</div>
+        <div class="empty f6-empty">{t.none}
+          {scope.active && <button type="button" class="btn sm" onClick={scope.clear}>{overview().clear}</button>}
+        </div>
       ) : view === "cards" ? (
-        <div class="grid">
+        <div class="grid f6-grid">
           {list.map((n) => {
             const nt = trail.nodes.get(n.id);
-            return <NodeCard key={n.id} n={n} now={hub.server_ts} warnPct={warnPct} targetMap={targetMap} t={nt} tick={(nt?.n ?? 0) + (nt?.pingSeq ?? 0) * 0.0001} />;
+            return <NodeCard key={n.id} n={n} today={today} warnPct={warnPct} targetMap={targetMap} t={nt} tick={(nt?.n ?? 0) + (nt?.pingSeq ?? 0) * 0.0001} />;
           })}
         </div>
       ) : (

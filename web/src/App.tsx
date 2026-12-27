@@ -112,6 +112,7 @@ export function App() {
 
   const accept = useCallback((st: HubState) => {
     // Drop hidden nodes from client trail immediately when leaving an admin session.
+    if (prevAdmin.current !== st.is_admin) api.clearHistory();
     if (prevAdmin.current && !st.is_admin) resetTrail(trail);
     prevAdmin.current = st.is_admin;
     recordState(trail, st);
@@ -291,6 +292,7 @@ export function App() {
     try {
       setSignOutError(false);
       await api.logout();
+      api.clearHistory();
       resetTrail(trail);
       const gen = ++reqGen.current;
       fetchAc.current?.abort();
@@ -329,21 +331,21 @@ export function App() {
         : loginChunk.kind === "ready" ? <loginChunk.mod.LoginView onSignIn={signIn} />
         : loginChunk.kind === "failed" ? chunkFail(t.chunkLogin, retryLogin) : <div class="ph" />;
     } else if (!isAdmin) page = <div class="ph" />;
-    else if (adminChunk.kind === "ready") page = <adminChunk.mod.AdminView hub={hub} route={route} wsLive={conn === "live"} onRefresh={refresh} onPasswordChange={() => setPasswordChanged(true)} />;
+    else if (adminChunk.kind === "ready") page = <adminChunk.mod.AdminView hub={hub} trail={trail} route={route} wsLive={conn === "live"} onRefresh={refresh} onPasswordChange={() => setPasswordChanged(true)} />;
     else if (adminChunk.kind === "failed") page = chunkFail(t.chunkAdmin, retryAdmin);
     else page = <div class="ph" />;
   }
 
   return (
-    <div class="wrap">
+    <div class={adminRoute ? "p9 p9-admin" : "p9 p9-public"}><div class="wrap">
       <header class="hd">
         <a class="brand" href="/" onClick={follow}>
           <Logo live={conn === "live"} />
           <span class="brand-t">{hub?.site.title || "culse"}</span>
         </a>
 
+        {isAdmin ? <Nav route={route} /> : null}
         <div class="hd-r">
-          {isAdmin ? <Nav route={route} /> : null}
           <button type="button" class="btn ghost sq" data-tip={t.themeTip(t.mode[mode])} data-tip-align="end" aria-label={t.themeAria(t.mode[mode])} onClick={cycleTheme}>
             <Icon name={MODE_ICON[mode]} size={16} />
           </button>
@@ -389,6 +391,6 @@ export function App() {
           {t.lastUpdate(new Date(hub.server_ts * 1000).toLocaleTimeString(curLang, { hour12: false }))}
         </span>}
       </footer>
-    </div>
+    </div></div>
   );
 }

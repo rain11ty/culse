@@ -1,0 +1,139 @@
+import { useState } from "preact/hooks";
+import { api } from "../api";
+import { nodeMatches } from "../form";
+import { admin } from "../i18n/admin";
+import { board } from "../i18n/board";
+import { common } from "../i18n/common";
+import { nodeLabels } from "../i18n/node-options";
+import { badGroup, badTags, normalized, parseTags, previewLabels } from "../node-options";
+import { toggle } from "../probes";
+import { follow, navigate } from "../router";
+import type { HubState, NodeState } from "../types";
+import { CopyIcon, Field, Sec, SheetNote, useLeaveGuard } from "./admin-ui";
+import { byRank } from "./BoardView";
+import { Icon } from "./Icon";
+import { GroupInput } from "./NodeOptions";
+import { GroupPicker, StatusText } from "./Overview";
+import { Checkbox, ActionButton, useAction } from "./ui";
+
+const display = (group = "", tags: string[] = []) => [group || nodeLabels().ungrouped, ...tags].join(" · ");
+const visibility = (n: NodeState) => n.public_labels && !n.hidden ? nodeLabels().public : nodeLabels().private;
+
+function Identity({ node: n }: { node: NodeState }) {
+  return <div class="p9-ident">
+    {n.ip4 && <div class="ip"><span>{n.ip4}</span><CopyIcon text={n.ip4} label="IPv4" /></div>}
+    {n.ip6 && <div class="ip"><span>{n.ip6}</span><CopyIcon text={n.ip6} label="IPv6" /></div>}
+    {!n.ip4 && !n.ip6 && <span class="i3">{admin().nodes.neverConnected}</span>}
+    <small>Agent {n.agent_version ? "v" + n.agent_version : "—"}</small>
+  </div>;
+}
+
+export function NodesAdmin({ hub, onRefresh }: { hub: HubState; onRefresh: () => Promise<unknown> }) {
+  const a = admin(), t = nodeLabels(), c = common(), b = board();
+  const [group, choose] = useState(""), [query, search] = useState("");
+  const [batch, bulk] = useState(false), [picked, select] = useState<string[]>([]);
+  const [next, move] = useState(""), [ungroup, clearGroup] = useState(false);
+  const [add, append] = useState(""), [remove, drop] = useState("");
+  const [review, preview] = useState("");
+  const action = useAction();
+  const busy = action.phase === "busy";
+  const rows = [...hub.nodes].sort(byRank).filter(n => (!group || n.group?.toLowerCase() === group.toLowerCase()) && nodeMatches(n, query));
+  const selected = rows.filter(n => picked.includes(n.id));
+  const dest = ungroup ? "" : next.trim() || undefined;
+  const plus = parseTags(add), minus = parseTags(remove);
+  const changes = previewLabels(selected, dest, plus, minus);
+  const touched = changes.filter(v => v.changed).length;
+  const signature = JSON.stringify(changes.map(v => [v.node.id, v.node.group, v.node.tags, visibility(v.node), v.node.name]));
+  const conflict = plus.some(tag => minus.some(r => normalized(r) === normalized(tag)));
+  const error = conflict ? t.conflict : badGroup(dest ?? "") ? t.badGroup :
+    badTags(plus) || badTags(minus) || changes.some(v => v.invalid) ? t.badTags :
+    review && signature !== review ? t.refresh : "";
+  const guard = useLeaveGuard(batch && (!!next || ungroup || !!add || !!remove));
+  const reset = () => {
+    select([]); preview(""); move(""); clearGroup(false); append(""); drop(""); bulk(false);
+  };
+  const apply = () => action.run(async () => {
+    await api.batchLabels({
+      if_revision: hub.site.nodes_revision,
+      ids: selected.map(n => n.id), group: dest,
+      ...(plus.length ? { add_tags: plus } : {}), ...(minus.length ? { remove_tags: minus } : {})
+    });
+    reset();
+    await onRefresh();
+  });
+  const click = (n: NodeState) => (e: MouseEvent) => {
+    if ((e.target as Element).closest("a, button, input, label") || window.getSelection()?.toString()) return;
+    if (batch) select(toggle(picked, n.id));
+    else navigate("/admin/nodes/" + encodeURIComponent(n.id));
+  };
+  return <>
+    <div class="ph x-heading">
+      <h1>{c.nav.nodes}<span class="num">{hub.nodes.length}</span></h1>
+      <div class="r">
+        {hub.nodes.length > 0 && <button type="button" class="btn" disabled={busy}
+          onClick={() => { action.reset(); if (batch) reset(); else bulk(true); }}>{batch ? t.exit : t.batch}</button>}
+        {!batch && <a class="btn primary" href="/admin/add" onClick={follow}><Icon name="plus" size={14} />{a.editor.addNode}</a>}
+      </div>
+    </div>
+    {!!hub.nodes.length && !review && <div class="x-filter">
+      <label class="search">
+        <Icon name="search" size={14} />
+        <input type="text" class="input" id="culse-search" placeholder={b.search} aria-label={b.searchLabel} value={query}
+          onInput={e => { search(e.currentTarget.value); select([]); }}
+          onKeyDown={e => { if (e.key === "Escape") { search(""); select([]); e.currentTarget.blur(); } }} />
+        {!query && <kbd>/</kbd>}
+      </label>
+      <GroupPicker value={group} nodes={hub.nodes} change={v => { choose(v); select([]); }} />
+      {batch && <label class="x-check"><Checkbox checked={rows.length > 0 && selected.length === rows.length}
+        disabled={!rows.length} onChange={e => select(e.currentTarget.checked ? rows.map(n => n.id) : [])} />
+        {t.selectAll} · {selected.length}/{rows.length}</label>}
+    </div>}
+    {!review && <section class={"x-table p9-nodes" + (batch ? " bulk" : "")} aria-label={c.nav.nodes}>
+      {rows.map(n => <div key={n.id} class={"x-node" + (picked.includes(n.id) ? " x-picked" : "")} onClick={click(n)}>
+        {batch && <Checkbox aria-label={t.select + " " + n.name} checked={picked.includes(n.id)}
+          onChange={() => select(toggle(picked,n.id))} />}
+        <div class="x-id">
+          {n.region && <span class="tag">{n.region}</span>}
+          <div><b title={n.id}>{n.name}</b><span title={display(n.group, n.tags)}>{display(n.group, n.tags)}</span></div>
+        </div>
+        <Identity node={n} />
+        <StatusText node={n} />
+        {batch ? <span class="i3">{visibility(n)}</span> : <span class="p9-actions">
+          <a class="btn ghost" href={`/admin/nodes/${encodeURIComponent(n.id)}/events`} aria-label={n.name + " " + t.timeline}
+            onClick={follow}>{t.events}</a>
+          <a class="btn ghost" href={`/admin/nodes/${encodeURIComponent(n.id)}`} onClick={follow}>{c.edit}</a>
+        </span>}
+      </div>)}
+      {!rows.length && <div class="empty">{hub.nodes.length ? b.none : a.nodes.empty}</div>}
+    </section>}
+    {batch && <div class="pane sheet">
+      <Sec title={review ? t.preview : t.batch}>
+        {review ? <>
+          <p class="sec-help">{t.selected} {selected.length} · {t.changedCount} {touched}</p>
+          {changes.map(({ node: n, tags, group: g, changed }) => <div class="x-diff" key={n.id}>
+            <b>{n.name}<small>{visibility(n)}</small></b>
+            <span>{display(n.group, n.tags)}</span><span>→</span><span>{changed ? display(g, tags) : t.unchanged}</span>
+          </div>)}
+        </> : <>
+          <div class="fg n3">
+            <GroupInput nodes={hub.nodes} batch value={next} set={move} disabled={ungroup} />
+            <Field label={t.addTags}><input class="input" placeholder={t.tagPh} value={add} onInput={e => append(e.currentTarget.value)} /></Field>
+            <Field label={t.removeTags}><input class="input" placeholder={t.tagPh} value={remove} onInput={e => drop(e.currentTarget.value)} /></Field>
+          </div>
+          <label class="x-check"><Checkbox checked={ungroup} onChange={() => clearGroup(!ungroup)} />{t.ungroup}</label>
+        </>}
+        <p class="sec-help x-tip">{t.labelsOnly}</p>
+      </Sec>
+      <div class="sheet-f">
+        <SheetNote failure={error || action.message} held={guard.held} />
+        {guard.held && <button type="button" class="btn" onClick={guard.discard}>{a.discard}</button>}
+        {review ? <>
+          <button type="button" class="btn" disabled={busy} onClick={() => { preview(""); action.reset(); }}>{t.back}</button>
+          <ActionButton action={action} done={a.saved} class="btn primary" disabled={!!error || !touched}
+            onClick={() => { void guard.saveThenLeave(apply); }}>{t.apply} · {touched}</ActionButton>
+        </> : <button type="button" class="btn primary" disabled={!!error || !touched} onClick={() => preview(signature)}>{t.preview}</button>}
+      </div>
+    </div>}
+    {!batch && action.phase === "done" && <p role="status" class="x-caption">{a.saved}</p>}
+  </>;
+}

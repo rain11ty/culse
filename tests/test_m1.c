@@ -746,6 +746,8 @@ static void test_config_install_keys_only(void) {
     assert(culse_billing_mode_from_str("max") == CULSE_BILL_MAX);
     assert(culse_billing_mode_from_str("bogus") == CULSE_BILL_BOTH && culse_billing_mode_from_str(NULL) == CULSE_BILL_BOTH);
     char cur[4];
+    culse_currency_normalize(cur, "CAD");
+    assert(strcmp(cur, "CAD") == 0);
     culse_currency_normalize(cur, "XYZ");
     assert(strcmp(cur, "USD") == 0);
     assert(culse_priority_clamp(0) == 0 && culse_priority_clamp(42) == 42 && culse_priority_clamp(-7) == -7);

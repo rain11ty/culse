@@ -243,7 +243,7 @@ export function calendarKey(cur: Ymd, key: string): Ymd | null {
 /* ------------------------------------------------------------------- search */
 
 /** Whether a node matches what was typed in the node list's search box (name, id, region, either address). */
-export const nodeMatches = (n: { name: string; id: string; region?: string | null; ip4?: string | null; ip6?: string | null }, raw: string): boolean => {
+export const nodeMatches = (n: { name: string; id: string; region?: string | null; ip4?: string | null; ip6?: string | null; group?: string; tags?: string[] }, raw: string): boolean => {
   const q = raw.trim().toLowerCase();
-  return q === "" || [n.name, n.id, n.region, n.ip4, n.ip6].some((v) => (v || "").toLowerCase().includes(q));
+  return q === "" || [n.name, n.id, n.region, n.ip4, n.ip6, n.group, ...(n.tags ?? [])].some((v) => (v || "").toLowerCase().includes(q));
 };

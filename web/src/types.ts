@@ -1,18 +1,78 @@
 export type ThemeId = "light" | "dark";
 export type SiteTheme = "auto" | ThemeId;
-export type BillingMode = "both" | "outbound" | "max";
+export type BillingMode = "both" | "outbound" | "inbound" | "max";
 export type BillCycle = "month" | "quarter" | "halfyear" | "year" | "2year" | "3year" | "once";
-export type Currency = "USD" | "CNY" | "EUR" | "GBP" | "JPY";
+export const CURRENCY_CODES = ["USD", "CNY", "EUR", "GBP", "JPY", "CAD"] as const;
+export type Currency = (typeof CURRENCY_CODES)[number];
 export type HistoryRange = "1h" | "24h" | "7d" | "30d" | "1y";
 
+export type Carrier = 0 | 1 | 2 | 3;
+export type ProbeScope = "all" | "only" | "exclude";
+export type DurationRange = "24h" | "7d" | "30d";
+export type LatencyRange = HistoryRange | "10m" | "30m" | "6h" | "12h" | "2d" | "4d";
+export type FxRates = Record<Currency, number> & { date: string; cached: boolean };
+export type OverrideKey = "cpu_warn_pct" | "ram_warn_pct" | "disk_warn_pct" | "rx_warn_mbps" | "tx_warn_mbps" | "resource_hold_sec";
+export type Overrides = Partial<Record<OverrideKey, number>>;
+
+export interface AvailabilityBucket {
+  start: number;
+  stop: number;
+  up: number;
+  down: number;
+  incidents: number;
+  continued: boolean;
+}
+export interface AvailabilityHistory {
+  now: number;
+  utc_offset: number;
+  buckets: AvailabilityBucket[];
+}
+export interface LatencyHistory {
+  end?: number; // actual exclusive cutoff for an incomplete final bin
+  start: number;
+  step: number;
+  count: number;
+  series: Array<{
+    carrier: 1 | 2 | 3;
+    points: [index: number, sent: number, answered: number, mean: number | null][];
+  }>;
+}
+export interface NodeEvent {
+  id: number;
+  start: number;
+  stop: number;
+  status: 0 | 1 | 2 | 3;
+  kind: "presence" | "network" | "resource" | "renewal";
+  detail: string;
+  threshold?: number;
+  hold_sec?: number;
+  observed?: number;
+  threshold_override?: boolean;
+  hold_override?: boolean;
+  consecutive?: number;
+  protocol?: "tcp" | "icmp";
+  reason: string;
+}
+export interface EventPage { events: NodeEvent[]; more: boolean }
+
 export interface SiteState {
+  /** Admin-only tokens for conditional updates, never changed by telemetry. */
+  nodes_revision?: number;
+  settings_revision?: number;
   title: string;
   theme: SiteTheme;
   globe_open: boolean;
+  fx?: FxRates;
   sqlite_bytes?: number;
   offline_grace_sec?: number;
   traffic_warn_pct?: number;
   expiry_warn_days?: number;
+  network_enabled?: boolean;
+  network_mask?: number;
+  network_count?: number;
+  network_ms?: number;
+  renewal_days?: number[];
+  renewal_hour?: number;
   telegram_chat_id?: string;
   telegram_token_set?: boolean;
   webhook_url?: string;
@@ -85,13 +145,21 @@ export interface PingTarget {
   port?: number;
   interval_sec?: number;
   enabled?: boolean;
+  protocol?: "tcp" | "icmp";
+  carrier?: Carrier;
+  scope?: ProbeScope;
+  ids?: string[];
 }
 
 export interface NodePingSample {
+  /** UTC minute number of the latest actual probe, absent on legacy hubs. */
+  minute?: number;
+  sample_ts?: number;
   target_id: number;
   rtt_ms: number;
+  error?: "permission" | "unavailable" | "dns";
   ok: boolean;
-  /** Recent periodic 1-minute buckets (oldest -> newest; -1 for timeout/loss); present on HTTP /api/state. */
+  /** Recent samples (minute summaries after restart) (oldest -> newest; -1 for timeout/loss); present on HTTP /api/state. */
   hist?: number[];
 }
 
@@ -106,6 +174,14 @@ export interface NodeState {
   lat?: number;
   lon?: number;
   online: boolean;
+  online_sec?: number;
+  offline_sec?: number;
+  group?: string;
+  tags?: string[];
+  today_rx_bytes?: number;
+  today_tx_bytes?: number;
+  today_incomplete?: boolean;
+  net_invalid?: boolean;
   /** Age of the last valid metrics packet. null means no sample on this connection yet. */
   metric_age_sec?: number | null;
   /** unix seconds of the last report; only while offline, and only when the hub knows it */
@@ -167,6 +243,14 @@ export interface NodeState {
 
   /* Admin-only fields (omitted by server in Guest JSON) */
   hidden?: boolean;
+  public_labels?: boolean;
+  net_v1?: boolean;
+  interfaces?: string[];
+  effective_interfaces?: string[];
+  available_interfaces?: string[];
+  applied_interfaces?: string[];
+  overrides?: Overrides;
+  probe_ids?: number[];
   ip4?: string;
   ip6?: string;
   private_remark?: string;
@@ -192,8 +276,8 @@ export interface HistoryMetricPoint {
   mem: number;
   zram: number;
   swap: number;
-  rx: number;
-  tx: number;
+  rx: number | null;
+  tx: number | null;
   cpu_min?: number;
   cpu_max?: number;
   mem_min?: number;

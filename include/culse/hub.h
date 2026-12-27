@@ -23,7 +23,7 @@ typedef struct {
     uint16_t target_id;
     uint8_t  len;
     uint8_t  head;                          /* index of oldest entry in ring */
-    int64_t  last_ts_min;                   /* 1-minute bucket (ts / 60) * 60 of newest entry */
+    int64_t  last_sample;                   /* latest observed second (minute start after seeding) */
     int32_t  rtt_ms[CULSE_PING_HIST_CAP];   /* rounded ms >= 0, or -1 for timeout/loss */
 } culse_ping_hist_t;
 
@@ -34,10 +34,20 @@ typedef enum {
     CULSE_NODE_OFFLINE_ALERTED
 } culse_node_presence_t;
 
+/* Recovery belongs only to a destination that accepted this exact alert. */
+typedef struct {
+    uint64_t waiting;
+    bool accepted[2];
+    uint8_t target[2][CULSE_HASH_BYTES];
+} culse_alarm_route_t;
+
 typedef struct {
     uint64_t since_ms;
     uint32_t threshold;
-    bool     pending, alerted, unconfigured;
+    bool     pending, rising;
+    bool     incident; /* local timeline, independent of delivery capacity */
+    bool     alerted, unconfigured;
+    culse_alarm_route_t route;
 } culse_resource_watch_t;
 
 typedef struct {
@@ -58,17 +68,41 @@ typedef struct {
     culse_msg_metrics_t    metrics;
     bool                   has_hello;
     bool                   has_metrics;
+    bool                   net_v1;
+    bool                   net_baseline_pending;
+    struct {
+        int64_t start, sample, disconnected, reconnected, saved, wall;
+        uint64_t mono;
+        bool down;
+        char boot[48];
+    } observation;
+    uint64_t               last_reboot_ms;
+    int64_t                reboot_start;
+    uint32_t               reboot_count;
+    int64_t                today_start;
+    int64_t                today_retry;
+    culse_delta_t          today_pending; /* since the last successful flush while reloading */
+    culse_period_bytes_t   today;
+    bool                   today_gap;
+    int64_t                gap_hour;
     culse_ping_sample_t    pings[CULSE_MAX_PING_TARGETS];
     uint8_t                ping_count;
     culse_ping_hist_t      ping_hist[CULSE_MAX_PING_TARGETS];
     uint8_t                ping_hist_count;
     culse_traffic_ledger_t ledger;
     bool                   ledger_dirty;
+    struct culse_quality_watch {
+        uint16_t id;
+        uint8_t slow, lost, good;
+        int64_t last, since;
+        bool notified, unconfigured;
+        culse_alarm_route_t route;
+    } quality[3];
     culse_resource_watch_t resources[5];  /* CPU, memory, disk, inbound, outbound */
     uint32_t               resource_hold_sec;
     uint64_t               last_metric_ms;
     culse_outage_t         outages[2]; /* Telegram and Webhook are acknowledged independently */
-    char                   expiry_alerted_date[16]; /* expires_at value already alerted on */
+    char                   expiry_alerted_date[32]; /* expiry + reminder offset */
     int64_t                last_seen_utc;   /* last frame from its agent (unix s), kept across restarts; 0 = never */
     bool                   last_seen_dirty; /* newer than what the database holds */
 } culse_node_live_t;

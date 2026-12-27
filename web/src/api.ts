@@ -1,4 +1,7 @@
-import type { AlertChannels, AlertEvent, HistoryRange, HubState, NodeHistoryResponse } from "./types";
+import type {
+  AlertChannels, AlertEvent, AvailabilityHistory, DurationRange, EventPage, HistoryRange, HubState,
+  LatencyHistory, LatencyRange, NodeEvent, NodeHistoryResponse
+} from "./types";
 
 export class ApiError extends Error {
   readonly status: number;
@@ -11,7 +14,7 @@ export class ApiError extends Error {
 }
 
 /** A JSON request. Headers the caller passes are added to, never instead of, the JSON content type. */
-export async function jsonReq<T>(url: string, init?: RequestInit): Promise<T> {
+async function jsonResponse(url: string, init?: RequestInit): Promise<Response> {
   const headers = new Headers(init?.headers);
   if (!headers.has("Content-Type")) headers.set("Content-Type", "application/json");
   const res = await fetch(url, { credentials: "same-origin", ...init, headers });
@@ -26,7 +29,11 @@ export async function jsonReq<T>(url: string, init?: RequestInit): Promise<T> {
     if (res.status === 401 && url.startsWith("/api/admin/")) window.dispatchEvent(new Event("culse:expired"));
     throw new ApiError(res.status, code);
   }
-  return (await res.json()) as T;
+  return res;
+}
+
+export async function jsonReq<T>(url: string, init?: RequestInit): Promise<T> {
+  return (await jsonResponse(url, init)).json() as Promise<T>;
 }
 
 /** Check the shape of snapshots shared by HTTP and live charts. */
@@ -39,6 +46,24 @@ export function isHubState(value: unknown): value is HubState {
     && Array.isArray(st.nodes) && st.nodes.every((n) => n && typeof n.id === "string" && typeof n.name === "string"
       && typeof n.online === "boolean" && (n.pings === undefined || (Array.isArray(n.pings)
         && n.pings.every((p) => p && Number.isInteger(p.target_id)))));
+}
+
+// A delta can replace existing node fields only. Full snapshots are the only
+// messages allowed to change visibility, configuration or node membership.
+function applyLiveDelta(prev: HubState | undefined, delta: Record<string, unknown>): HubState | null {
+  const { base_ts, server_ts, changes } = delta;
+  if (!prev || base_ts !== prev.server_ts || typeof server_ts !== "number" || !(server_ts > prev.server_ts)
+      || !Array.isArray(changes) || changes.length !== prev.nodes.length) return null;
+  const nodes: HubState["nodes"] = [];
+  for (const [i, old] of prev.nodes.entries()) {
+    const next = changes[i];
+    if (!next || typeof next !== "object" || next.id !== old.id) return null;
+    const keys = Object.keys(next);
+    if (keys.some(k => !Object.hasOwn(old, k) || k === "__proto__" || k === "constructor")) return null;
+    nodes.push(keys.length === 1 ? old : { ...old, ...next });
+  }
+  const state = { ...prev, server_ts, nodes };
+  return isHubState(state) ? state : null;
 }
 
 export async function downloadBackup(): Promise<void> {
@@ -57,19 +82,96 @@ export async function downloadBackup(): Promise<void> {
   try { a.click(); } finally { window.setTimeout(() => URL.revokeObjectURL(a.href), 1000); }
 }
 
+type WindowData = AvailabilityHistory | LatencyHistory | NodeHistoryResponse;
+
+function reuseRows<T>(before: T[], next: T[], span: unknown): T[] {
+  if (!Array.isArray(span) || span.length !== 3 || !span.every(n => Number.isSafeInteger(n) && n >= 0))
+    throw new Error("invalid_history_span");
+  const [at, from, length] = span;
+  if (at > next.length || from + length > before.length) throw new Error("invalid_history_span");
+  return [...next.slice(0, at), ...before.slice(from, from + length), ...next.slice(at)];
+}
+
+// Only named arrays in the requested history can be patched. A range switch
+// or a cache miss always receives an ordinary full window (also on old hubs).
+function rebuildHistory(prev: WindowData, next: WindowData, spans: unknown): WindowData {
+  if (Array.isArray(spans)) {
+    if ("metrics" in next && "metrics" in prev && next.node_id === prev.node_id && next.range === prev.range)
+      return { ...next, metrics: reuseRows(prev.metrics, next.metrics, spans[0]) };
+    if ("buckets" in next && "buckets" in prev)
+      return { ...next, buckets: reuseRows(prev.buckets, next.buckets, spans[0]) };
+    if ("series" in next && "series" in prev && spans.length === next.series.length) {
+      return { ...next, series: next.series.map((line, i) => {
+        const old = prev.series[i];
+        if (old?.carrier !== line.carrier) throw new Error("invalid_history_carrier");
+        return { ...line, points: reuseRows(old.points, line.points, spans[i]) };
+      }) };
+    }
+  }
+  throw new Error("invalid_history_patch");
+}
+
+function historyReader<T extends WindowData>() {
+  // One base per chart type. Never reuse data based on a timestamp alone.
+  let saved: { url: string; revision: string; value: T } | undefined;
+  let generation = 0;
+  const read = async (url: string, signal?: AbortSignal): Promise<T> => {
+    const seq = ++generation;
+    const base = saved?.url === url ? saved : undefined;
+    const res = await jsonResponse(base ? url + "&since=" + base.revision : url, { signal, cache: "no-store" });
+    const revision = res.headers.get("X-Culse-Revision") || "";
+    const body = await res.json();
+    let value: T;
+    try {
+      if (body?.unchanged === true) {
+        if (!base || base.revision !== revision) throw new Error("invalid_history_revision");
+        value = base.value;
+      } else if (body && "_reuse" in body) {
+        if (!base) throw new Error("missing_history_base");
+        const { _reuse, ...next } = body;
+        value = rebuildHistory(base.value, next, _reuse) as T;
+      } else value = body;
+    } catch (err) {
+      if (seq === generation) saved = undefined;
+      throw err;
+    }
+    if (!signal?.aborted && seq === generation)
+      saved = /^[0-9a-f]{16}$/i.test(revision) ? { url, revision, value } : undefined;
+    return value;
+  };
+  return Object.assign(read, { clear: () => { ++generation; saved = undefined; } });
+}
+
+const metrics = historyReader<NodeHistoryResponse>();
+const availability = historyReader<AvailabilityHistory>();
+const latency = historyReader<LatencyHistory>();
+
 export const api = {
+  clearHistory() {
+    metrics.clear();
+    availability.clear();
+    latency.clear();
+  },
   getState: async (signal?: AbortSignal) => {
     const st = await jsonReq<unknown>("/api/state", { signal });
     if (!isHubState(st)) throw new Error("invalid_state");
     return st;
   },
   getHistory: (nodeId: string, range: HistoryRange, signal?: AbortSignal) =>
-    jsonReq<NodeHistoryResponse>(`/api/nodes/${encodeURIComponent(nodeId)}/history?range=${range}`, { signal }),
+    metrics(`/api/nodes/${encodeURIComponent(nodeId)}/history?range=m${range}`, signal),
+  getAvailability: (id: string, range: DurationRange, signal?: AbortSignal) =>
+    availability(`/api/nodes/${encodeURIComponent(id)}/history?range=up${range}`, signal),
+  getLatency: (id: string, range: LatencyRange, signal?: AbortSignal) =>
+    latency(`/api/nodes/${encodeURIComponent(id)}/history?range=p${range}`, signal),
+  getEvents: (node: string, range: DurationRange, kind: NodeEvent["kind"] | "", before: number, signal?: AbortSignal) =>
+    jsonReq<EventPage>("/api/admin/nodes/events?" + new URLSearchParams({ node, kind, range, before: String(before) }), { signal }),
+  batchLabels: (payload: { if_revision?: number; ids: string[]; group?: string; add_tags?: string[]; remove_tags?: string[] }) =>
+    jsonReq<{ ok: boolean }>("/api/admin/nodes/batch", { method: "POST", body: JSON.stringify(payload) }),
   login: (username: string, password: string) =>
     jsonReq<{ ok: boolean }>("/api/login", { method: "POST", body: JSON.stringify({ username, password }) }),
   logout: () => jsonReq<{ ok: boolean }>("/api/logout", { method: "POST", body: "{}" }),
   upsertNode: (payload: Record<string, unknown>) =>
-    jsonReq<{ ok: boolean; id: string; token?: string }>("/api/admin/nodes", {
+    jsonReq<{ ok: boolean; id: string; token?: string; revision?: number }>("/api/admin/nodes", {
       method: "POST",
       body: JSON.stringify(payload)
     }),
@@ -92,13 +194,13 @@ export const api = {
     jsonReq<{ ok: boolean; token: string }>(`/api/admin/nodes/${encodeURIComponent(id)}/token`, { method: "POST", body: "{}" }),
   deleteNode: (id: string) =>
     jsonReq<{ ok: boolean }>(`/api/admin/nodes/${encodeURIComponent(id)}`, { method: "DELETE" }),
-  savePings: (targets: Array<Record<string, unknown>>) =>
+  savePings: (targets: Array<Record<string, unknown>>, if_revision?: number) =>
     jsonReq<{ ok: boolean }>("/api/admin/pings", {
       method: "POST",
-      body: JSON.stringify({ targets })
+      body: JSON.stringify({ targets, if_revision })
     }),
   saveSettings: (payload: Record<string, unknown>) =>
-    jsonReq<{ ok: boolean }>("/api/admin/settings", {
+    jsonReq<{ ok: boolean; revision?: number }>("/api/admin/settings", {
       method: "POST",
       body: JSON.stringify(payload)
     }),
@@ -164,9 +266,10 @@ export function connectLiveStream(
   const open = (attempt: number) => {
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
     let ws: WebSocket;
-    try { ws = new WebSocket(proto + "//" + location.host + "/ws/live"); }
+    try { ws = new WebSocket(proto + "//" + location.host + "/ws/live?delta=1"); }
     catch { retry(attempt); return; }
     let lastStamp = -Infinity;
+    let baseline: HubState | undefined; // never share a baseline across sockets
     let firstFrameAt: number | undefined;
     let advancedAt = performance.now();
     // A single frame followed by disconnects must not keep retrying at the minimum delay.
@@ -196,7 +299,15 @@ export function connectLiveStream(
       if (!isCurrent(ws)) return;
       let data: unknown;
       try { data = JSON.parse(String(ev.data)); } catch { return; }
-      if (!isHubState(data) || data.server_ts <= lastStamp) return;
+      if (data && typeof data === "object" && "base_ts" in data) {
+        const next = applyLiveDelta(baseline, data as Record<string, unknown>);
+        if (!next) { retry(nextAttempt()); ws.close(); return; }
+        data = next;
+      }
+      if (!isHubState(data)) return;
+      // A resync can land in the same second as the handshake snapshot.
+      baseline = data;
+      if (data.server_ts <= lastStamp) return;
       lastStamp = data.server_ts;
       advancedAt = performance.now();
       firstFrameAt ??= advancedAt;

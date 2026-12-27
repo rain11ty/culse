@@ -57,6 +57,18 @@ let sharedIo: IntersectionObserver | null = null;
 let sharedRo: ResizeObserver | null = null;
 let visBound = false;
 
+/** Setting canvas.width or height clears the bitmap immediately. Draw the
+ * replacement before this frame is presented, including after a hidden resize. */
+function fitSpark(inst: SparkInst, resume = false): void {
+  if (!inst.visible || document.hidden) return;
+  const resized = syncCanvasSize(inst.cv, inst);
+  if (!resized && !resume) return;
+  inst.gradKey = "";
+  inst.lastFrameMs = 0;
+  inst.dirty = true;
+  if (paintSpark(inst, performance.now())) wakeSpark(inst);
+}
+
 function ensureObservers(): void {
   if (!sharedIo && typeof IntersectionObserver === "function") {
     sharedIo = new IntersectionObserver((entries) => {
@@ -64,13 +76,8 @@ function ensureObservers(): void {
         const inst = elToSpark.get(e.target);
         if (!inst) continue;
         inst.visible = e.isIntersecting;
-        if (inst.visible) {
-          inst.lastFrameMs = 0;
-          inst.dirty = true;
-          wakeSpark(inst);
-        } else {
-          activeSparks.delete(inst);
-        }
+        if (inst.visible) fitSpark(inst, true);
+        else activeSparks.delete(inst);
       }
       if (activeSparks.size === 0 && sharedRaf) {
         cancelAnimationFrame(sharedRaf);
@@ -82,12 +89,7 @@ function ensureObservers(): void {
     sharedRo = new ResizeObserver((entries) => {
       for (const e of entries) {
         const inst = elToSpark.get(e.target);
-        if (!inst) continue;
-        if (syncCanvasSize(inst.cv, inst)) {
-          inst.gradKey = "";
-          inst.dirty = true;
-          wakeSpark(inst);
-        }
+        if (inst) fitSpark(inst);
       }
     });
   }
@@ -97,12 +99,7 @@ function ensureObservers(): void {
       if (document.hidden) {
         if (sharedRaf) { cancelAnimationFrame(sharedRaf); sharedRaf = 0; }
       } else {
-        for (const inst of allSparks) {
-          if (!inst.visible) continue;
-          inst.lastFrameMs = 0;
-          inst.dirty = true;
-          wakeSpark(inst);
-        }
+        for (const inst of allSparks) fitSpark(inst, true);
       }
     });
   }
@@ -326,7 +323,7 @@ export function Spark({ a, b, cap, tick, hero = false }: SparkProps) {
     const inst: SparkInst = {
       cv, ctx, a, b, cap, tick, hero,
       w: 0, h: 0, dpr: 1,
-      visible: true,
+      visible: !sharedIo,
       cursor: tick,
       hasCursor: false,
       lastTick: tick,
@@ -342,13 +339,12 @@ export function Spark({ a, b, cap, tick, hero = false }: SparkProps) {
     };
     instRef.current = inst;
     allSparks.add(inst);
-    const restore = () => { inst.dirty = true; wakeSpark(inst); };
+    const restore = () => fitSpark(inst, true);
     cv.addEventListener("contextrestored", restore);
     elToSpark.set(cv, inst);
-    syncCanvasSize(cv, inst);
     sharedIo?.observe(cv);
     sharedRo?.observe(cv);
-    wakeSpark(inst);
+    if (!sharedIo) fitSpark(inst, true);
 
     return () => {
       sharedIo?.unobserve(cv);

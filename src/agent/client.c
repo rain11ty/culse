@@ -146,6 +146,7 @@ static culse_err_t ws_handshake(culse_conn_t *conn, const culse_url_t *u, const 
                      "Upgrade: websocket\r\n"
                      "Connection: Upgrade\r\n"
                      "Sec-WebSocket-Key: %s\r\n"
+                     CULSE_NET_HEADER ": " CULSE_NET_V1 "\r\n"
                      "Sec-WebSocket-Version: 13\r\n"
                      "User-Agent: %s\r\n"
                      "Authorization: Bearer %s\r\n"
@@ -223,7 +224,8 @@ static culse_err_t handle_hub_binary(const uint8_t *payload, size_t len,
                                      uint32_t *report_interval_ms,
                                      uint32_t *keepalive_ms,
                                      culse_tcping_worker_t *tcping_w,
-                                     culse_tcping_sched_t *tcping_fallback) {
+                                     culse_tcping_sched_t *tcping_fallback,
+                                     culse_collector_t *collector) {
     culse_wire_hdr_t hdr;
     if (culse_wire_peek_header(payload, len, &hdr) != CULSE_OK) {
         return CULSE_ERR_PROTO;
@@ -257,6 +259,12 @@ static culse_err_t handle_hub_binary(const uint8_t *payload, size_t len,
         if (culse_wire_decode_ping_config(payload, len, &hdr, &pcfg) != CULSE_OK) {
             return CULSE_ERR_PROTO;
         }
+        collector->net_v1 = pcfg.net_v1;
+        if (strcmp(collector->interfaces, pcfg.interfaces)) {
+            culse_strlcpy(collector->interfaces, sizeof(collector->interfaces), pcfg.interfaces);
+            collector->has_net_prev = false;
+            collector->inventory_ms = 0;
+        }
         /* Lazy-start TCPing worker thread only when at least 1 target is configured. */
         if (tcping_w != NULL && !tcping_w->initialized && pcfg.count > 0U) {
             (void)culse_tcping_worker_start(tcping_w);
@@ -266,7 +274,7 @@ static culse_err_t handle_hub_binary(const uint8_t *payload, size_t len,
         } else if (tcping_fallback != NULL) {
             culse_tcping_update_config(tcping_fallback, &pcfg);
         }
-        CULSE_LOGI("agent", "updated read-only TCPing config (%u target(s))", pcfg.count);
+        CULSE_LOGI("agent", "updated read-only probe config (%u target(s))", pcfg.count);
         return CULSE_OK;
     }
 
@@ -378,7 +386,7 @@ culse_err_t culse_agent_run_session(const culse_agent_opts_t *opts,
 
             if (wf.opcode == CULSE_WS_OP_BINARY) {
                 err = handle_hub_binary(pl, wf.payload_len, &state, &report_interval, &keepalive_ms,
-                                        &tcping_w, &tcping_fallback);
+                                        &tcping_w, &tcping_fallback, &collector);
             } else if (wf.opcode == CULSE_WS_OP_PING) {
                 err = send_ws_frame(conn, CULSE_WS_OP_PONG, pl, wf.payload_len);
             } else if (wf.opcode == CULSE_WS_OP_CLOSE) {
