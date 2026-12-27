@@ -413,9 +413,13 @@
   .p9 .sheet-f .arm-g {flex:0 0 100%;justify-content:space-between}
 }
 
-@media(max-width:470px) {
+/* Only the button sizes the action column. Long help text and errors have
+   a row of their own, so the adjacent database size cannot collapse. */
+.p9 .data-settings {grid-template-columns:minmax(0,1fr) minmax(92px,max-content) max-content}
+.p9 .backup-summary {grid-column:1/-1;min-width:0;margin-bottom:14px;overflow-wrap:anywhere}
+@media(max-width:600px) {
   .p9 .data-settings .field:first-child {grid-column:1/-1}
-  .p9 .data-settings {grid-template-columns:minmax(0,1fr) auto}
+  .p9 .data-settings {grid-template-columns:minmax(0,1fr) max-content;column-gap:10px}
 }
 @media(max-width:360px) {
   .p9 .detail .charts-h .seg > button {flex:1 1 auto;padding-inline:2px;font-size:11.5px}

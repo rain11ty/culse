@@ -858,7 +858,8 @@ for (const lang of languages) describe(`node monitoring [${lang}]`, () => {
     for (const [path,ready] of [["/node/de-01",".t10-plot"],["/admin/settings",".p9-line"],["/admin/alerts",".r7-sheet"]]) {
       await open(path,ready,320);
       if (path.endsWith("alerts")) await click(".r7-entry:has(#rule-network) .r7-disclose");
-      for (const w of [320,375,390,768,1024]) {
+      const widths = path.endsWith("settings") ? [320,350,375,390,470,471,600,601,768,1024,1280] : [320,375,390,768,1024];
+      for (const w of widths) {
         await page.setViewport(w,840,1);
         await wait(60);
         await checkWidth();
@@ -866,6 +867,21 @@ for (const lang of languages) describe(`node monitoring [${lang}]`, () => {
           return [...document.querySelectorAll(".g-k,.hb-title,.r7-pair,.charts-h,.data-settings .field,.t10-time")]
             .filter(n=>n.offsetWidth>0 && n.scrollWidth>n.clientWidth+3).map(n=>n.className);`);
         assert.deepEqual(clipped,[],path+" "+w);
+        if (path.endsWith("settings")) {
+          // A zero-width grid item evades the generic visible-overflow test.
+          const fit = await page.eval(`
+            const grid = document.querySelector(".data-settings");
+            const size = grid.querySelector("output:not(.pick)");
+            const button = grid.querySelector("button").getBoundingClientRect();
+            const text = document.createRange();
+            text.selectNodeContents(size);
+            const value = text.getBoundingClientRect();
+            return value.width > 0 && value.width <= size.clientWidth + 1 && size.scrollWidth <= size.clientWidth + 1 &&
+              button.width > 0 && button.right <= grid.getBoundingClientRect().right + 1 &&
+              (value.right + 4 <= button.left || value.bottom + 4 <= button.top);
+          `);
+          assert.ok(fit, "database size remains readable beside the backup action at " + w);
+        }
       }
     }
     assert.deepEqual(page.errors,[]);

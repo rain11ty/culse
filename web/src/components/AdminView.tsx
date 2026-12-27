@@ -894,14 +894,16 @@ function SettingsAdmin({ hub, trail, wsLive, onRefresh, onPasswordChange }: Omit
 
         <Sec title={t.data}>
           <div class="fg data-settings">
-            <Cell label={t.dataDir} w={2}><output class="calc line pick">{site.data_dir || "—"}</output></Cell>
+            <Cell label={t.dataDir}><output class="calc line pick">{site.data_dir || "—"}</output></Cell>
             <Cell label={t.database}><output class="calc">{fmtBytes(site.sqlite_bytes)}</output></Cell>
             <Cell>
               <ActionButton action={backup} done={t.backup} onClick={() => void backup.run(downloadBackup)}><Icon name="download" size={14} />{t.backup}</ActionButton>
+            </Cell>
+            <div class="backup-summary">
               <p class="sec-help">{opsText().inventory(hub.nodes.length,hub.ping_targets.length,hub.version ?? "—")}</p>
               <p class="sec-help">{opsText().backup}</p>
               {backup.phase === "failed" && <p class="note err" role="alert">{backup.message}</p>}
-            </Cell>
+            </div>
           </div>
         </Sec>
 
