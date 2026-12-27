@@ -181,8 +181,9 @@ static bool json_values_valid(yyjson_val *v) {
     if (yyjson_is_obj(v)) {
         if (yyjson_obj_size(v) > 128U) return false;
         yyjson_obj_foreach(v, idx, max, key, item) {
-            if (strlen(yyjson_get_str(key)) != yyjson_get_len(key) ||
-                yyjson_obj_get(v, yyjson_get_str(key)) != item ||
+            const char *name = yyjson_get_str(key);
+            if (!name || strlen(name) != yyjson_get_len(key) ||
+                yyjson_obj_get(v, name) != item ||
                 !json_values_valid(item)) return false;
         }
     } else if (yyjson_is_arr(v)) {

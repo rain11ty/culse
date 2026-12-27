@@ -47,6 +47,15 @@ async function openBoardIn(lang) {
   }
 }
 
+/** Measure the expanded editor after layout settles, even with slow frames or reduced motion. */
+async function openEditorFold() {
+  await page.waitFor("document.querySelector('.fold-b')");
+  await page.eval("await document.fonts.ready;");
+  await page.click(".fold-b");
+  await page.waitFor(`document.querySelector('.fold-b[aria-expanded="true"]') &&
+    document.querySelector('.fold.open > .fold-c')?.getAnimations().length === 0`);
+}
+
 /**
  * Every piece of UI copy on the page that still contains CJK once user data (node and target names,
  * remarks) has been taken out: visible text plus the accessible names, hints and placeholders.
@@ -106,10 +115,10 @@ function auditElementNotClipped(el, includeFocusRing) {
     if (clipX || clipY) {
       const pr = cur.getBoundingClientRect();
       if (clipY && (vis.top < pr.top - 0.5 || vis.bottom > pr.bottom + 0.5)) {
-        return { ok: false, reason: "vertical-clip by ." + cur.className, vis, pr };
+        return { ok: false, reason: "vertical-clip by ." + cur.className, vis, pr: pr.toJSON() };
       }
       if (clipX && (vis.left < pr.left - 0.5 || vis.right > pr.right + 0.5)) {
-        return { ok: false, reason: "horizontal-clip by ." + cur.className, vis, pr };
+        return { ok: false, reason: "horizontal-clip by ." + cur.className, vis, pr: pr.toJSON() };
       }
     }
     cur = cur.parentElement;
@@ -429,9 +438,7 @@ for (const LANG of LANGS) describe(`culse E2E UI/UX & Performance Invariants [${
 
     // Visit NodeEditor, open the traffic correction Fold & DateField calendar, audit clipping at Desktop + Mobile 375px
     await page.click('.p9-nodes .p9-actions a:last-child');
-    await page.waitFor("document.querySelector('.fold-b')");
-    await page.click(".fold-b");
-    await sleep(300); // wait for 240ms grid-template-rows reveal
+    await openEditorFold();
 
     for (const vp of [VIEWPORTS[0], VIEWPORTS[3]]) {
       await page.setViewport(vp.w, vp.h, 2);
@@ -1113,8 +1120,7 @@ describe("culse E2E I18N", () => {
     await page.goto(`${hub.url}/admin/nodes`);
     await page.waitFor("document.querySelector('.p9-nodes')");
     await page.click(".p9-nodes .p9-actions a:last-child");
-    await page.waitFor("document.querySelector('.fold-b')");
-    await page.click(".fold-b");
+    await openEditorFold();
     await page.click(".date-b");
     await page.waitFor("document.querySelector('.cal')");
     await check("node editor (fold + calendar open)");
