@@ -13,6 +13,7 @@ export const alertHistory = defineMessages({
   kind: {
     node_offline: "节点离线", node_recovered: "恢复上线", node_expiry: "临近到期",
     traffic_threshold: "周期流量预警", traffic_daily_limit: "当日流量超限",
+    maintenance_end: "维护结束仍有异常",
     network_high: "网络质量异常", network_recovered: "网络质量恢复",
     resource_high: "资源超限", resource_recovered: "资源恢复", test: "测试通知",
     traffic_daily: "流量日报", traffic_weekly: "流量周报", traffic_monthly: "流量月报"
@@ -32,6 +33,7 @@ export const alertHistory = defineMessages({
   kind: {
     node_offline: "Node offline", node_recovered: "Back online", node_expiry: "Expiring soon",
     traffic_threshold: "Cycle usage alert", traffic_daily_limit: "Daily limit exceeded",
+    maintenance_end: "Still affected after maintenance",
     network_high: "Network degraded", network_recovered: "Network recovered",
     resource_high: "High usage", resource_recovered: "Usage recovered", test: "Test message",
     traffic_daily: "Daily traffic", traffic_weekly: "Weekly traffic", traffic_monthly: "Monthly traffic"

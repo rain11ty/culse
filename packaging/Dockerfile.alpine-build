@@ -1,20 +1,6 @@
 # syntax=docker/dockerfile:1
-FROM --platform=$BUILDPLATFORM node:26-alpine@sha256:5f34ae846dc28d3666d2929d94301a3cf79ca946c36f467525ee869dfb171e33 AS web-builder
-
-WORKDIR /web
-COPY scripts/pnpm/package*.json /tools/
-RUN npm ci --prefix /tools --ignore-scripts --no-audit --no-fund
-ENV PATH="/tools/node_modules/.bin:$PATH"
-COPY web/package.json web/pnpm-lock.yaml web/pnpm-workspace.yaml web/tsconfig.json web/vite.config.ts web/index.html ./
-RUN pnpm install --frozen-lockfile
-COPY packaging/install.sh /packaging/install.sh
-COPY web/scripts ./scripts
-COPY web/src ./src
-RUN mkdir -p /src/hub \
-    && pnpm typecheck \
-    && pnpm build
-
-FROM alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e AS builder
+ARG AGENT_BUNDLE=embedded-agents
+FROM alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e AS native
 
 RUN apk add --no-cache \
     gcc \
@@ -38,6 +24,39 @@ COPY src ./src
 COPY third_party ./third_party
 COPY tests ./tests
 COPY scripts ./scripts
+
+# Default builds ship their native Agent. To package both architectures,
+# provide a trusted BuildKit context and set AGENT_BUNDLE (see README).
+FROM native AS agent-build
+ARG TARGETARCH
+RUN make STATIC=1 OPT=-Os HAVE_SQLITE3=1 HAVE_MBEDTLS=1 HAVE_MAXMINDDB=1 build/culse-agent check-symbols \
+    && mkdir /agents && strip -o "/agents/culse-agent-linux-$TARGETARCH" build/culse-agent
+
+FROM scratch AS embedded-agents
+COPY --from=agent-build /agents/ /
+
+FROM ${AGENT_BUNDLE} AS agent-bundle
+
+FROM --platform=$BUILDPLATFORM node:26-alpine@sha256:5f34ae846dc28d3666d2929d94301a3cf79ca946c36f467525ee869dfb171e33 AS web-builder
+
+WORKDIR /web
+COPY scripts/pnpm/package*.json /tools/
+RUN npm ci --prefix /tools --ignore-scripts --no-audit --no-fund
+ENV PATH="/tools/node_modules/.bin:$PATH"
+COPY web/package.json web/pnpm-lock.yaml web/pnpm-workspace.yaml web/tsconfig.json web/vite.config.ts web/index.html ./
+RUN pnpm install --frozen-lockfile
+COPY packaging/install.sh /packaging/install.sh
+COPY web/scripts ./scripts
+COPY web/src ./src
+COPY --from=agent-bundle / /agents/
+ARG VITE_PUBLIC_HUB
+ARG VITE_ADMIN_LOOPBACK_ONLY
+ENV CULSE_AGENT_DIR=/agents
+RUN mkdir -p /src/hub \
+    && pnpm typecheck \
+    && pnpm build
+
+FROM native AS builder
 COPY --from=web-builder /src/hub/embed_assets.c ./src/hub/embed_assets.c
 
 # Build fully static musl binaries with embedded Preact UI + SQLite + mbedTLS 4 (PSA) + libmaxminddb

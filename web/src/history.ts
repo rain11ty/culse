@@ -64,6 +64,16 @@ export function spanReading(points: Reading[], span?: LossSpan): Reading {
   return { sent, answered, ms: answered ? sum / answered : null };
 }
 
+/** A slot with only timeouts is observed. A gap is not a loss. Projecting today's
+ * interval onto older configurations would invent an expected number of packets. */
+export function observed(points: Reading[], span?: LossSpan) {
+  const first = span?.first ?? 0, last = span?.last ?? points.length - 1;
+  const bins = last - first + 1;
+  let missing = 0;
+  for (let i = first; i <= last; i++) if (!points[i].sent) ++missing;
+  return { bins, missing, coverage: bins ? 100 * (bins - missing) / bins : 0 };
+}
+
 export function latencySeries(h: LatencyHistory) {
   if (!Array.isArray(h.series) || !Number.isInteger(h.count) || h.count <= 0 || h.count > 366 ||
       !Number.isFinite(h.start) || !Number.isFinite(h.step) || h.step <= 0) return [];

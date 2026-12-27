@@ -163,9 +163,16 @@ typedef struct {
     bool report;
 } alert_delivery_t;
 
+typedef struct {
+    char client[64];
+    uint64_t start_ms;
+    unsigned failures;
+} enroll_limit_t;
+
 struct culse_hub {
     culse_config_t   cfg;                /* [hub] keys from culse.ini + everything loaded from SQLite */
     culse_auth_t     auth;
+    enroll_limit_t    enroll_limits[32]; /* Independent of administrator login throttling. */
     culse_storage_t *storage;
     culse_geoip_t   *geoip;
     uint64_t         cached_sqlite_bytes;
@@ -209,6 +216,7 @@ struct culse_hub {
     uint64_t         flush_retry_at_ms; /* no automatic flush before this while they fail */
     int64_t          last_rollup_utc;
     uint64_t         last_renew_ms;
+    uint64_t         last_ops_ms;
     uint64_t         last_sweep_ms;
     report_delivery_t deliveries[CULSE_ALERT_QUEUE_CAP];
     size_t            delivery_count;
@@ -254,6 +262,21 @@ void hub_check_reports(culse_hub_t *hub, int64_t now_utc);
 void hub_poll_deliveries(culse_hub_t *hub);
 void hub_drop_deliveries(culse_hub_t *hub, const char *node_id);
 
+static inline bool hub_quiet(const culse_node_cfg_t *node) {
+    return node && (node->mute_until || node->access_state == CULSE_ACCESS_PAUSED);
+}
+bool hub_maintenance(culse_hub_t *hub, culse_node_cfg_t *node, int64_t until, int64_t now);
+int64_t hub_forecast(culse_hub_t *hub, const culse_node_cfg_t *node, culse_node_live_t *lv, int64_t now);
+void hub_forecast_tick(culse_hub_t *hub, int64_t now);
+void hub_operations_tick(culse_hub_t *hub, int64_t now, uint64_t ms);
+void hub_access_event(culse_hub_t *hub, const char *id, const char *action);
+bool hub_pause_agent(culse_hub_t *hub, culse_node_cfg_t *node);
+void hub_first_report(culse_hub_t *hub, culse_node_cfg_t *node);
+void hub_clear_alarm_routes(culse_hub_t *hub, culse_node_live_t *lv);
+bool hub_notify_summary(culse_hub_t *hub, culse_node_live_t *lv, bool offline, const char *text, int64_t now);
+void hub_flush_quality(culse_hub_t *hub, uint64_t ms);
+bool hub_notify_group(culse_hub_t *hub, culse_node_live_t **nodes, size_t count, unsigned k,
+                      const char *detail, const char *message);
 void hub_check_quality(culse_hub_t *hub, culse_node_live_t *lv, const culse_ping_cfg_t *p,
                        const culse_ping_sample_t *sample, int64_t now, uint64_t ms);
 void hub_refresh_quality(culse_hub_t *hub, bool thresholds_changed);
@@ -314,6 +337,7 @@ void hub_http_dispatch(culse_hub_t *hub, hub_conn_t *c, const culse_http_req_t *
 void hub_req_client_ip(const hub_conn_t *c, const culse_http_req_t *req, char *out, size_t cap);
 void hub_req_agent_ip(const hub_conn_t *c, const culse_http_req_t *req, char *out, size_t cap);
 bool hub_req_is_admin(culse_hub_t *hub, const culse_http_req_t *req);
+bool hub_require_private_channel(culse_hub_t *hub, hub_conn_t *c, const culse_http_req_t *req);
 yyjson_doc *hub_read_json(const char *body, size_t body_len);
 bool hub_revision_matches(culse_hub_t *hub, hub_conn_t *c, yyjson_val *root, uint64_t revision);
 bool hub_icmp_compatible(culse_hub_t *hub, const culse_config_t *cfg, const culse_node_cfg_t *node);
@@ -323,8 +347,13 @@ void hub_kdf_note(culse_hub_t *hub, uint64_t runs_before);
 /* http_admin.c: the routes under /api/admin/, and the jobs they start */
 bool hub_node_policy(const culse_config_t *cfg, culse_node_cfg_t *n, yyjson_val *root);
 void hub_admin_node_batch(culse_hub_t *hub, hub_conn_t *c, const hub_http_ctx_t *x);
+char *hub_guest_preview(culse_hub_t *hub, const culse_node_cfg_t *draft);
+void hub_admin_node_preview(culse_hub_t *hub, hub_conn_t *c, const hub_http_ctx_t *x);
 void hub_admin_node_save(culse_hub_t *hub, hub_conn_t *c, const hub_http_ctx_t *x);
 void hub_admin_node_traffic(culse_hub_t *hub, hub_conn_t *c, const hub_http_ctx_t *x);
+bool hub_rotate_node_token(culse_hub_t *hub, culse_node_cfg_t *nc, char token[128]);
+void hub_admin_operations(culse_hub_t *hub, hub_conn_t *c, const hub_http_ctx_t *x);
+void hub_admin_enrollment(culse_hub_t *hub, hub_conn_t *c, const hub_http_ctx_t *x);
 void hub_admin_node_token(culse_hub_t *hub, hub_conn_t *c, const hub_http_ctx_t *x);
 void hub_admin_node_delete(culse_hub_t *hub, hub_conn_t *c, const hub_http_ctx_t *x);
 void hub_admin_settings(culse_hub_t *hub, hub_conn_t *c, const hub_http_ctx_t *x);

@@ -1,3 +1,4 @@
+import type { GrantResult } from "./enrollment";
 import type {
   AlertChannels, AlertEvent, AvailabilityHistory, DurationRange, EventPage, HistoryRange, HubState,
   LatencyHistory, LatencyRange, NodeEvent, NodeHistoryResponse
@@ -167,11 +168,24 @@ export const api = {
     jsonReq<EventPage>("/api/admin/nodes/events?" + new URLSearchParams({ node, kind, range, before: String(before) }), { signal }),
   batchLabels: (payload: { if_revision?: number; ids: string[]; group?: string; add_tags?: string[]; remove_tags?: string[] }) =>
     jsonReq<{ ok: boolean }>("/api/admin/nodes/batch", { method: "POST", body: JSON.stringify(payload) }),
-  login: (username: string, password: string) =>
-    jsonReq<{ ok: boolean }>("/api/login", { method: "POST", body: JSON.stringify({ username, password }) }),
+  login: (username: string, password: string, code?: string) =>
+    jsonReq<{ ok: boolean }>("/api/login", { method: "POST", redirect: "error", body: JSON.stringify({ username, password, code }) }),
+  factor: (signal?: AbortSignal) =>
+    jsonReq<{ enabled: boolean; supported: boolean; remaining: number }>("/api/admin/mfa",
+      { signal, cache: "no-store", redirect: "error" }),
+  updateFactor: (action: "begin" | "enable" | "renew" | "disable" | "cancel", password?: string, code?: string, signal?: AbortSignal) =>
+    jsonReq<{ secret?: string; codes?: string[] }>("/api/admin/mfa", {
+      method: "POST", cache: "no-store", redirect: "error", signal, body: JSON.stringify({ action, password, code })
+    }),
   logout: () => jsonReq<{ ok: boolean }>("/api/logout", { method: "POST", body: "{}" }),
+  previewNode: (body: string, signal: AbortSignal) =>
+    jsonReq<HubState>("/api/admin/nodes/preview", { method:"POST", redirect:"error", cache:"no-store", body, signal }),
+  nodeOperation: (id: string, if_revision: number | undefined, operation: { mute_until:number } | { pause:true }) =>
+    jsonReq<{ ok: boolean; revision?: number }>(`/api/admin/nodes/${encodeURIComponent(id)}/operations`, {
+      method: "POST", redirect: "error", body: JSON.stringify({ ...operation, if_revision })
+    }),
   upsertNode: (payload: Record<string, unknown>) =>
-    jsonReq<{ ok: boolean; id: string; token?: string; revision?: number }>("/api/admin/nodes", {
+    jsonReq<GrantResult & { ok: boolean; id: string; token?: string; revision?: number }>("/api/admin/nodes", {
       method: "POST",
       body: JSON.stringify(payload)
     }),
@@ -189,6 +203,18 @@ export const api = {
   /** Starts a background download of an MMDB into the hub's data directory; progress arrives in site.mmdb_dl. */
   downloadMmdb: (url: string) =>
     jsonReq<{ ok: boolean }>("/api/admin/geoip/download", { method: "POST", body: JSON.stringify({ url }) }),
+  enrollment: (id: string, signal: AbortSignal) =>
+    jsonReq<{ ref: string; expires_in: number }>(`/api/admin/nodes/${encodeURIComponent(id)}/enrollment`, {
+      cache: "no-store", signal
+    }),
+  issueEnrollment: (id: string) =>
+    jsonReq<GrantResult>(`/api/admin/nodes/${encodeURIComponent(id)}/enrollment`, {
+      method: "POST", body: "{}", cache: "no-store", signal: AbortSignal.timeout(15000)
+    }),
+  revokeEnrollment: (id: string, ref: string) =>
+    jsonReq<{ ok: boolean }>(`/api/admin/nodes/${encodeURIComponent(id)}/enrollment`, {
+      method: "DELETE", body: JSON.stringify({ ref }), cache: "no-store", signal: AbortSignal.timeout(15000)
+    }),
   /** Replaces a node's token: the old one stops working at once and the node's agent is disconnected. */
   reissueToken: (id: string) =>
     jsonReq<{ ok: boolean; token: string }>(`/api/admin/nodes/${encodeURIComponent(id)}/token`, { method: "POST", body: "{}" }),

@@ -1,12 +1,17 @@
 #!/bin/sh
 # Culse Linux installer. Run as root, with a pinned download or a trusted local build.
+set +x
 set -eu
 umask 077
 export LC_ALL=C
 
 ROLE=agent INIT_SYS=auto HUB_URL='' TOKEN='' TOKEN_MODE='' TOKEN_FILE=''
+JOIN_PROMPT=0
 LISTEN=127.0.0.1:28080 BINARY_SRC='' VERSION=v0.2.0 EXPECTED=''
 INSTALL_DIR=/usr/local/bin
+# Filled only by the trusted web build and pinned by the installer digest.
+BUNDLE_AMD64=''
+BUNDLE_ARM64=''
 die() { printf '%s\n' "$*" >&2; exit 1; }
 usage() {
     cat <<EOF
@@ -15,6 +20,8 @@ Usage: $0 [--role agent|hub] [--init auto|systemd|openrc]
   --token-prompt          Read a token interactively with terminal echo disabled
   --token-file PATH       Read a token from a private file
   --token-stdin           Read a token from standard input (when using a script file)
+  --enroll-stdin          Redeem a single-use grant with the bundled, pinned Agent
+  --enroll-prompt         Prompt for a single-use grant without terminal echo
   --listen ADDR:PORT      New hub address, default 127.0.0.1:28080, IPv6 example [::1]:28080
   --binary PATH           Trusted local executable instead of an upstream download
   --version TAG           Exact upstream release, default v0.2.0
@@ -28,7 +35,8 @@ token_mode() {
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --help|-h) usage; exit 0 ;;
-        --token-stdin|--token-prompt) token_mode "$1"; shift; continue ;;
+        --enroll-prompt) token_mode --enroll-stdin; JOIN_PROMPT=1; shift; continue ;;
+        --token-stdin|--token-prompt|--enroll-stdin) token_mode "$1"; shift; continue ;;
         --role|--init|--hub|--listen|--binary|--version|--sha256|--token|--token-file)
             [ "$#" -ge 2 ] || die "Missing option value" ;;
         *) die "Unknown option. Run with --help." ;;
@@ -58,7 +66,7 @@ case "$VERSION" in ''|.|..|latest|*[!A-Za-z0-9._-]*) die "Specify an exact relea
 case "$EXPECTED" in *[!0-9a-fA-F]*) die "Invalid --sha256" ;; esac
 [ -z "$EXPECTED" ] || [ "${#EXPECTED}" -eq 64 ] || die "Invalid --sha256 length"
 if [ "$ROLE" = agent ]; then
-    [ -n "$TOKEN_MODE" ] || die "Select --token-prompt, --token-stdin or --token-file"
+    [ -n "$TOKEN_MODE" ] || die "Select --enroll-stdin, --enroll-prompt, --token-prompt, --token-stdin or --token-file"
     case "$HUB_URL" in
         wss://?*|ws://127.0.0.1[:/]*|ws://localhost[:/]*|ws://\[::1\][:/]*) ;;
         *) die "Use --hub wss://host/ws/agent (plain ws is limited to loopback)" ;;
@@ -101,9 +109,20 @@ fi
 case "$(uname -m)" in x86_64|amd64) ARCH=amd64 ;; aarch64|arm64) ARCH=arm64 ;; *) die "Unsupported architecture" ;; esac
 
 BIN_NAME=culse-$ROLE
+if [ "$TOKEN_MODE" = --enroll-stdin ]; then
+    [ -z "$BINARY_SRC$EXPECTED" ] && [ "$VERSION" = v0.2.0 ] || die "Cannot override the bundled Agent"
+    case "$HUB_URL" in wss://?*/ws/agent) ;; *) die "Enrollment requires a secure Hub address" ;; esac
+    authority=${HUB_URL#wss://}
+    authority=${authority%/ws/agent}
+    case "$authority" in ''|*[!A-Za-z0-9.:\[\]-]*) die "Invalid enrollment host" ;; esac
+    ORIGIN=https://$authority
+    case "$ARCH" in amd64) EXPECTED=$BUNDLE_AMD64 ;; arm64) EXPECTED=$BUNDLE_ARM64 ;; esac
+    case "$EXPECTED" in ''|*[!0-9a-f]*) die "No verified Agent bundled for $ARCH" ;; esac
+    [ "${#EXPECTED}" -eq 64 ] || die "Invalid bundled digest"
+fi
 TARGET_BIN=$INSTALL_DIR/$BIN_NAME
 WORK=$(mktemp -d /var/tmp/culse-install.XXXXXXXX)
-TTY_STATE='' TMP='' ACTIVATING=0 WAS_ACTIVE=0 WAS_ENABLED=0
+TTY_STATE='' TMP='' ACTIVATING=0 WAS_ACTIVE=0 WAS_ENABLED=0 REDEEMED=0
 # $WORK is private. Record only paths chosen here, never strings supplied by the user.
 : > "$WORK/changes"
 cleanup() {
@@ -112,6 +131,9 @@ cleanup() {
     set +e
     if [ -n "$TTY_STATE" ]; then stty "$TTY_STATE" </dev/tty; fi
     if [ -n "$TMP" ]; then rm -f -- "$TMP"; fi
+    if [ "$status" -ne 0 ] && [ "$REDEEMED" = 1 ]; then
+        echo "Code already redeemed. Local rollback cannot restore the old Hub token. Request a new command." >&2
+    fi
     if [ "$status" -ne 0 ] && [ -s "$WORK/changes" ]; then
         echo "Installation failed. Restoring previous files." >&2
         if [ "$ACTIVATING" = 1 ]; then
@@ -145,7 +167,29 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 
-if [ -n "$BINARY_SRC" ]; then
+if [ "$TOKEN_MODE" = --enroll-stdin ]; then
+    unset JOIN_CODE
+    if [ "$JOIN_PROMPT" = 1 ]; then
+        TTY_STATE=$(stty -g </dev/tty) || die "Enrollment requires an interactive terminal"
+        stty -echo </dev/tty || die "Unable to disable terminal echo"
+        printf 'Registration code: ' >/dev/tty
+        IFS= read -r JOIN_CODE </dev/tty || die "Missing enrollment code"
+        stty "$TTY_STATE" </dev/tty
+        TTY_STATE=''
+        printf '\n' >/dev/tty
+    else
+        IFS= read -r JOIN_CODE || die "Missing enrollment code"
+    fi
+    case "$JOIN_CODE" in culse_join_*) ;; *) die "Invalid enrollment code" ;; esac
+    case "${JOIN_CODE#culse_join_}" in *[!0-9a-f]*) die "Invalid enrollment code" ;; esac
+    [ "${#JOIN_CODE}" -eq 75 ] || die "Invalid enrollment code length"
+    # Never follow redirects. The downloaded file must also match the digest
+    # built into this exact installer, even if a public asset cache is stale.
+    status=$(curl -q --proto '=https' --tlsv1.2 --compressed -sS --connect-timeout 10 \
+        --max-time 120 --max-filesize 4194304 --output "$WORK/bin" --write-out '%{http_code}' \
+        "$ORIGIN/assets/culse-agent-linux-$ARCH-$EXPECTED.bin") || die "Agent download failed"
+    [ "$status" = 200 ] || die "Agent unavailable (HTTP $status)"
+elif [ -n "$BINARY_SRC" ]; then
     [ -f "$BINARY_SRC" ] && [ ! -L "$BINARY_SRC" ] || die "Invalid local binary"
     cp -- "$BINARY_SRC" "$WORK/bin"
 else
@@ -168,7 +212,7 @@ fi
 chmod 0700 "$WORK/bin"
 "$WORK/bin" --version 2>&1 | grep -q "^$BIN_NAME " || die "Binary does not match --role"
 
-if [ "$ROLE" = agent ]; then
+if [ "$ROLE" = agent ] && [ "$TOKEN_MODE" != --enroll-stdin ]; then
     case "$TOKEN_MODE" in
         --token-file)
             [ -f "$TOKEN_FILE" ] && [ ! -L "$TOKEN_FILE" ] || die "Invalid token file"
@@ -217,6 +261,9 @@ else
     [ ! -e "/etc/runlevels/default/$BIN_NAME" ] || WAS_ENABLED=1
 fi
 
+if [ "$TOKEN_MODE" = --enroll-stdin ] && [ "$WAS_ACTIVE" = 1 ]; then
+    die "An Agent is running. Stop it before reinstalling."
+fi
 if [ "$ROLE" = agent ]; then ACCOUNT=culse-agent; else ACCOUNT=culse; fi
 ETC=/etc/$ACCOUNT
 [ ! -L "$ETC" ] && [ ! -L "$INSTALL_DIR" ] || die "Refusing a symlinked directory"
@@ -234,6 +281,30 @@ mkdir -p "$ETC"
 chown "root:$ACCOUNT" "$ETC"
 chmod 0750 "$ETC"
 if [ "$ROLE" = agent ]; then
+    if [ "$TOKEN_MODE" = --enroll-stdin ]; then
+        safe_file "$ETC/agent.token"
+        safe_file "$ETC/agent.env"
+        printf 'CULSE_HUB=%s\n' "$HUB_URL" > "$WORK/env"
+        # The secret header arrives via stdin. Never retry a single-use POST,
+        # follow a redirect or print its response (including error responses).
+        status=$(printf 'Authorization: Bearer %s\n' "$JOIN_CODE" |
+            curl -q --proto '=https' --tlsv1.2 -sS --connect-timeout 10 --max-time 30 \
+                --max-filesize 1024 --header @- --data '' --output "$WORK/token" \
+                --write-out '%{http_code}' "$ORIGIN/api/agent/enroll") ||
+            die "Enrollment interrupted. Request a new command."
+        unset JOIN_CODE
+        case "$status" in
+            200) REDEEMED=1 ;;
+            401) die "Code expired, used or revoked. Request a new command." ;;
+            429) die "Enrollment rate limited. Try again later." ;;
+            *) die "Enrollment failed (HTTP $status). Check the HTTPS proxy and request a new command." ;;
+        esac
+        if [ "$(wc -c < "$WORK/token")" -ne 73 ] ||
+            ! grep -Eq '^culse_tk_[0-9a-f]{64}$' "$WORK/token"; then
+            die "Invalid enrollment response. Request a new command."
+        fi
+        printf '\n' >>"$WORK/token"
+    fi
     publish token "$ETC/agent.token" root:culse-agent 0640
     publish env "$ETC/agent.env" root:culse-agent 0640
 else

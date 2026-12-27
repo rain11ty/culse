@@ -32,6 +32,80 @@ test "$(stat -c '%a:%U' /etc/culse)" = '750:root'
 test "$(stat -c '%a:%U' /etc/culse/private)" = '700:culse'
 grep -qx 'listen_addr = ::' /etc/culse/culse.ini
 grep -qx restart /tmp/ops
+# Enrollment downloads a pinned binary before redeeming, without putting
+# either bearer on curl's command line. No network or real credentials.
+digest=$(sha256sum /tmp/bin/agent | cut -d ' ' -f 1)
+sed "s/^BUNDLE_AMD64=.*/BUNDLE_AMD64='$digest'/;s/^BUNDLE_ARM64=.*/BUNDLE_ARM64='$digest'/" /installer.sh >/joined.sh
+cat >/tmp/bin/curl <<'CURL'
+#!/bin/sh
+set -eu
+test "$1" = -q
+case "$*" in *culse_join_*|*culse_tk_*|*--location*|*--insecure*|*--retry*) exit 2 ;; esac
+out='' mode='' hdr=''
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --output) out=$2; shift ;;
+        --header) hdr=$2; shift ;;
+        https://probe.invalid/assets/culse-agent-linux-*.bin) mode=asset ;;
+        https://probe.invalid/api/agent/enroll) mode=issue ;;
+    esac
+    shift
+done
+test -n "$out"
+case "$mode" in
+    asset)
+        cp /tmp/bin/agent "$out"
+        if [ -e /tmp/tamper ]; then echo 'modified' >>"$out"; fi ;;
+    issue)
+        test "$hdr" = '@-'
+        IFS= read -r line
+        test "$line" = "Authorization: Bearer culse_join_$(printf '%064d' 7)"
+        echo hit >>/tmp/exchanges
+        if [ -e /tmp/redirect ]; then printf 307; exit 0; fi
+        if [ -e /tmp/denied ]; then printf 401; exit 0; fi
+        if [ -e /tmp/bad ]; then printf 'not a token' >"$out"
+        else printf 'culse_tk_%064d' 8 >"$out"; fi ;;
+    *) exit 2 ;;
+esac
+printf 200
+CURL
+chmod 755 /tmp/bin/curl
+join_node() {
+    printf 'culse_join_%064d\n' 7 | sh /joined.sh --init systemd --hub wss://probe.invalid/ws/agent --enroll-stdin > /tmp/join.log 2>&1
+}
+rm -f /tmp/started
+# Interactive enrollment must fail closed when there is no controlling terminal.
+if sh /joined.sh --init systemd --hub wss://probe.invalid/ws/agent --enroll-prompt </dev/null >/tmp/no-tty.log 2>&1; then exit 1; fi
+test ! -e /tmp/exchanges
+grep -q 'interactive terminal' /tmp/no-tty.log
+touch /tmp/tamper
+if join_node; then exit 1; fi
+test ! -e /tmp/exchanges
+rm /tmp/tamper
+for guard in redirect denied bad; do
+    touch /tmp/"$guard"
+    if join_node; then exit 1; fi
+    test ! -e /etc/culse-agent/agent.token
+    rm /tmp/"$guard"
+done
+join_node
+test "$(wc -l </tmp/exchanges)" -eq 4
+test "$(cat /etc/culse-agent/agent.token)" = "culse_tk_$(printf '%064d' 8)"
+test "$(stat -c '%a:%U:%G' /etc/culse-agent/agent.token)" = '640:root:culse-agent'
+if grep -Eq 'culse_join_|culse_tk_' /tmp/join.log /tmp/ops /etc/culse-agent/agent.env; then exit 1; fi
+if join_node; then exit 1; fi
+test "$(wc -l </tmp/exchanges)" -eq 4
+# If activation fails after redemption the old file is restored locally.
+# The Hub can never be asked to resurrect or replay a spent code.
+rm /tmp/started
+printf 'before-reinstall\n' >/etc/culse-agent/agent.token
+touch /tmp/fail
+if join_node; then exit 1; fi
+test "$(wc -l </tmp/exchanges)" -eq 5
+grep -qx 'before-reinstall' /etc/culse-agent/agent.token
+grep -q 'already redeemed' /tmp/join.log
+if grep -Eq 'culse_join_|culse_tk_' /tmp/join.log; then exit 1; fi
+echo "PASS pinned enrollment, redirect denial, private token and active-service protection"
 printf 'first-test\n' | sh /installer.sh --hub wss://probe.invalid/ws/agent --token-stdin --init systemd --binary /tmp/bin/agent
 test "$(stat -c '%a:%U:%G' /etc/culse-agent/agent.token)" = '640:root:culse-agent'
 grep -qx 'first-test' /etc/culse-agent/agent.token

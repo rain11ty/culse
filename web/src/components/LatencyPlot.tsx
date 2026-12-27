@@ -1,7 +1,7 @@
 import { useMemo, useState } from "preact/hooks";
 import { api } from "../api";
 import { fmtLoss } from "../format";
-import { latencyAxis, latencyPath, latencyRanges, latencySeries, loss, lossSpans, spanReading, yAt, type LossSpan, type Reading } from "../history";
+import { latencyAxis, latencyPath, latencyRanges, latencySeries, loss, lossSpans, observed, spanReading, yAt, type LossSpan, type Reading } from "../history";
 import { historyLabels } from "../i18n/history";
 import { overview } from "../i18n/overview";
 import { common } from "../i18n/common";
@@ -85,11 +85,36 @@ function reading(r: Line, v: Reading) {
   return !r.enabled ? t.unassigned : !v.sent ? t.missing : v.ms === null ? t.timeout : fmt(v.ms) + " ms";
 }
 
+function Sampling({ data, span }: { data: LatencyHistory; span?: LossSpan }) {
+  const t = historyLabels(), o = overview();
+  const names = [o.telecom, o.unicom, o.mobile];
+  const lines = useMemo(() => latencySeries(data), [data]);
+  const first = span?.first ?? 0, last = span?.last ?? data.count-1;
+  return <div class="t10-samples">
+    <table>
+      <caption>{t.samples} · {interval(data, first, last)}</caption>
+      <thead><tr><th></th><th>{t.replies}</th><th>{t.dropped}</th><th>{t.gaps}</th><th>{t.covered}</th></tr></thead>
+      <tbody>{lines.map(line => {
+        const v = spanReading(line.points, span), c = observed(line.points, span);
+        return <tr key={line.carrier}><th>{names[line.carrier-1]}</th>
+          {line.enabled ? <>
+            <td>{v.answered} / {v.sent}</td><td class={v.sent > v.answered ? "err" : ""}>{v.sent-v.answered}</td>
+            <td>{c.missing}</td><td>{Number(c.coverage.toFixed(1))}%</td>
+          </> : <td colSpan={4}>{t.unassigned}</td>}
+        </tr>;
+      })}</tbody>
+    </table>
+    <p>{t.sampleHelp(last-first+1, data.step)}</p>
+  </div>;
+}
+
 export function LatencyPlot({ nodeId }: { nodeId: string }) {
   const t = historyLabels(), o = overview();
   const names = [o.telecom, o.unicom, o.mobile];
   const [range, setRange] = useState<LatencyRange>("24h");
   const [solo, setSolo] = useState(0);
+  const [report, setReport] = useState<{ key: string; data: LatencyHistory; span?: LossSpan }>();
+  const samples = report?.key === nodeId + "/" + range ? report : undefined;
   const key = nodeId + "/" + range;
   const { value: latest, failed, retry } = useWindowData(key, signal => api.getLatency(nodeId, range, signal),
     range === "1y" ? 3600000 : range.endsWith("d") ? 600000 : 60000);
@@ -110,12 +135,15 @@ export function LatencyPlot({ nodeId }: { nodeId: string }) {
   const active = span ? group : spans.findIndex(s => at >= s.first && at <= s.last);
   const readings = lines.map(r => span ? spanReading(r.points, span) : at < 0 ? r.total : r.points[at]);
   const item = (r: Line) => readings[r.carrier - 1];
+  const selectedSlots = span ?? (at >= 0 ? { first: at, last: at } : undefined);
+  const detail = (r: Line) => t.sampleText(item(r).answered, item(r).sent, observed(r.points, selectedSlots).missing);
+  const newer = !!value && !!latest && (latest.end ?? latest.start) > (value.end ?? value.start);
   const drop = (r: Line) => t.loss + " " + fmtLoss(loss(item(r)) ?? 0);
   const lossLines = visible.filter(r => r.total.sent > r.total.answered);
   const hasData = lines.some(r => r.total.sent);
   const name = (r: Line) => names[r.carrier - 1];
   const time = !value ? t.avg : span ? interval(value, span.first, span.last) : at >= 0 ? interval(value, at) : t.avg;
-  const text = visible.map(r => name(r) + " " + reading(r, item(r)) + (item(r).sent ? " " + drop(r) : "")).join(", ");
+  const text = visible.map(r => name(r) + " " + reading(r, item(r)) + (item(r).sent ? " " + drop(r) + " · " + detail(r) : "")).join(", ");
   const singleSelected = !!span && spans.length === 1;
   const jumpLabel = !span ? t.locateLoss : singleSelected ? t.reset : t.nextLoss;
   const jump = (direction: number) => {
@@ -127,14 +155,20 @@ export function LatencyPlot({ nodeId }: { nodeId: string }) {
 
   return <div class="t10-zone" role="group" aria-label={t.latency}>
     <div class="t10-head">
-      <h2>{t.latency}<small><span>{at < 0 && !span ? t.avg : t.selected}</span><span class="t10-unit">ms</span></small></h2>
-      <Period range={range} set={setRange} />
+      <h2>{hasData && value ? <button type="button" class="t10-sample-button" aria-expanded={!!samples}
+        aria-label={samples ? t.backPlot : t.latency + " · " + t.samples} title={samples ? t.backPlot : t.samples}
+        onMouseDown={e => e.preventDefault()}
+        onClick={() => setReport(samples ? undefined : { key, data: value, span: selectedSlots })}>
+        {samples ? t.backPlot : t.latency}<span aria-hidden="true">{samples ? "‹" : "ⓘ"}</span>
+      </button> : t.latency}{!samples && <small><span>{at < 0 && !span ? t.avg : t.selected}</span><span class="t10-unit">ms</span></small>}</h2>
+      <Period range={range} set={r => { setReport(undefined); setRange(r); }} />
     </div>
     {hasData && value ? <div class="t10-body">
+      {samples && <Sampling data={samples.data} span={samples.span} />}
       <div class="t10-legend">
         {lines.map(r => {
           const v = item(r), selected = focus === r;
-          const label = reading(r, v) + (v.sent ? " · " + drop(r) : "");
+          const label = reading(r, v) + (v.sent ? " · " + drop(r) + " · " + detail(r) : "");
           return <button type="button" key={r.carrier} title={name(r) + " · " + label}
             aria-label={(selected ? t.compare : t.one + " " + name(r)) + " · " + label}
             class={"t10-legend-key lane" + (r.carrier - 1) + (focus && !selected ? " faded" : "")}
@@ -156,7 +190,7 @@ export function LatencyPlot({ nodeId }: { nodeId: string }) {
           {(span || at >= 0) && <div aria-hidden="true" class={"t10-stamp" + (active >= 0 ? " loss" : "")}
             style={{ "--spot": x(span ? (span.first + span.last) / 2 : at, value.count) }}>{time}</div>}
         </div>
-        {(locked || span) && <button type="button" class={"t10-return" + ((span?.first ?? at) >= value.count / 2 ? " left" : "")}
+        {(locked || span) && <button type="button" title={newer ? t.updated : undefined} class={"t10-return" + ((span?.first ?? at) >= value.count / 2 ? " left" : "")}
           onPointerDown={e => e.preventDefault()} onClick={() => { pick(null); clear(); }}>{t.reset}</button>}
       </div>
       <div class="t10-loss">
@@ -181,7 +215,7 @@ export function LatencyPlot({ nodeId }: { nodeId: string }) {
               const v = item(r);
               const lost = v.sent - v.answered;
               return <span key={r.carrier} class={"lane" + (r.carrier - 1)}
-                title={lost ? name(r) + " · " + drop(r) + " (" + lost + "/" + v.sent + ")" : undefined}>
+                title={lost ? name(r) + " · " + drop(r) + " · " + detail(r) : undefined}>
                 {lost > 0 && <><b>{name(r)}</b> {fmtLoss(loss(v)!)}</>}
               </span>;
             })}

@@ -188,6 +188,9 @@ importers:
       preact:
         specifier: 11.3.0
         version: 11.3.0
+      uqr:
+        specifier: 0.1.2
+        version: 0.1.2
     devDependencies:
       typescript:
         specifier: 7.0.2
@@ -565,6 +568,9 @@ packages:
     engines: {node: '>=16.20.0'}
     hasBin: true
 
+  uqr@0.1.2:
+    resolution: {integrity: sha512-MJu7ypHq6QasgF5YRTjqscSzQp/W11zoUk6kvmlH+fmWEs63Y0Eib13hYFwAzagRJcVY8WVnlV+eBDUGMJ5IbA==}
+
   vite@8.4.2:
     resolution: {integrity: sha512-d4dCHvfwICKgIMhjM/z7jeDck0b8i/Wx+gXXKNPeJ/kWiwssd8b0euHVSV1AXPJfnT/WcTIaxsueWBemexUpzw==}
     engines: {node: ^20.19.0 || >=22.12.0}
@@ -850,6 +856,8 @@ snapshots:
       '@typescript/typescript-sunos-x64': 7.0.2
       '@typescript/typescript-win32-arm64': 7.0.2
       '@typescript/typescript-win32-x64': 7.0.2
+
+  uqr@0.1.2: {}
 
   vite@8.4.2:
     dependencies:

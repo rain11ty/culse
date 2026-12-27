@@ -1,3 +1,5 @@
+import { GuestReview, NodeOperations } from "./NodeOperations";
+import { TwoFactor, FactorCode } from "./TwoFactor";
 import { useEffect, useRef, useState } from "preact/hooks";
 import { CURRENCY_CODES } from "../types";
 import type { AlertChannels, BillCycle, BillingMode, Currency, HubState, NodeState, SiteTheme } from "../types";
@@ -8,7 +10,7 @@ import { ApiError, api, downloadBackup } from "../api";
 import { fmtBytes } from "../format";
 import { LIMITS, alertNumbersOf, fieldsOf, installHost, limited, parseAlertNumbers, parseIntRange, parseOptNonNeg, parsePrice, shellQuote, validNodeId, quotaGib, sameValues, snapshotOf, type NodeFields } from "../form";
 import { AlertHistory } from "./AlertHistory";
-import { NodesAdmin } from "./NodesAdmin";
+import { AgentInfo, NodesAdmin } from "./NodesAdmin";
 import { NodeEvents } from "./NodeEvents";
 import { RulePanel, Exceptions, type Panel } from "./RulePanel";
 import { reminderIssue, reminderPayload, remindersOf } from "../reminders";
@@ -25,6 +27,9 @@ import { nodeLabels } from "../i18n/node-options";
 import { probeLabels } from "../i18n/probes";
 import type { LiveTrail } from "../live";
 import { ProbeTargets } from "./ProbeTargets";
+import { Enrollment, hasBundle, type EnrollmentStep } from "./Enrollment";
+import { grantOf, tick } from "../enrollment";
+import { joinText } from "../i18n/enrollment";
 
 interface AdminViewProps {
   trail: LiveTrail;
@@ -58,17 +63,20 @@ const BackToNodes = () => (
 
 /* -------------------------------------------------------------- node editor */
 
-function NodeEditor({ hub, node, onRefresh, onIssued, suspended, rules }: {
+function NodeEditor({ hub, node, onRefresh, onIssued, onEnroll, suspended, rules }: {
   hub: HubState;
   rules?: boolean;
   node: NodeState | null;
   onRefresh: () => Promise<unknown>;
   /** a token was issued (a new node, or a reissue): the install step follows; label is what it calls the node */
   onIssued: (token: string, label: string) => void;
+  onEnroll: (step: EnrollmentStep) => void;
   /** the install step is on screen over this editor: its unsaved edits are kept but hold nobody back */
   suspended?: boolean;
 }) {
   const isNew = node === null;
+  const [method, setMethod] = useState<"auto" | "manual">(hasBundle ? "auto" : "manual");
+  const join = joinText();
   const [init, setBase] = useState(() => fieldsOf(node));
   const [revision, setRevision] = useState(hub.site.nodes_revision);
   const [baseOptions, setBaseOptions] = useState(() => optionsOf(hub, node));
@@ -127,6 +135,16 @@ function NodeEditor({ hub, node, onRefresh, onIssued, suspended, rules }: {
   const dirty = changedOptions.length > 0 || options.manual !== baseOptions.manual || !sameValues(snapshotOf(cur), snapshotOf(base)) || (isNew && id.trim() !== "");
   const guard = useLeaveGuard(dirty && !suspended);
 
+  const publicDraft = {
+    id: nid, name: name.trim() || nid, priority: rankNum, hidden,
+    public_remark: pubRemark.trim(), price: priceNum, currency, bill_cycle: cycle,
+    expires_at: expires, traffic_quota_gb: quotaNum, reset_day: dayNum, billing_mode: mode
+  };
+  const preview = !idOk || !dateValid || [priceNum, quotaNum, dayNum, rankNum].includes(null) ? null : JSON.stringify({
+    ...publicDraft, if_revision: revision, ...(isNew ? {create:true} : {}),
+    group: extra.group, tags: extra.tags, public_labels: extra.public_labels, probe_ids: extra.probe_ids
+  });
+
   const doSave = (): Promise<boolean> => {
     if (save.phase === "busy" || del.phase === "busy") return Promise.resolve(false);
     del.reset();
@@ -140,30 +158,23 @@ function NodeEditor({ hub, node, onRefresh, onIssued, suspended, rules }: {
     const problem = optionsError(options, hub, node, baseOptions);
     if (problem) return bad(() => problem === "duplicate" || problem === "limit" ? probeLabels()[problem] : nodeLabels()[problem]);
     return save.run(async () => {
+      const start = tick();
       const res = await api.upsertNode({
         if_revision: revision,
-        ...(isNew ? { create: true } : {}),
+        ...(isNew ? { create: true, ...(method === "auto" && { enroll: true }) } : {}),
         ...(isNew ? extra : Object.fromEntries(changedOptions.map(k => [k, extra[k]]))),
-        id: nid,
-        name: name.trim() || nid,
-        priority: rankNum,
-        hidden,
-        public_remark: pubRemark.trim(),
+        ...publicDraft,
         private_remark: privRemark.trim(),
-        price: priceNum,
-        currency,
-        bill_cycle: cycle,
-        expires_at: expires,
-        auto_renew: autoRenew,
-        traffic_quota_gb: quotaNum,
-        reset_day: dayNum,
-        billing_mode: mode
+        auto_renew: autoRenew
       }).catch((err: unknown) => {
         if (err instanceof ApiError && err.code === "id_taken") setTakenId(nid);
         throw err;
       });
-      if (isNew && res.token) onIssued(res.token, name.trim() || res.id);
-      else {
+      if (isNew && method === "auto") {
+        onEnroll({ kind: "join", id: res.id, label: name.trim() || res.id, grant: grantOf(res, start) });
+      } else if (isNew && res.token) {
+        onIssued(res.token, name.trim() || res.id);
+      } else {
         setBase(cur);
         setRevision(res.revision);
         setBaseOptions(options);
@@ -175,7 +186,7 @@ function NodeEditor({ hub, node, onRefresh, onIssued, suspended, rules }: {
   const submit = (e: Event) => {
     e.preventDefault();
     if (!isNew && !dirty) return;
-    if (isNew) void doSave(); // A newly issued token must be acknowledged before leaving.
+    if (isNew) void doSave(); // The install step owns the leave guard after creation.
     else void guard.saveThenLeave(doSave);
   };
 
@@ -238,6 +249,7 @@ function NodeEditor({ hub, node, onRefresh, onIssued, suspended, rules }: {
 
       <form class="pane sheet" noValidate onSubmit={submit}>
         <Sec title={t.basic}>
+          {node && <AgentInfo node={node} full />}
           <div class="fg">
             <Field label={t.nodeId} hint={isNew ? t.nodeIdHint : undefined}>
               <input
@@ -324,6 +336,24 @@ function NodeEditor({ hub, node, onRefresh, onIssued, suspended, rules }: {
         </Sec>
 
         <OptionFolds node={node} hub={hub} form={options} change={change} start={rules} />
+        <GuestReview hidden={hidden} draft={preview} />
+        {node && <NodeOperations node={node} now={hub.server_ts} revision={revision}
+          disabled={dirty || [save, del, reissue].some(a => a.phase === "busy")}
+          changed={next => { setRevision(next); return onRefresh(); }} />}
+
+        {hasBundle && (isNew || !node.online) && <Sec title={join.title} list>
+          {isNew ? <>
+            <div class="join-mode">
+              <Seg label={join.title} value={method} onChange={setMethod}
+                options={[{ value: "auto", label: join.automatic }, { value: "manual", label: join.manual }]} />
+            </div>
+            <p class="once">{method === "auto" ? join.quick : A.install.once}</p>
+          </> : <div class="join-entry">
+            <button type="button" class="btn join-start" disabled={save.phase === "busy" || del.phase === "busy" || reissue.phase === "busy"}
+              onClick={() => onEnroll({ kind: "join", id: node.id, label: node.name, grant: null })}>{join.automatic}</button>
+            <span class="sec-help">{join.resume}</span>
+          </div>}
+        </Sec>}
 
         <div class="sheet-f">
           {!isNew ? (
@@ -372,6 +402,7 @@ function NodeEditor({ hub, node, onRefresh, onIssued, suspended, rules }: {
 /* ------------------------------------------------- install step after adding */
 
 type AddStep =
+  | EnrollmentStep
   | { kind: "form" }
   | { kind: "issued"; label: string; token: string; copied: boolean };
 
@@ -447,38 +478,31 @@ function Install({ label, token, copied, onCopy, onDone }: {
   );
 }
 
-function AddFlow({ hub, onRefresh }: { hub: HubState; onRefresh: () => Promise<unknown> }) {
+/** Keep an existing editor mounted behind the install step so unsaved edits survive. */
+function NodeFlow({ node, hub, onRefresh, rules }: {
+  node: NodeState | null;
+  hub: HubState;
+  rules?: boolean;
+  onRefresh: () => Promise<unknown>;
+}) {
   const [step, setStep] = useState<AddStep>({ kind: "form" });
-  return step.kind === "issued"
-    ? <Install label={step.label} token={step.token} copied={step.copied} onCopy={() => setStep((s) => (s.kind === "issued" ? { ...s, copied: true } : s))} />
-    : <NodeEditor hub={hub} node={null} onRefresh={onRefresh} onIssued={(token, label) => { setStep({ kind: "issued", label, token, copied: false }); window.scrollTo(0, 0); }} />;
-}
-
-/**
- * Editing a node. A reissued token is shown on the install step in place of the editor, which stays
- * mounted behind it, so edits not yet saved are still there when "done" returns to it.
- */
-function EditFlow({ node, hub, onRefresh, rules }: { node: NodeState; hub: HubState; rules?: boolean; onRefresh: () => Promise<unknown> }) {
-  const [step, setStep] = useState<AddStep>({ kind: "form" });
-  const issued = step.kind === "issued";
+  const open = (value: AddStep) => { setStep(value); window.scrollTo(0, 0); };
+  const onDone = node ? () => setStep({ kind: "form" }) : undefined;
+  const issued = step.kind !== "form";
   return (
     <>
-      <div hidden={issued}>
-        <NodeEditor hub={hub} node={node} rules={rules} onRefresh={onRefresh} suspended={issued} onIssued={(token, label) => { setStep({ kind: "issued", label, token, copied: false }); window.scrollTo(0, 0); }} />
-      </div>
-      {step.kind === "issued" ? (
-        <Install
-          label={step.label}
-          token={step.token}
-          copied={step.copied}
-          onCopy={() => setStep((s) => (s.kind === "issued" ? { ...s, copied: true } : s))}
-          onDone={() => setStep({ kind: "form" })}
-        />
-      ) : null}
+      {(!issued || node) && <div hidden={issued}>
+        <NodeEditor hub={hub} node={node} rules={rules} onRefresh={onRefresh} suspended={issued} onEnroll={open}
+          onIssued={(token, label) => open({ kind: "issued", label, token, copied: false })} />
+      </div>}
+      {step.kind === "issued" && <Install label={step.label} token={step.token} copied={step.copied} onDone={onDone}
+        onCopy={() => setStep(s => s.kind === "issued" ? { ...s, copied: true } : s)} />}
+      {step.kind === "join" && <Enrollment step={step} onDone={onDone}
+        online={hub.nodes.some(n => n.id === step.id && n.online)}
+        onGrant={grant => setStep(s => s.kind === "join" ? { ...s, grant } : s)} />}
     </>
   );
 }
-
 
 /* Notifications and scheduled traffic reports */
 const REPORTS = ["report_daily", "report_weekly", "report_monthly"] as const;
@@ -730,6 +754,9 @@ function SettingsAdmin({ hub, trail, wsLive, onRefresh, onPasswordChange }: Omit
   const [user, setUser] = useState(site.admin_username || "admin");
   const [newPw, setNewPw] = useState("");
   const [curPw, setCurPw] = useState("");
+  const [protectedAccount, setProtectedAccount] = useState(false);
+  const [settingFactor, setSettingFactor] = useState(false);
+  const [factorCode, setFactorCode] = useState("");
   const [cpErr, setCpErr] = useState<"" | "required" | "wrong">("");
 
   const save = useAction();
@@ -747,7 +774,7 @@ function SettingsAdmin({ hub, trail, wsLive, onRefresh, onPasswordChange }: Omit
 
   const dirty = title.trim() !== base.title || theme !== (base.theme || "auto") || globe !== base.globe_open
     || user.trim() !== (base.admin_username || "admin") || newPw !== "";
-  const guard = useLeaveGuard(dirty);
+  const guard = useLeaveGuard(dirty || settingFactor);
 
   const saveAll = (): Promise<boolean> => {
     if (save.phase === "busy") return Promise.resolve(false);
@@ -764,6 +791,7 @@ function SettingsAdmin({ hub, trail, wsLive, onRefresh, onPasswordChange }: Omit
     const credential = "admin_username" in payload || "new_password" in payload;
     if (credential && !curPw) { setCpErr("required"); focusCurrent(); return Promise.resolve(false); }
     if (credential) payload.current_password = curPw;
+    if (credential && protectedAccount) payload.code = factorCode;
     let wrong = false;
     return save.run(async () => {
       const { revision } = await api.saveSettings({ ...payload, if_revision: base.settings_revision }).catch((e: unknown) => {
@@ -775,7 +803,7 @@ function SettingsAdmin({ hub, trail, wsLive, onRefresh, onPasswordChange }: Omit
       if (newPw) onPasswordChange();
       await onRefresh();
     }).then((ok) => {
-      if (ok) { setNewPw(""); setCurPw(""); setCpErr(""); }
+      if (ok) { setNewPw(""); setCurPw(""); setFactorCode(""); setCpErr(""); }
       else if (wrong) { save.reset(); setCpErr("wrong"); focusCurrent(); }
       return ok;
     });
@@ -794,7 +822,7 @@ function SettingsAdmin({ hub, trail, wsLive, onRefresh, onPasswordChange }: Omit
 
   return (
     <>
-      <ProbeTargets hub={hub} trail={trail} onRefresh={onRefresh} disabled={dirty || save.phase === "busy"} onEditing={setEditing} />
+      <ProbeTargets hub={hub} trail={trail} onRefresh={onRefresh} disabled={settingFactor || dirty || save.phase === "busy"} onEditing={setEditing} />
       <div class="ph settings-title"><h1>{c.nav.settings}</h1></div>
       <div class="pane sheet" inert={editing || undefined}>
         <Sec title={t.site}>
@@ -829,7 +857,7 @@ function SettingsAdmin({ hub, trail, wsLive, onRefresh, onPasswordChange }: Omit
         </Sec>
 
         <Sec title={t.admin}>
-          <div class="fg n3 long">
+          {!settingFactor && <div class="fg n3 long">
             <Field label={t.username}>
               <input class="input" autoComplete="username" autoCapitalize="none" spellcheck={false} maxLength={32} value={user} onInput={val(setUser)} />
             </Field>
@@ -839,7 +867,11 @@ function SettingsAdmin({ hub, trail, wsLive, onRefresh, onPasswordChange }: Omit
             <Field label={t.newPassword}>
               <PasswordInput class="input" autoComplete="new-password" value={newPw} onInput={val(setNewPw)} placeholder={A.alerts.unchanged} />
             </Field>
-          </div>
+            {protectedAccount && (newPw || user.trim() !== (base.admin_username || "admin")) &&
+              <FactorCode value={factorCode} onInput={setFactorCode} />}
+          </div>}
+          <TwoFactor user={site.admin_username || "admin"} disabled={dirty || save.phase === "busy"}
+            onEditing={setSettingFactor} onStatus={setProtectedAccount} />
         </Sec>
 
         <Sec title={t.data}>
@@ -856,7 +888,7 @@ function SettingsAdmin({ hub, trail, wsLive, onRefresh, onPasswordChange }: Omit
         <div class="sheet-f">
           <SheetNote failure={save.message} held={guard.held} />
           {guard.held ? <button type="button" class="btn discard" onClick={guard.discard}>{A.discard}</button> : null}
-          <ActionButton action={save} class="btn primary" quiet={!dirty} done={A.saved} onClick={() => { void guard.saveThenLeave(saveAll); }}>{A.save}</ActionButton>
+          <ActionButton action={save} class="btn primary" disabled={settingFactor} quiet={!dirty} done={A.saved} onClick={() => { void guard.saveThenLeave(saveAll); }}>{A.save}</ActionButton>
         </div>
       </div>
     </>
@@ -866,7 +898,7 @@ function SettingsAdmin({ hub, trail, wsLive, onRefresh, onPasswordChange }: Omit
 /* --------------------------------------------------------------------- root */
 
 export function AdminView({ hub, trail, route, wsLive, onRefresh, onPasswordChange }: AdminViewProps) {
-  if (route.kind === "add") return <AddFlow hub={hub} onRefresh={onRefresh} />;
+  if (route.kind === "add") return <NodeFlow node={null} hub={hub} onRefresh={onRefresh} />;
   if (route.kind === "edit") {
     const node = hub.nodes.find((n) => n.id === route.nodeId);
     if (!node) {
@@ -874,7 +906,7 @@ export function AdminView({ hub, trail, route, wsLive, onRefresh, onPasswordChan
     }
     if (route.sub === "events" || route.sub === "alerts")
       return <NodeEvents key={node.id} node={node} hub={hub} fromAlerts={route.sub === "alerts"} />;
-    return <EditFlow key={node.id} node={node} hub={hub} rules={route.sub === "rules"} onRefresh={onRefresh} />;
+    return <NodeFlow key={node.id} node={node} hub={hub} rules={route.sub === "rules"} onRefresh={onRefresh} />;
   }
   if (route.kind === "admin" && route.tab === "alerts") return <AlertsAdmin hub={hub} onRefresh={onRefresh} />;
   if (route.kind === "admin" && route.tab === "settings") return <SettingsAdmin hub={hub} trail={trail} wsLive={wsLive} onRefresh={onRefresh} onPasswordChange={onPasswordChange} />;

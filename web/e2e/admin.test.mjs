@@ -6,7 +6,7 @@
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
 import { launchBrowser } from "./cdp.mjs";
-import { MOCK_PASSWORD, startMockHub } from "./mock-hub.mjs";
+import { BUNDLED, MOCK_PASSWORD, startMockHub } from "./mock-hub.mjs";
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const LANGS = (process.env.CULSE_E2E_LANGS || "zh,en").split(",").map((l) => l.trim()).filter(Boolean);
@@ -62,6 +62,142 @@ const SAVE = ".sheet-f .btn.primary";
 
 for (const LANG of LANGS) describe(`culse back office [${LANG}]`, () => {
   before(() => hub.reset());
+
+  test("E2E-AD-JOIN: create, copy, revoke, replace and expire a one-use command", async () => {
+    hub.reset();
+    await open("/admin/add", LANG, LANG === "zh" ? 1440 : 320);
+    assert.equal(await page.eval("return !!document.querySelector('.join-mode')"), BUNDLED);
+    if (!BUNDLED) return;
+    await setInput("form.pane.sheet .field:nth-child(2) input", "Remote VPS");
+    await page.click(SAVE);
+    await page.waitFor("document.querySelector('.join-copy')");
+    const created = hub.requests.find(r => r.path === "/api/admin/nodes");
+    assert.equal(created.body.enroll, true);
+    if (await page.eval("return !!document.querySelector('input[name=join-host]')")) {
+      await setInput("input[name=join-host]", "127.0.0.1:28080");
+      assert.ok(await page.eval("return document.querySelector('.join-copy').disabled"));
+      await setInput("input[name=join-host]", "probe.example.test:8443");
+    }
+    const hidden = () => page.eval(`return !/culse_join_|culse_tk_/.test(document.body.innerHTML + location.href
+      + JSON.stringify(localStorage) + JSON.stringify(sessionStorage))`);
+    assert.ok(await hidden());
+    await page.eval(`Object.defineProperty(navigator, 'clipboard', { configurable: true, value: {
+      writeText: async (v) => { window.copied = v; }
+    }})`);
+    // The CDP click helper scrolls a control to center. Measure document geometry.
+    const layout = () => page.eval(`return [".join-sheet",".join-copy",".join-show",".sheet-f"].map(sel => {
+      const r = document.querySelector(sel).getBoundingClientRect();
+      return [r.x + scrollX, r.y + scrollY, r.width, r.height];
+    });`);
+    const noAgentDownload = () => page.eval(`return !performance.getEntriesByType('resource').some(
+      r => /\\/assets\\/(?:culse-agent-linux-|install-)/.test(new URL(r.name).pathname))`);
+    assert.ok(await noAgentDownload());
+    const previous = await layout();
+    await page.click(".join-copy");
+    await page.waitFor("window.copied?.includes('--enroll-stdin')");
+    assert.ok(await page.eval("return /culse_join_[0-9a-f]{64}/.test(window.copied) && !window.copied.includes('culse_tk_')"));
+    assert.ok(await hidden());
+    assert.deepEqual(await layout(), previous, "copy and countdown must not move controls");
+    await page.click(".join-prompt input");
+    await page.click(".join-copy");
+    await page.waitFor("window.copied?.includes('--enroll-prompt')");
+    assert.ok(await page.eval("return !window.copied.includes('culse_join_')"));
+    await page.click(".join-copy-code");
+    await page.waitFor("typeof window.copied === 'string' && window.copied.startsWith('culse_join_') && window.copied.length===75");
+    await page.eval('window.writer = navigator.clipboard.writeText; navigator.clipboard.writeText = async () => { throw Error("denied"); }');
+    await page.click(".join-copy-code");
+    await page.waitFor('document.querySelector(".join-reveal-code")');
+    await page.click(".join-show");
+    assert.ok(await hidden(), "a failed clipboard copy must not reveal the code with the separate command");
+    await page.click(".join-reveal-code");
+    assert.ok(!(await hidden()));
+    await page.click(".join-reveal-code");
+    await page.eval('navigator.clipboard.writeText = window.writer');
+    assert.ok(await hidden());
+    assert.ok(await page.eval("return document.documentElement.scrollWidth <= innerWidth"));
+    await page.click(".join-prompt input");
+    await page.click(".join-copy");
+    await page.waitFor("window.copied?.includes('--enroll-stdin')");
+    await page.click(".join-show");
+    await page.waitFor("document.querySelector('.join-sheet pre')?.textContent === window.copied");
+    assert.ok(await page.eval("return document.documentElement.scrollWidth <= innerWidth"));
+    assert.ok(await noAgentDownload(), "copying or showing a command must not fetch the installer or Agent");
+    await page.click(".join-revoke");
+    await page.waitFor("document.querySelector('.join-issue') && !document.querySelector('.join-sheet pre')");
+    assert.ok(await hidden());
+    assert.equal(hub.requests.at(-1).method, "DELETE");
+    const path = hub.requests.at(-1).path;
+    await page.click(".join-issue");
+    await page.waitFor("document.querySelector('.join-copy')");
+    await page.eval("navigator.clipboard.writeText = async () => { throw Error('denied') }");
+    await page.click(".join-copy");
+    await page.waitFor("document.querySelector('.join-sheet [role=alert]')");
+    assert.ok(await hidden());
+    hub.replaceEnrollment(path.split("/")[4]);
+    await page.eval("window.dispatchEvent(new Event('focus'))");
+    await page.waitFor("document.querySelector('.join-issue')");
+    await page.click(".join-issue");
+    await page.waitFor("document.querySelector('.join-copy')");
+    await page.eval("const base = Date.now(); Date.now = () => base + 600001;");
+    await page.waitFor("document.querySelector('.join-issue')");
+    assert.ok(await hidden());
+    await page.click(".sheet-f a.btn.primary");
+    await page.waitFor("document.querySelector('.p9-nodes')");
+    hub.reset();
+  });
+
+  test("E2E-AD-JOIN-EDIT: an offline install preserves draft edits and ends on connection", async () => {
+    if (!BUNDLED) return;
+    hub.reset();
+    await open("/admin/nodes/de-01", LANG, 390);
+    assert.ok(!await page.eval("return document.querySelector('.join-start') !== null"));
+    hub.setNode("de-01", { online: false });
+    hub.pushTick();
+    await page.waitFor("document.querySelector('.join-start')");
+    hub.replaceEnrollment("de-01");
+    const inp = "form.pane.sheet .field:nth-child(2) input";
+    await setInput(inp, "Unsaved sample");
+    await page.click(".join-start");
+    await page.waitFor("document.querySelector('.join-prior')");
+    assert.ok(!await page.eval("return /culse_join_/.test(document.body.innerHTML)"));
+    await page.click(".join-prior");
+    await page.waitFor("!document.querySelector('.join-prior')");
+    assert.equal(hub.requests.at(-1).method, "DELETE");
+    await page.click(".join-issue");
+    await page.waitFor("document.querySelector('.join-copy')");
+    assert.equal(hub.requests.at(-1).path, "/api/admin/nodes/de-01/enrollment");
+    hub.setNode("de-01", { online: true });
+    hub.pushTick();
+    await page.waitFor("!document.querySelector('.join-copy')");
+    await page.click(".join-sheet .sheet-f .btn.primary");
+    await page.waitFor("!document.querySelector('.join-sheet')");
+    assert.equal(await value(inp), "Unsaved sample");
+    // Undo our draft before navigating away.
+    await page.click(".p9 .ph a");
+    await page.waitFor("document.querySelector('.sheet-f .discard')");
+    await page.click(".sheet-f .discard");
+    await page.waitFor("document.querySelector('.p9-nodes')");
+    hub.reset();
+  });
+
+  test("E2E-AD-ROUTE: entering the editor must not reset a new scroll after mount", async () => {
+    hub.reset();
+    await open("/admin/nodes", LANG, 1440, ".p9-nodes");
+    await page.eval(`
+      const observer = new MutationObserver(() => {
+        const control = document.querySelector(".fold-b");
+        if (!control) return;
+        observer.disconnect();
+        control.scrollIntoView({ block: "center" });
+        window.firstScroll = scrollY;
+      });
+      observer.observe(document.body, { childList: true, subtree: true });
+    `);
+    await page.click(".p9-nodes .p9-actions a:last-child");
+    await page.waitFor("window.firstScroll > 0");
+    await page.eval(`await new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)));`);
+    assert.ok(await page.eval("return Math.abs(scrollY - window.firstScroll) < 1;"));
+  });
 
   test("E2E-AD-01: text inputs stop at the hub's buffer sizes in bytes, not characters", async () => {
     await open("/admin/nodes/de-01", LANG);
@@ -213,6 +349,111 @@ for (const LANG of LANGS) describe(`culse back office [${LANG}]`, () => {
     for (const [key, n] of Object.entries(values)) assert.equal(await value(input(key)), String(n), key);
   });
 
+  test("preview uses unsaved public fields, maintenance is separate from credential revocation", async () => {
+    hub.reset();
+    await open("/admin/nodes/de-01", LANG, 390);
+    const click = async sel => {
+      await page.waitFor(`document.querySelector(${JSON.stringify(sel)})?.disabled === false`);
+      await page.eval(`document.querySelector(${JSON.stringify(sel)}).click()`);
+    };
+    await setInput(SEC(1) + " .field:nth-child(2) input", "Local draft");
+    await click(".guest-review .fold-b");
+    await page.waitFor('document.querySelector(".guest-review .nc-n")?.textContent === "Local draft"');
+    assert.ok(await page.eval('return !document.querySelector(".guest-review [inert], .guest-review a[href]")'));
+    const previewHeight = () => page.eval('return document.querySelector(".guest-review").offsetHeight');
+    const oldHeight = await previewHeight();
+    const req = hub.requests.find(r => r.path.endsWith("/preview"));
+    assert.ok(req && !("private_remark" in req.body) && !("interfaces" in req.body));
+    assert.ok(!hub.requests.find(r => r.path === "/api/admin/nodes"));
+    assert.equal(await page.eval('return document.documentElement.scrollWidth <= innerWidth'), true);
+    await setInput(SEC(1) + " .field:nth-child(2) input", "Next name");
+    assert.equal(await previewHeight(), oldHeight, "debounced refresh must not collapse the guest card");
+    await page.waitFor('document.querySelector(".guest-review .nc-n")?.textContent === "Next name"');
+    assert.equal(await previewHeight(), oldHeight);
+    hub.reset();
+    await open("/admin/nodes/de-01", LANG);
+    assert.equal(await page.eval('return document.querySelectorAll(".node-operations .fold-i button").length'), 0);
+    await click(".node-operations .fold-b");
+    await page.waitFor('document.querySelector(".node-operations .fold.open > .fold-c")?.getAnimations().length === 0');
+    await click(".node-operations .btn.ghost");
+    await setInput(".ops-clock","25:80");
+    assert.ok(await page.eval('return document.querySelector(".ops-start").disabled'));
+    await settled(".node-operations .sel button");
+    await page.click(".node-operations .sel button");
+    await page.waitFor('document.querySelector(".node-operations .sel-m")');
+    await settled(".node-operations .sel-m li:nth-child(2)");
+    await page.click(".node-operations .sel-m li:nth-child(2)");
+    await setInput(".ops-clock","12:45");
+    await page.waitFor('!document.querySelector(".ops-start").disabled');
+    await click(".ops-start");
+    await page.waitFor("document.querySelector('.ops-end')");
+    const local = new Date(hub.requests.at(-1).body.mute_until*1000);
+    assert.deepEqual([local.getHours(), local.getMinutes()], [12,45]);
+    await click(".ops-end");
+    await page.waitFor("document.querySelector('.ops-30')");
+    await click(".ops-30");
+    await page.waitFor("document.querySelector('.ops-end')");
+    assert.ok(hub.requests.at(-1).body.mute_until > 0);
+    await click(".ops-end");
+    await page.waitFor("document.querySelector('.ops-30') && !document.querySelector('.ops-end')");
+    assert.equal(hub.requests.at(-1).body.mute_until, 0);
+    await click(".ops-pause");
+    assert.ok(!hub.requests.at(-1).body.pause);
+    await sleep(550);
+    await click(".ops-pause");
+    await page.waitFor("document.querySelector('.ops-paused')");
+    assert.ok(hub.requests.at(-1).body.pause);
+    hub.reset();
+  });
+
+  test("two-step setup, recovery, sign-in challenge and removal stay inside settings", async () => {
+    hub.reset();
+    try {
+      await open("/admin/settings", LANG, 390);
+      const click = async (sel) => {
+        await page.waitFor(`document.querySelector(${JSON.stringify(sel)})?.disabled === false`);
+        await page.eval(`document.querySelector(${JSON.stringify(sel)}).click()`);
+      };
+      await click(".mfa-begin");
+    assert.equal(await page.eval('return document.querySelectorAll("input[autocomplete=current-password]").length'), 1);
+      await setInput(".mfa-password", MOCK_PASSWORD);
+      await click(".mfa-submit");
+      await page.waitFor(`document.querySelector(".mfa svg path") && document.querySelectorAll(".mfa-codes code").length === 6`);
+      assert.equal(await page.eval('return document.documentElement.scrollWidth <= innerWidth'), true);
+      await setInput(".mfa-code", "123456");
+      assert.ok(await page.eval('return document.querySelector(".mfa-submit").disabled'));
+      await click(".mfa input[type=checkbox]");
+      await click(".mfa-submit");
+      await page.waitFor('document.querySelector(".mfa-renew")');
+      assert.equal(await page.eval('return document.body.textContent.includes("ABCDEFGH")'), false);
+      hub.setAdmin(false);
+      await page.goto(`${hub.url}/login`);
+      await page.waitFor('document.querySelector(".login")');
+      await setInput(".login [name=username]", "admin");
+      await setInput(".login [name=password]", MOCK_PASSWORD);
+      await click(".login button[type=submit]");
+      await page.waitFor('document.querySelector(".login [name=code]")');
+      await setInput(".login [name=code]", "123456");
+      await click(".login button[type=submit]");
+      await page.waitFor('location.pathname !== "/login"');
+      await open("/admin/settings", LANG);
+      await click(".mfa-renew");
+      await setInput(".mfa-password", MOCK_PASSWORD);
+      await setInput(".mfa-code", "123456");
+      await click(".mfa-submit");
+      await page.waitFor('document.querySelector(".mfa-codes")');
+      assert.equal(await page.eval('return !!document.querySelector(".mfa svg")'), false);
+      assert.ok(await page.eval('return document.querySelector(".mfa-close").disabled'));
+    await click(".mfa input[type=checkbox]");
+    await click(".mfa-close");
+      await click(".mfa-disable");
+      await setInput(".mfa-password", MOCK_PASSWORD);
+      await setInput(".mfa-code", "123456");
+      await click(".mfa-submit");
+      await page.waitFor('document.querySelector(".mfa-begin")');
+    } finally { hub.reset(); }
+  });
+
   test("alert history paginates per-channel results and handles refresh errors on mobile", async () => {
     hub.reset();
     const url = "/api/admin/alerts/history";
@@ -229,6 +470,21 @@ for (const LANG of LANGS) describe(`culse back office [${LANG}]`, () => {
     assert.match(await text(".event-result.err"), /403/);
     assert.match(await text(".event-kind"), /CPU/);
     assert.equal(await page.eval("return document.documentElement.scrollWidth <= innerWidth;"), true);
+    // Simulate a stuck history fetch without freezing the rest of the browser.
+    await page.eval(`
+      const realFetch = window.fetch, schedule = window.setTimeout;
+      window.fetch = (url, opts) => {
+        if (url !== '/api/admin/alerts/history') return realFetch(url, opts);
+        window.fetch = realFetch;
+        return new Promise((_, reject) => opts.signal.addEventListener("abort", () => reject(Error("timeout"))));
+      };
+      window.setTimeout = (fn, delay, ...args) => schedule(fn, delay === 15000 ? 60 : delay, ...args);
+    `);
+    await page.click(".events-h .btn");
+    await page.waitFor("document.querySelector('.events [role=alert]') && !document.querySelector('.events-h button').disabled");
+    assert.ok(await text(".events .event-result"));
+    await page.click(".events-h .btn");
+    await page.waitFor("!document.querySelector('.events [role=alert]') && !document.querySelector('.events-h button').disabled");
     await page.click(".events-pages button:last-child");
     await page.waitFor("document.querySelectorAll('.event-result').length === 1");
     assert.match(await text(".event-kind"), LANG === "en" ? /Back online · 2m 8s/ : /恢复上线 · 2 分 8 秒/);

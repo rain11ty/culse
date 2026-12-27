@@ -42,7 +42,7 @@ export interface NodeEvent {
   start: number;
   stop: number;
   status: 0 | 1 | 2 | 3;
-  kind: "presence" | "network" | "resource" | "renewal";
+  kind: "presence" | "network" | "resource" | "renewal" | "access";
   detail: string;
   threshold?: number;
   hold_sec?: number;
@@ -191,6 +191,8 @@ export interface NodeState {
   cycle_quota_gb: number;
   reset_day: number;
   cycle_used_bytes: number;
+  forecast_day?: number; // Start of the projected UTC day, only before the next reset
+  forecast_days?: number;
   /** this cycle's download and upload; cycle_used_bytes is made from them by cycle_mode */
   cycle_rx_bytes: number;
   cycle_tx_bytes: number;
@@ -255,6 +257,8 @@ export interface NodeState {
   ip6?: string;
   private_remark?: string;
   /** e.g. "0.1.0"; empty until the agent has said hello */
+  mute_until?: number;
+  access_state?: 0 | 1 | 2;
   agent_version?: string;
   /** push expires_at forward by one payment cycle when it passes while the node is still reporting */
   auto_renew?: boolean;

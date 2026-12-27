@@ -47,9 +47,22 @@ journalctl -u culse-hub | grep 'initial admin login'
 grep 'initial admin login' /var/log/culse-hub.log
 ```
 
-Sign in at `/login`, add a node under **Nodes**, and copy the install command and one-time token separately.
+Sign in at `/login` and add a node under **Nodes**. Hubs with bundled extended Agents offer one-step installation by default. Manual setup remains available.
 
 ### 2. Install Agent
+
+**One-step installation**
+
+1. Choose **One-step install** on a new node and save. An offline node also offers this option in its editor. Check the name, public Hub address and supported architectures before copying. The Hub refuses to issue a command for an online node.
+2. Run the copied line in a trusted SSH session on the target Linux host. It requires root or sudo, curl, sha256sum, trusted CAs and systemd or OpenRC. The command checks the pinned installer and the installer checks the Agent for the detected architecture before redeeming over HTTPS. The installed Agent runs unprivileged and reports over WSS.
+   - Select **Enter code separately** for a recorded terminal. Run the code-free command, then paste the grant at the `Registration code` prompt. This needs an interactive terminal with echo disabled.
+   - The one-line option includes a live grant. Anyone who gets it first can claim the node. Keep it out of tickets, shared clipboards and terminal recordings.
+3. A code is valid for **one redemption for this node within 10 minutes of issue**. Revocation, replacement, an original Agent reconnect, token rotation, a change to admin credentials, node deletion or a Hub restart invalidates pending codes. Closing the page does not revoke a code. Reopen the offline node to cancel it. The original code cannot be read back.
+4. Treat the command like a temporary password. Clipboard sync, shell history and terminal recordings may retain it. Revoke an exposed unused code immediately. If someone may have redeemed it, rotate the node token and verify the connection. A failed or interrupted exchange may still consume a code. Generate a new command instead of retrying. After successful redemption even a local rollback cannot restore the old token.
+
+**Manual installation**
+
+If your architecture is missing, choose **Manual install**. Copy the command and the long-lived bearer separately. The bearer is displayed once. To use a local binary, run the following.
 
 ```sh
 sudo sh packaging/install.sh --role agent --binary dist/culse-agent \
@@ -58,7 +71,35 @@ sudo sh packaging/install.sh --role agent --binary dist/culse-agent \
 
 For unattended installs use `--token-file` with a mode-0600 file or `--token-stdin`. Keep tokens out of command arguments. New Agent configuration lives in `/etc/culse-agent/`. Omitting `--binary` selects upstream v0.2.0 and checks its pinned SHA-256. Other releases need an independent `--sha256`. Upstream binaries do not include the local extensions.
 
-For SSH administration, set `VITE_PUBLIC_HUB=probe.example.com` at build time or enter a remote host and optional port on the install screen. A local tunnel address cannot be used by a remote Agent. Allow the installer under `/assets/` on the public host. The default **Local build** option expects a trusted binary for the target architecture at `./culse-agent`. **Upstream** downloads the release pinned in the verified installer.
+### Bundling and proxy setup
+
+- `make static-alpine` embeds the target architecture's native Agent. To offer both architectures, verify matching builds of `culse-agent-linux-amd64` and `culse-agent-linux-arm64` against trusted CI artifacts or signed releases. Put just those two files in `./verified-agents`. Format checks and content hashes do not establish provenance.
+- For a direct Linux build set `CULSE_AGENT_DIR=/path/to/verified-agents` when running `pnpm --dir web build`, then run `make all`. An ordinary web build without that directory displays manual setup only. For a dual-architecture BuildKit build use the command below. Set `VITE_PUBLIC_HUB` to the trusted public host with an optional port, omitting the scheme and path. A local SSH tunnel is only for administration.
+
+```sh
+docker build -f packaging/Dockerfile.alpine-build \
+  --build-context agent-pair=./verified-agents \
+  --build-arg AGENT_BUNDLE=agent-pair \
+  --build-arg VITE_PUBLIC_HUB=probe.example.com \
+  --build-arg VITE_ADMIN_LOOPBACK_ONLY=1 \
+  --output type=local,dest=dist .
+```
+
+- Keep the public allowlist. Add only `POST /api/agent/enroll` and verify that the hashed `.txt` and `.bin` downloads under `/assets/` and the `/ws/agent` upgrade work. For an SSH-only admin deployment take just the exact-match location from the [Nginx example](packaging/reverse-proxy/nginx.conf.example). Its generic `location /` would expose login and admin routes.
+- Redemption requires HTTPS terminated by a loopback proxy that overwrites `X-Forwarded-Proto` and `X-Forwarded-For` and preserves `Authorization`. Do not redirect or cache the exchange or log credentials or response bodies. Apply this to the CDN too and use strict origin TLS. Each TLS termination point must be trusted. Omit cookies, Origin, the query string and body. Twelve failures per source block further attempts for the rest of a 60-second window.
+- The issuing Hub process keeps only an in-memory digest and cancellation reference for each grant. Redeem on that same instance. The installer reads the code on stdin or from a terminal with echo disabled. Only the target receives the new bearer in this flow, stored under `/etc/culse-agent/agent.token` (`root:culse-agent`, `0640`).
+
+- The paired CI check consumes the two native artifacts from the same workflow run. It checks architectures and SHA-256 digests for the installer and both Agents, then exercises the install UI in both languages. The dashboard does not prefetch the binaries.
+- Test one disposable node first. Check the correct binary, redemption, first WSS report and node revocation. Keep admin routes behind SSH. Hiding a sign-in link does not restrict API access.
+
+### Administrator two-factor authentication
+
+1. Keep your SSH tunnel. Sign in on loopback and open **Settings → Administrator → Two-factor authentication → Set up authenticator**. A trusted local HTTPS proxy is also supported. Node credential issuance, rotation and sign-in changes require one of these channels. Setup requires a Hub built with Mbed TLS.
+2. Confirm your password. Scan the locally generated QR or enter the key within five minutes. Keep the six recovery codes offline, acknowledge that you saved them, and confirm with a six-digit code. Two-factor changes close other sessions and revoke pending Agent grants. A username change keeps only this session. A password change ends every session.
+3. Enter the password first, then an authenticator or unused recovery code. The Hub accepts the current 30-second step and its adjacent steps, rejects spent steps and rate-limits failures. Keep both clocks synchronized.
+4. Replacing codes or disabling two-factor authentication requires your password and a second factor. A replacement invalidates all old codes. Save the new codes immediately. If the response is lost, check the status before replacing them again. If the authenticator is lost, use one recovery code to sign in and another to disable and set up a replacement. Act before only one code remains.
+
+Protect `secrets.ini` with mode `0600` and a private directory. It contains recovery digests and a recoverable, unencrypted authenticator seed. It is separate from browser database downloads. Encrypt its private backup and keep it out of Git. Older versions cannot read protected credentials. Restore matching binaries, configuration, database and credentials on rollback. Older snapshots may reintroduce retired tokens and spent recovery codes. Review and rotate them after a restore.
 
 ## Configuration & Operations
 
@@ -81,7 +122,7 @@ All other settings (site title, theme, globe default, nodes, sorting, billing, t
 
 ### Local extensions to v0.2.0
 
-Back up the database, configuration and separate secrets file before upgrading. This Hub upgrades SQLite to schema 8. Roll back the binary and the matching old database together. Existing thresholds, report switches and legacy single or disabled reminders are retained. Update the Hub first. Upgrade agents for ICMP and manual interface selection. Older agents still send metrics and run TCP probes. Forward the agent’s `X-Culse-Network: net-v1` WebSocket request header. The Hub confirms support through its extended probe configuration.
+Back up the database, configuration and separate secrets file before upgrading. This Hub upgrades SQLite to schema 9. Roll back the binary and the matching old database together. Existing thresholds, report switches and legacy single or disabled reminders are retained. Update the Hub first. Upgrade agents for ICMP and manual interface selection. Older agents still send metrics and run TCP probes. Forward the agent’s `X-Culse-Network: net-v1` WebSocket request header. The Hub confirms support through its extended probe configuration.
 
 Check these settings before upgrading.
 
@@ -102,6 +143,9 @@ Check these settings before upgrading.
 - **Resource alerts** Fresh databases use 80% CPU, RAM and disk thresholds sustained for 300 seconds, with both speed limits off. Override individual metrics and duration per node. Blank fields inherit global values. A zero threshold disables that metric. Both alert and recovery require sustained samples. Disconnects or extended gaps break the timer.
 - **Node events** Administrators can expand an event to see its reading, threshold, duration and rule source as they were at the time. Resource and network recoveries go only to unchanged destinations that acknowledged the alert. On restart, the Hub marks open observations as interrupted.
 - **Network quality and renewals** Network alerts start disabled. The suggested rule uses three consecutive failures or three consecutive results above 250 ms per node and carrier. Two normal results confirm recovery. A zero latency threshold checks failures only. New agents distinguish DNS lookup failures, missing permissions and unavailable probes. These conditions and offline nodes are excluded from loss calculations. New databases schedule renewal reminders at 09:00 UTC+8, 7, 3 and 1 days before expiry. Optionally include the expiry date and one additional 1–365 day offset. One-time contracts and undated nodes are skipped.
+- **Access and preview** Expand **Guest preview** to project the draft through the Hub's public field selection without saving. Negotiated capabilities and credential lifecycle actions are admin-only. The timeline omits secrets. Confirm **Disable Agent** to disconnect and invalidate its bearer and grants, retaining usage and history. A new credential is required. The remote service remains installed.
+- **Maintenance** Mute a node for 30 minutes, two hours or until a local time up to seven days ahead. Monitoring continues. Offline, resource and network notifications including recoveries pause. Only still-open incidents are summarized at the end. Quota, renewal and report schedules continue. Shared-target alarms on the same carrier are grouped within 30 seconds in batches of up to 16 nodes. Incident and recovery tracking remains per node.
+- **Sampling and quota** Select the three-carrier latency heading for attempt, answer, failure and coverage counts. Loss divides failures by actual attempts. Coverage counts time buckets with observations. Billing resets at UTC midnight. The detail page estimates depletion only before reset using 3–7 consecutive complete, stable UTC days from the same cycle, billing rules and interface selection. Estimates refresh hourly and do not trigger notifications. They cannot anticipate provider corrections or future spikes.
 - **Availability and events** The first valid sample starts a run. Disconnection is confirmed after 30 seconds. Brief reconnects may merge. Missing metrics and Hub downtime leave unknown intervals. Availability over 24 hours, 7 or 30 days uses observed time only and flags coverage below 90%. Guests see aggregate buckets. Administrators can inspect presence, network, resource and renewal events over the last 30 days, five at a time. Notification delivery history remains separate. Availability is committed in the history batch with bounded buffering and retry backoff. Repeated boot identity changes are grouped per node for 60 seconds. Cleanup retains up to 1,024 closed events per node including at most 512 reboots. Open incidents are exempt.
 - **Daily traffic alert** checks each node’s combined upload and download once a minute. A total strictly above the limit triggers a daily notification per node and channel. The initial limit for new databases is 50 GiB. Set 1–1,000,000 GiB or 0 to disable. The day starts at midnight in the report time zone, independent of rate alerts, billing cycles and report schedules.
 - Optional daily, Monday and first-of-month traffic reports cover the previous local calendar period. The default send time is 09:00 UTC+8. The Hub can catch up later the same day. Reports flag known interface gaps and include all nodes, including hidden ones, and go to the existing Telegram and webhook channels. Use trusted recipients. Hourly interface deltas start at upgrade, are retained for 40 days and are independent of billing resets.

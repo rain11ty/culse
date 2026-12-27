@@ -91,7 +91,7 @@ static void assert_file_lacks_secrets(const char *path, const char *const *secre
         assert(got == (size_t)sz);
         for (size_t i = 0; i < nsec; i++) {
             if (bytes_contain(buf, got, secrets[i])) {
-                fprintf(stderr, "FAIL TEST-C-02: plaintext secret '%s' found in %s\n", secrets[i], path);
+                fprintf(stderr, "FAIL TEST-C-02: plaintext secret at index %zu found in %s\n", i, path);
                 free(buf);
                 fclose(fp);
                 assert(0);
@@ -266,7 +266,7 @@ static void assert_strict_guest_projection(const char *transport, const char *js
         "online_sec", "offline_sec", "today_rx_bytes", "today_tx_bytes", "today_incomplete",
         "net_invalid", "group", "tags",
         "online", "metric_age_sec", "public_remark", "price", "currency", "bill_cycle", "expires_at",
-        "cycle_mode", "cycle_quota_gb", "reset_day", "cycle_used_bytes",
+        "cycle_mode", "cycle_quota_gb", "reset_day", "cycle_used_bytes", "forecast_day", "forecast_days",
         "cycle_rx_bytes", "cycle_tx_bytes",
         "total_rx_bytes", "total_tx_bytes", "os_family", "os_full", "arch", "virt",
         "cores", "cpu", "ram_pct", "ram_used_mb", "ram_total_mb",
@@ -727,7 +727,11 @@ static void run_contract_suite(void) {
                         resp, 262144U, &rlen, NULL, 0U) == 404);
     assert(strcmp((const char *)resp, "{\"error\":\"not_found\"}") == 0);
 
-    /* All 12 /api/admin/ endpoints must reject unauthenticated guests with 401 */
+    /* A stale install command must get a genuine 404, never the SPA entry point. */
+    assert(http_call_ex(port, "GET", "/assets/culse-agent-linux-amd64-missing.bin", NULL, NULL, NULL,
+                        resp, 262144U, &rlen, NULL, 0U) == 404);
+
+    /* All 15 /api/admin/ endpoints must reject unauthenticated guests with 401 */
     static const struct {
         const char *method;
         const char *path;
@@ -737,6 +741,13 @@ static void run_contract_suite(void) {
         { "DELETE", "/api/admin/nodes/pub-1",         NULL },
         { "POST",   "/api/admin/nodes/pub-1/traffic", "{\"rx_bytes\":1,\"tx_bytes\":1}" },
         { "POST",   "/api/admin/nodes/pub-1/token",   NULL },
+        { "POST",   "/api/admin/nodes/preview",       "{}" },
+        { "POST",   "/api/admin/nodes/pub-1/operations", "{}" },
+        { "GET",    "/api/admin/nodes/pub-1/enrollment", NULL },
+        { "POST",   "/api/admin/nodes/pub-1/enrollment", "{}" },
+        { "DELETE", "/api/admin/nodes/pub-1/enrollment", "{}" },
+        { "GET",    "/api/admin/mfa",                NULL },
+        { "POST",   "/api/admin/mfa",                "{}" },
         { "POST",   "/api/admin/settings",            "{\"site_title\":\"hacked\"}" },
         { "POST",   "/api/admin/geoip/download",      "{\"url\":\"https://example.invalid/g.mmdb\"}" },
         { "POST",   "/api/admin/pings",               "{\"targets\":[]}" },
@@ -756,30 +767,39 @@ static void run_contract_suite(void) {
             assert(0);
         }
     }
-    fprintf(stderr, "PASS TEST-C-01: strict Guest JSON allowlist (HTTP + WS) & 401 on all 12 admin routes\n");
+    fprintf(stderr, "PASS TEST-C-01: strict Guest JSON allowlist (HTTP + WS) & 401 on all 15 admin routes\n");
 
     assert(http_call_ex(port, "GET", "/api/admin/alerts/history", sid, NULL, NULL,
                         resp, 262144U, &rlen, NULL, 0U) == 200);
     assert(resp[0] == '[' && !strstr((const char *)resp, "webhook_url") && !strstr((const char *)resp, "tg_bot_token"));
 
     /* === TEST-C-02: Zero plaintext tokens/secrets in SQLite DB, WAL, and streamed hot backup === */
-    const char *secrets[5] = { pub_tok, priv_tok, admin_pw, tg_tok, wh_sec };
-    assert_file_lacks_secrets(db_path, secrets, 5U);
+    /* No grant, even one that is still active, may enter durable state. */
+    assert(http_call_ex(port, "POST", "/api/admin/nodes/priv-hidden/enrollment", sid, NULL, "{}",
+                        resp, 262144U, &rlen, NULL, 0U) == 200);
+    yyjson_doc *grant_doc = yyjson_read((char *)resp, rlen, 0);
+    assert(grant_doc);
+    const char *grant = yyjson_get_str(yyjson_obj_get(yyjson_doc_get_root(grant_doc), "code"));
+    assert(grant && strlen(grant) == 75);
+    const char *secrets[] = { pub_tok, priv_tok, admin_pw, tg_tok, wh_sec, grant };
+    const size_t secret_count = sizeof(secrets) / sizeof(*secrets);
+    assert_file_lacks_secrets(db_path, secrets, secret_count);
     char wal_path[160];
     (void)snprintf(wal_path, sizeof(wal_path), "%s-wal", db_path);
-    assert_file_lacks_secrets(wal_path, secrets, 5U);
+    assert_file_lacks_secrets(wal_path, secrets, secret_count);
 
 #if CULSE_HAVE_SQLITE3
     assert(http_call_ex(port, "GET", "/api/admin/backup", sid, NULL, NULL,
                         resp, 262144U, &rlen, NULL, 0U) == 200);
     assert(rlen > 100U && memcmp(resp, "SQLite format 3\0", 16U) == 0);
-    for (size_t i = 0; i < 5U; i++) {
+    for (size_t i = 0; i < secret_count; i++) {
         if (bytes_contain(resp, rlen, secrets[i])) {
-            fprintf(stderr, "FAIL TEST-C-02: plaintext secret '%s' found in /api/admin/backup\n", secrets[i]);
+            fprintf(stderr, "FAIL TEST-C-02: plaintext secret at index %zu found in /api/admin/backup\n", i);
             assert(0);
         }
     }
 #endif
+    yyjson_doc_free(grant_doc);
     fprintf(stderr, "PASS TEST-C-02: zero plaintext tokens/secrets in culse.db, WAL, and backup\n");
 
     /* === TEST-C-03: Agent URL query-param token rejection === */

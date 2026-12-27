@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DIST_DIR = path.resolve(__dirname, "../dist");
+export const BUNDLED = fs.readdirSync(path.join(DIST_DIR, "assets")).some(n => /^culse-agent-linux-.+\.bin$/.test(n));
 
 const MIME = {
   ".html": "text/html; charset=utf-8",
@@ -269,6 +270,7 @@ const EDITABLE = ["group", "tags", "public_labels", "interfaces", "probe_ids", "
 export async function startMockHub() {
   const assets = loadDistAssets(DIST_DIR);
   let isAdmin = false;
+  let factor = false;
   let tick = 1;
   let trafficScale = 1;
   let serverTs = Math.floor(Date.now() / 1000);
@@ -284,6 +286,13 @@ export async function startMockHub() {
   let created = [];
   let removed = new Set();
   let tokenSeq = 0;
+  const grants = new Map();
+  let seq = 0;
+  const issue = (id) => {
+    const ref = (++seq).toString(16).padStart(16, "0");
+    grants.set(id, ref);
+    return { ok: true, id, ref, expires_in: 600, code: "culse_join_" + ref.repeat(4) };
+  };
   let faults = [];
   let events = [], subset = null;
   let latencyOverride;
@@ -292,6 +301,7 @@ export async function startMockHub() {
   const requests = [];
 
   const reset = () => {
+    factor = false;
     site = initialSite();
     secrets = { telegramToken: "", webhookSecret: "", username: "admin", password: MOCK_PASSWORD };
     alertTest = { state: "idle", error: "" };
@@ -301,6 +311,7 @@ export async function startMockHub() {
     created = [];
     removed = new Set();
     tokenSeq = 0;
+    grants.clear();
     faults = [];
     events = [];
     subset = null;
@@ -321,7 +332,7 @@ export async function startMockHub() {
       if (isAdmin) n.probe_ids = ids;
       else {
         if (n.public_labels === false) { delete n.group; delete n.tags; }
-        for (const k of ["probe_ids","interfaces","overrides","private_remark","public_labels","net_v1","ip4","ip6",
+        for (const k of ["mute_until","access_state","probe_ids","interfaces","overrides","private_remark","public_labels","net_v1","ip4","ip6",
           "effective_interfaces","available_interfaces","applied_interfaces","auto_renew","hidden","kernel","agent_version"]) delete n[k];
       }
       return n;
@@ -444,6 +455,13 @@ export async function startMockHub() {
       return;
     }
     if (url.pathname === "/api/login" && req.method === "POST") {
+      if (factor) {
+        void readBody(req).then(({ code }) => {
+          if (code === "123456") isAdmin = true;
+          send(res, isAdmin ? 200 : 401, isAdmin ? { ok: true } : { error: code ? "invalid_credentials" : "factor_required" });
+        });
+        return;
+      }
       isAdmin = true;
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end('{"ok":true}');
@@ -469,10 +487,32 @@ export async function startMockHub() {
       }).filter(e => (!kind || e.kind === kind) && (!before || e.id < before));
       return send(res, 200, { events: rows.slice(0,5), more: rows.length > 5 });
     }
+    if (url.pathname === "/api/admin/mfa") {
+      if (!isAdmin) return send(res, 401, { error: "auth_required" });
+      if (req.method === "GET") return send(res, 200, { supported: true, enabled: factor, remaining: factor ? 6 : 0 });
+      void readBody(req).then(({ action, password, code }) => {
+        if (action === "cancel") return send(res, 200, { ok: true });
+        if ((action !== "enable" && password !== MOCK_PASSWORD) || (action !== "begin" && code !== "123456"))
+          return send(res, 403, { error: "invalid_factor" });
+        if (action === "begin" || action === "renew") return send(res, 200, {
+          secret: action === "begin" ? "ABCDEFGH".repeat(4) : "",
+          codes: Array.from({length:6}, (_,i) => String(i+1).repeat(32))
+        });
+        factor = action === "enable";
+        return send(res, 200, { ok: true });
+      });
+      return;
+    }
     if (url.pathname === "/api/admin/alerts/history" && req.method === "GET") {
       if (!isAdmin) return send(res, 401, { error: "unauthorized" });
       const fault = takeFault(req.method, url.pathname);
       return fault ? send(res, fault.status, { error: fault.code }) : send(res, 200, events);
+    }
+    const join = url.pathname.match(/^\/api\/admin\/nodes\/([^/]+)\/enrollment$/);
+    if (join && !isAdmin) return send(res, 401, { error: "unauthorized" });
+    if (join && req.method === "GET") {
+      const ref = grants.get(join[1]) || "";
+      return send(res, 200, { ref, expires_in: ref ? 600 : 0 });
     }
     if (url.pathname.startsWith("/api/admin/") && req.method !== "GET") {
       void (async () => {
@@ -486,9 +526,34 @@ export async function startMockHub() {
         const bump = () => site[domain] === undefined ? undefined : ++site[domain];
         const fault = takeFault(req.method, url.pathname);
         if (fault) { send(res, fault.status, { error: fault.code }); return; }
+        if (join) {
+          const id = join[1];
+          if (req.method === "POST") return send(res, 200, issue(id));
+          if (!body.ref || grants.get(id) !== body.ref) return send(res, 409, { error: "enrollment_changed" });
+          grants.delete(id);
+          return send(res, 200, { ok: true });
+        }
         const tokenRoute = url.pathname.match(/^\/api\/admin\/nodes\/([^/]+)\/token$/);
         const nodeRoute = url.pathname.match(/^\/api\/admin\/nodes\/([^/]+)$/);
 
+        const op = url.pathname.match(/^\/api\/admin\/nodes\/([^/]+)\/operations$/);
+        if (op) {
+          const id = op[1];
+          edits.set(id, { ...edits.get(id), mute_until: body.mute_until ?? 0,
+            ...(body.pause ? { access_state:1, online:false } : {}) });
+          send(res, 200, { ok:true, revision:bump() });
+          pushState();
+          return;
+        }
+        if (url.pathname === "/api/admin/nodes/preview") {
+          const n = buildNodes(tick, trafficScale, true, false, serverTs).find(v => v.id === body.id) || { pings:[], online:false };
+          for (const key of ["id","name","public_remark","price","currency","expires_at","bill_cycle"])
+            if (key in body) n[key] = body[key];
+          n.group = body.public_labels ? body.group : "";
+          n.tags = body.public_labels ? body.tags : [];
+          return send(res, 200, { is_admin:false, server_ts:serverTs, site:{}, nodes:body.hidden ? [] : [n],
+            ping_targets:pingTargets.filter(t => t.carrier).map(({id,carrier,name})=>({id,carrier,name})) });
+        }
         if (url.pathname === "/api/admin/nodes/batch") {
           const nodes = allNodes(false);
           for (const id of body.ids) {
@@ -512,7 +577,7 @@ export async function startMockHub() {
             delete node.lon;
             created.push(node);
             edits.set(made, Object.fromEntries(EDITABLE.filter((k) => k in body).map((k) => [NODE_FIELD[k] || k, body[k]])));
-            send(res, 200, { ok: true, id: made, token: "test-token" });
+            send(res, 200, body.enroll ? issue(made) : { ok: true, id: made, token: "test-token" });
             pushState();
             return;
           }
@@ -643,6 +708,7 @@ export async function startMockHub() {
     fault: (method, path, status, code) => { faults.push({ method, path, status, code }); },
     setEvents: (rows) => { events = rows; },
     recoverIncident: () => { recovered = true; },
+    replaceEnrollment: (id) => issue(id),
     setLatency: (history) => { latencyOverride = history; },
     setAvailability: (data, status = 200) => { availabilityOverride = data && { data, status }; },
     setNode: (id, fields) => { edits.set(id, fields); },

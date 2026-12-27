@@ -95,6 +95,10 @@ jobs:
         with:
           persist-credentials: false
 
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "26"
+
       - name: Install C build dependencies
         run: |
           sudo apt-get update
@@ -111,6 +115,7 @@ jobs:
           export PKG_CONFIG_PATH="$HOME/mbedtls/lib/pkgconfig"
           pkg-config --modversion mbedtls
           make HAVE_MBEDTLS=1 all check-symbols test-asan
+          node tests/mfa_smoke.mjs
 
   gcc-analyzer:
     name: GCC -fanalyzer (non-blocking)
@@ -213,3 +218,35 @@ jobs:
             release-out/culse-hub-linux-${{ matrix.arch }}
             release-out/culse-agent-linux-${{ matrix.arch }}
           retention-days: 7
+
+  enrollment:
+    name: Verify paired Agents and installation UI
+    needs: alpine-musl-static
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "26"
+
+      - name: Download both native builds from this run
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: culse-linux-*-musl
+          path: paired
+          merge-multiple: true
+
+      - name: Build the paired installer and test both languages
+        run: |
+          npm ci --prefix scripts/pnpm --ignore-scripts --no-audit --no-fund
+          export PATH="$PWD/scripts/pnpm/node_modules/.bin:$PATH"
+          export CULSE_AGENT_DIR="$PWD/paired"
+          pnpm --dir web install --frozen-lockfile
+          pnpm --dir web build
+          node web/scripts/verify-bundle.mjs
+          cd web
+          node --test --test-concurrency=1 --test-timeout=60000 --test-name-pattern=E2E-AD-JOIN e2e/admin.test.mjs

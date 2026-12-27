@@ -133,7 +133,7 @@ typedef struct {
 } culse_traffic_ledger_t;
 
 /* The schema this build writes, kept in the file as PRAGMA user_version */
-#define CULSE_STORAGE_SCHEMA_VERSION 8
+#define CULSE_STORAGE_SCHEMA_VERSION 9
 
 /* Notification history holds only structured, non-secret metadata. */
 #define CULSE_EVENT_LIMIT 500U

@@ -798,6 +798,19 @@ main { flex: 1; min-width: 0; }
 .tg-a { display: flex; justify-content: flex-end; align-items: center; gap: 6px; min-width: 0; }
 .tg-new .tg-a > .btn { width: 100%; }
 .sheet-f { display: flex; align-items: center; gap: 10px; margin: 0 -24px; padding: 14px 24px; border-top: 1px solid var(--line); }
+.join-line, .join-actions, .join-entry { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; }
+.join-line { min-height: 32px; justify-content: space-between; overflow-wrap: anywhere; }
+.join-line > .mono { color: var(--ink-2); font-size: 12px; }
+.join-line b { display: inline-block; width: 5ch; font-variant-numeric: tabular-nums; }
+.join-actions { margin-top: 16px; }
+.join-prompt { display: flex; width: fit-content; align-items: center; gap: 7px; margin-top: 12px; font-size: 12px; color: var(--ink-2); cursor: pointer; }
+.join-message { display: grid; }
+.join-message > span { grid-area: 1 / 1; }
+.join-message > [aria-hidden="true"] { visibility: hidden; }
+.join-sheet .codebox { margin-top: 12px; white-space: pre-wrap; overflow-wrap: anywhere; user-select: all; }
+.join-sheet .sheet-f { flex-wrap: wrap; justify-content: flex-end; }
+.join-sheet .sheet-f .note:not(:empty) { white-space: normal; flex-basis: 180px; text-align: left; max-height: none; display: block; }
+.join-mode .seg { height: 32px; }
 .codebox { margin: 0; padding: 12px 14px; border-radius: 10px; background: var(--surface-2); font: 12px/1.65 var(--mono); white-space: pre; overflow-x: auto; color: var(--ink); }
 
 /* ----------------------------------------------------------------------------
@@ -948,3 +961,15 @@ main { flex: 1; min-width: 0; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { transition: none !important; animation: none !important; }
 }
+
+/* The administrator's second factor stays in the existing account sheet. */
+.mfa { min-width: 0; font-size: 12px; color: var(--ink-2); margin: 0 0 14px; }
+.mfa-head, .mfa-fields, .mfa-qr { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; }
+.mfa-head > span:first-child { color: var(--ink); font-weight: 500; }
+.mfa-body { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; margin-top: 12px; }
+.mfa-fields .field { margin: 0; flex: 0 1 272px; max-width: 100%; }
+.mfa-qr > div { flex: 1 1 240px; min-width: 0; }
+.mfa-qr code { display: block; margin: 6px 0; }
+.mfa-codes { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(246px, 100%), 1fr)); max-width: 560px; gap: 4px 12px; }
+.mfa code { font: 12px/1.55 var(--mono); overflow-wrap: anywhere; color: var(--ink); user-select: all; }
+.mfa-error { display: block; margin-top: 8px; color: var(--err); }

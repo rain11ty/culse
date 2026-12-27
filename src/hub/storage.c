@@ -387,6 +387,14 @@ static bool migrate_monitoring(sqlite3 *conn) {
         "adding node policies, history and exchange rates");
 }
 
+static bool migrate_operations(sqlite3 *conn) {
+    return exec_logged(conn,
+        "ALTER TABLE nodes ADD COLUMN mute_until INTEGER NOT NULL DEFAULT 0;"
+        "ALTER TABLE nodes ADD COLUMN access_state INTEGER NOT NULL DEFAULT 0;"
+        "ALTER TABLE nodes ADD COLUMN forecast_since INTEGER NOT NULL DEFAULT 0;",
+        "adding maintenance, Agent access and traffic boundaries");
+}
+
 /*
  * The schema version lives in PRAGMA user_version; 0 is a new file or one written before versions
  * existed. Opening a database runs every step above its version in order, each in a transaction of
@@ -411,6 +419,7 @@ static const migration_t k_migrations[] = {
     { "hourly traffic",          migrate_hourly_bytes },
     { "notification history",    migrate_alert_history },
     { "monitoring policies",     migrate_monitoring },
+    { "node operations",         migrate_operations },
 };
 
 _Static_assert(sizeof(k_migrations) / sizeof(k_migrations[0]) == CULSE_STORAGE_SCHEMA_VERSION,
@@ -862,14 +871,15 @@ static bool write_node(sqlite3 *conn, const culse_node_cfg_t *nd, const uint8_t 
     static const char *const sql =
         "INSERT INTO nodes (id,name,priority,hidden,region,lat,lon,billing_mode,traffic_quota_gb,reset_day,"
         "price,currency,bill_cycle,expires_at,auto_renew,public_remark,private_remark,token_hash,"
-        "group_name,tags,public_labels,interfaces,cpu_limit,ram_limit,disk_limit,rx_limit,tx_limit,hold_limit) "
+        "group_name,tags,public_labels,interfaces,cpu_limit,ram_limit,disk_limit,rx_limit,tx_limit,hold_limit,mute_until,access_state,forecast_since) "
         "VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,"
-        "?19,?20,?21,?22,?23,?24,?25,?26,?27,?28) "
+        "?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31) "
         "ON CONFLICT(id) DO UPDATE SET name=?2,priority=?3,hidden=?4,region=?5,lat=?6,lon=?7,"
         "billing_mode=?8,traffic_quota_gb=?9,reset_day=?10,price=?11,currency=?12,bill_cycle=?13,"
         "expires_at=?14,auto_renew=?15,public_remark=?16,private_remark=?17,"
         "group_name=?19,tags=?20,public_labels=?21,interfaces=?22,cpu_limit=?23,ram_limit=?24,"
         "disk_limit=?25,rx_limit=?26,tx_limit=?27,hold_limit=?28,"
+        "mute_until=?29,access_state=?30,forecast_since=?31,"
         "token_hash=COALESCE(?18,token_hash);";
     sqlite3_stmt *st = NULL;
     if (sqlite3_prepare_v2(conn, sql, -1, &st, NULL) != SQLITE_OK) return false;
@@ -903,6 +913,9 @@ static bool write_node(sqlite3 *conn, const culse_node_cfg_t *nd, const uint8_t 
     sqlite3_bind_text(st, 22, nd->interfaces, -1, SQLITE_TRANSIENT);
     for (int i = 0; i < (int)CULSE_OVERRIDE_COUNT; ++i)
         if (nd->override_mask & (1U << i)) sqlite3_bind_int64(st, 23+i, nd->overrides[i]);
+    sqlite3_bind_int64(st, 29, nd->mute_until);
+    sqlite3_bind_int(st, 30, nd->access_state);
+    sqlite3_bind_int64(st, 31, nd->forecast_since);
     bool ok = (sqlite3_step(st) == SQLITE_DONE);
     sqlite3_finalize(st);
     return ok && write_members(conn, nd);
@@ -996,7 +1009,7 @@ static culse_err_t read_config(culse_storage_t *db, culse_config_t *cfg) {
     if (sqlite3_prepare_v2(db->conn,
             "SELECT id,name,priority,hidden,region,lat,lon,billing_mode,traffic_quota_gb,reset_day,"
             "price,currency,bill_cycle,expires_at,auto_renew,public_remark,private_remark,"
-            "group_name,tags,public_labels,interfaces,cpu_limit,ram_limit,disk_limit,rx_limit,tx_limit,hold_limit "
+            "group_name,tags,public_labels,interfaces,cpu_limit,ram_limit,disk_limit,rx_limit,tx_limit,hold_limit,mute_until,access_state,forecast_since "
             "FROM nodes ORDER BY rowid;", -1, &st, NULL) != SQLITE_OK) {
         return CULSE_ERR_IO;
     }
@@ -1032,6 +1045,11 @@ static culse_err_t read_config(culse_storage_t *db, culse_config_t *cfg) {
             !col_text(st, 18, n->tags, sizeof(n->tags)) ||
             !col_text(st, 20, n->interfaces, sizeof(n->interfaces))) goto invalid;
         n->public_labels = sqlite3_column_int(st, 19) != 0;
+        n->mute_until = sqlite3_column_int64(st, 27);
+        int access_state = sqlite3_column_int(st, 28);
+        if (access_state < CULSE_ACCESS_ACTIVE || access_state > CULSE_ACCESS_WAITING) goto invalid;
+        n->access_state = (culse_access_state_t)access_state;
+        n->forecast_since = sqlite3_column_int64(st, 29);
         culse_notify_rules_t tmp = cfg->rules;
         for (int i = 0; i < (int)CULSE_OVERRIDE_COUNT; ++i) {
             if (sqlite3_column_type(st, 21+i) == SQLITE_NULL) continue;

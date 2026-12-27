@@ -11,10 +11,19 @@
 #define CULSE_SESSION_TTL    86400LL
 #define CULSE_ADMIN_USER_MAX 32U
 #define CULSE_ADMIN_USER_DEFAULT "admin"
+#define CULSE_ENROLL_TTL_MS 600000U
+#define CULSE_ENROLL_PREFIX "culse_join_"
+
+typedef struct {
+    uint64_t issued_ms;
+    uint8_t digest[CULSE_HASH_BYTES];
+    char ref[17]; /* Non-secret handle for cancelling exactly the displayed grant. */
+} culse_enrollment_t;
 
 typedef struct {
     char    node_id[32];
     uint8_t token_hash[CULSE_HASH_BYTES];
+    culse_enrollment_t enrollment; /* Volatile. Never saved to secrets, SQLite or backups. */
 } culse_node_secret_t;
 
 typedef struct {
@@ -37,10 +46,29 @@ typedef struct {
     uint64_t         locked_until_ms;
 } culse_ratelimit_t;
 
+#define CULSE_RECOVERY_COUNT 6U
+
+typedef struct {
+    bool     enabled;
+    uint8_t  key[20];
+    uint64_t last_step;
+    uint8_t  recovery[CULSE_RECOVERY_COUNT][CULSE_HASH_BYTES];
+} culse_factor_t;
+
+typedef struct {
+    culse_factor_t factor;
+    uint8_t session[32];
+    uint64_t started_ms;
+} culse_pending_factor_t;
+
 typedef struct {
     char                secrets_path[256];
     char                admin_user[CULSE_ADMIN_USER_MAX + 1U];
     char                admin_pw_hash[CULSE_PWHASH_MAX_LEN];
+    culse_factor_t      factor;
+    culse_pending_factor_t pending;
+    unsigned            factor_fails;
+    uint64_t            factor_at_ms;
     char                telegram_bot_token[128];
     char                webhook_secret[128];
     /* Bind each secret to its exact recipient, even across interrupted settings changes. */
@@ -91,6 +119,9 @@ culse_err_t culse_auth_set_password(culse_auth_t *auth, const char *new_pw);
  * no verification run, while the client is locked out, while the limiter table is full and the
  * shared overflow allowance is used up, or while the global Argon2 time budget is spent.
  */
+culse_err_t culse_auth_login_code(culse_auth_t *auth, const char *client_ip, const char *username,
+                                  const char *password, const char *code,
+                                  char out_sid[CULSE_SID_HEX_LEN + 1U], bool *needs_code);
 culse_err_t culse_auth_login(culse_auth_t *auth, const char *client_ip, const char *username,
                              const char *password, char out_sid[CULSE_SID_HEX_LEN + 1U]);
 /*
@@ -101,6 +132,8 @@ culse_err_t culse_auth_login(culse_auth_t *auth, const char *client_ip, const ch
 culse_err_t culse_auth_verify_password(culse_auth_t *auth, const char *client_ip, const char *password);
 bool culse_auth_verify_session(culse_auth_t *auth, const char *sid);
 void culse_auth_logout(culse_auth_t *auth, const char *sid);
+/* Revoke pending setup, open grants and sessions. NULL keeps no session. */
+void culse_auth_credentials_changed(culse_auth_t *auth, const char *keep_sid);
 
 /* Node bearer token management (BLAKE2b-256 + constant-time verify) */
 /* A fresh token: the plaintext is shown to the admin once, only its hash is ever stored. */
@@ -119,5 +152,16 @@ culse_err_t culse_auth_issue_node_token(culse_auth_t *auth, const char *node_id,
 culse_err_t culse_auth_revoke_node_token(culse_auth_t *auth, const char *node_id);
 bool culse_auth_verify_node_token(const culse_auth_t *auth, const char *bearer_token,
                                   char *out_node_id, size_t node_id_cap);
+
+/* Serialized by the Hub loop. Issue never rotates the current node token.
+ * Taking a grant consumes it even if a subsequent token write or response fails. */
+uint64_t culse_enroll_now_ms(void);
+culse_err_t culse_auth_enroll_issue(culse_auth_t *auth, const char *id, uint64_t now_ms,
+                                    char *code, size_t cap);
+unsigned culse_auth_enroll_remaining(culse_auth_t *auth, const char *id, uint64_t now_ms,
+                                     char ref[17]);
+bool culse_auth_enroll_take(culse_auth_t *auth, const char *code, uint64_t now_ms, char id[32]);
+bool culse_auth_enroll_cancel(culse_auth_t *auth, const char *id, const char *ref);
+void culse_auth_enroll_clear(culse_auth_t *auth);
 
 #endif /* CULSE_AUTH_H */

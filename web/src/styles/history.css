@@ -60,6 +60,14 @@
 .net-first .gz:nth-child(4) .g-k { display: flex; align-items: baseline; justify-content: space-between; gap: 4px; }
 .net-first .gz:nth-child(4) em { flex: 1; text-align: right; min-width: 0; margin-left: 0; overflow: hidden; text-overflow: ellipsis; }
 .net-first .scope-used { display: inline-block; min-width: 8ch; }
+.net-first .g-s:has(.scope-forecast) {
+  display: flex; align-items: baseline; justify-content: space-between; gap: 4px;
+  container-type: inline-size;
+}
+.net-first .scope-forecast { flex: none; }
+@container (max-width: 216px) {
+  .net-first .g-s:has(.scope-forecast) .scope-amount { display: none; }
+}
 .net-first .scope-period { color: var(--ink-3); font: 11.5px/1.5 var(--font-mono-cjk); }
 .net-first .kv dd.m { flex: 1; }
 .net-first .connections { white-space: nowrap; }
@@ -308,4 +316,20 @@
   .hb-main .hb-count {margin-left:2px}
   .net-first .gz{padding-inline:10px}
   .net-first .net-pane .d-net {column-gap:7px;font-size:13px}
+}
+
+/* The sample breakdown shares the graph footprint at all widths. */
+.t10-sample-button {display:inline-flex;align-items:center;gap:4px;padding:0;background:none;border:0;color:inherit;font:inherit;letter-spacing:inherit;cursor:pointer}
+.t10-sample-button>span {font:12px var(--sans);color:var(--ink-3)}
+.t10-body {position:relative}
+.t10-samples {position:absolute;inset:0;overflow:auto;display:grid;align-content:safe center;justify-items:stretch;gap:6px}
+.t10-samples~* {visibility:hidden}
+.t10-samples table {border-collapse:collapse;width:100%;line-height:1.4;font-size:clamp(10.5px,3.6cqi,12px)}
+.t10-samples th,.t10-samples td {text-align:right;padding:4px 0 4px 3px;overflow-wrap:anywhere;font-weight:400;border-bottom:1px solid var(--line)}
+.t10-samples th:first-child,.t10-samples caption {text-align:left;padding-left:0}
+.t10-samples caption {margin-bottom:4px;font-size:12px;font-weight:500}
+.t10-samples p,.t10-samples thead {color:var(--ink-3)}
+.t10-samples p {margin:0;font-size:11px;line-height:1.4}
+@container (max-width:340px) {
+  .v10 .t10-head h2:has(.t10-sample-button) small {display:none}
 }

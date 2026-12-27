@@ -211,7 +211,7 @@ function PingRows({ n, t, targetMap }: { n: NodeState; t: NodeTrail | undefined;
 /** A live figure of an offline node: the dash the list shows, in the figure's own box. */
 const NONE = "—";
 
-const NodeCard = memo(function NodeCard({ n, today, warnPct, targetMap, t }: { n: NodeState; today: number; warnPct: number; targetMap: Map<number, PingTarget>; t: NodeTrail | undefined; tick: number }) {
+export const NodeCard = memo(function NodeCard({ n, today, warnPct, targetMap, t, preview }: { preview?: boolean; n: NodeState; today: number; warnPct: number; targetMap: Map<number, PingTarget>; t: NodeTrail | undefined; tick: number }) {
   const cp = cyclePct(n.cycle_used_bytes, n.cycle_quota_gb);
   const sys = [n.os_family || "Linux", n.arch, n.virt].filter(Boolean).join(" · ");
   const L = board();
@@ -221,8 +221,12 @@ const NodeCard = memo(function NodeCard({ n, today, warnPct, targetMap, t }: { n
   const disk = diskPercent(n);
   const diskLabel = !on && disk !== null ? c.lastDisk : c.disk;
 
+  const Frame = preview ? "article" : "a";
+  const link = preview ? {} : {
+    href: `/node/${encodeURIComponent(n.id)}`, "aria-label": L.openNode(n.name) + " · " + labelFor(n), onClick: follow
+  };
   return (
-    <a class={`nc${n.online ? "" : " off"}`} href={`/node/${encodeURIComponent(n.id)}`} aria-label={L.openNode(n.name) + " · " + labelFor(n)} onClick={follow}>
+    <Frame class={`nc${n.online ? "" : " off"}`} {...link}>
       <div class="nc-h">
         {n.region ? <span class="tag">{n.region}</span> : null}
         <h3 class="nc-n" title={n.name}>{n.name}</h3>
@@ -272,7 +276,7 @@ const NodeCard = memo(function NodeCard({ n, today, warnPct, targetMap, t }: { n
 
       <PingRows n={n} t={t} targetMap={targetMap} />
       <CardFoot node={n} today={today} />
-    </a>
+    </Frame>
   );
 });
 

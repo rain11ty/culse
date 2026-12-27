@@ -356,7 +356,7 @@ export function ArmedButton({ label, confirm, hint, onEngage, disabled, onConfir
 
 /* -------------------------------------------------------------------- copy */
 
-async function copyText(text: string): Promise<boolean> {
+export async function copyText(text: string): Promise<boolean> {
   try {
     await navigator.clipboard.writeText(text);
     return true;

@@ -92,6 +92,9 @@ typedef struct {
     culse_traffic_ledger_t ledger;
     bool                   ledger_dirty;
     struct culse_quality_watch {
+        uint64_t due_ms;
+        bool high_latency;
+        uint32_t limit, attempts;
         uint16_t id;
         uint8_t slow, lost, good;
         int64_t last, since;
@@ -101,6 +104,10 @@ typedef struct {
     culse_resource_watch_t resources[5];  /* CPU, memory, disk, inbound, outbound */
     uint32_t               resource_hold_sec;
     uint64_t               last_metric_ms;
+    int64_t                access_retry;
+    int64_t                forecast_day, forecast_after;
+    unsigned               forecast_days;
+    bool                   summary_queued;
     culse_outage_t         outages[2]; /* Telegram and Webhook are acknowledged independently */
     char                   expiry_alerted_date[32]; /* expiry + reminder offset */
     int64_t                last_seen_utc;   /* last frame from its agent (unix s), kept across restarts; 0 = never */

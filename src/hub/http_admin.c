@@ -3,6 +3,7 @@
  * and the jobs some of them start: GeoIP download, alert test, backup.
  */
 #include "hub_internal.h"
+#include "culse/mfa.h"
 #include "culse/net.h"
 
 #include <fcntl.h>
@@ -137,8 +138,70 @@ static void bind_recipients(culse_auth_t *auth, const char *chat, const char *ur
     auth->recipients_bound = true;
 }
 
+/* Grants exist only on the single Hub loop. Status and cancellation use an
+ * independent, non-authorizing reference, never the code or its digest. */
+static void issue_enrollment(culse_hub_t *hub, hub_conn_t *c, const char *id, bool created) {
+    if (culse_node_is_online(culse_hub_find_live(hub, id, false))) {
+        hub_send_json(hub, c, 409, "Conflict", NULL, "{\"error\":\"node_online\"}");
+        return;
+    }
+    char code[128] = "", ref[17], body[320];
+    uint64_t now = culse_enroll_now_ms();
+    if (culse_auth_enroll_issue(&hub->auth, id, now, code, sizeof(code)) != CULSE_OK) {
+        /* The new node is already durable. Let the UI retry issuance for
+         * this id rather than retrying creation with a new random id. */
+        if (created) {
+            snprintf(body, sizeof(body), "{\"ok\":true,\"id\":\"%s\",\"expires_in\":0}", id);
+            hub_send_json(hub, c, 200, "OK", NULL, body);
+            return;
+        }
+        hub_send_json(hub, c, 503, "Service Unavailable", NULL, "{\"error\":\"enrollment_unavailable\"}");
+        return;
+    }
+    hub_access_event(hub, id, "issued");
+    unsigned ms = culse_auth_enroll_remaining(&hub->auth, id, now, ref);
+    snprintf(body, sizeof(body),
+             "{\"ok\":true,\"id\":\"%s\",\"code\":\"%s\",\"ref\":\"%s\",\"expires_in\":%u}",
+             id, code, ref, ms / 1000U);
+    culse_wipe(code, sizeof(code));
+    hub_send_json(hub, c, 200, "OK", NULL, body);
+    culse_wipe(body, sizeof(body));
+}
+
+/* /api/admin/nodes/<id>/enrollment — invalidating a stale tab must not
+ * invalidate a newer command issued by a different administrator. */
+void hub_admin_enrollment(culse_hub_t *hub, hub_conn_t *c, const hub_http_ctx_t *x) {
+    const char *start = x->req->path + sizeof("/api/admin/nodes/") - 1U;
+    size_t len = strcspn(start, "/");
+    char id[32];
+    if (!len || len >= sizeof(id)) goto missing;
+    memcpy(id, start, len);
+    id[len] = 0;
+    if (!hub_find_node_cfg(hub, id)) goto missing;
+    if (!strcmp(x->req->method, "POST")) {
+        if (!hub_require_private_channel(hub, c, x->req)) return;
+        issue_enrollment(hub, c, id, false);
+    } else if (!strcmp(x->req->method, "DELETE")) {
+        yyjson_doc *doc = hub_read_json(x->body, x->body_len);
+        const char *ref = doc ? yyjson_get_str(yyjson_obj_get(yyjson_doc_get_root(doc), "ref")) : NULL;
+        bool ok = culse_auth_enroll_cancel(&hub->auth, id, ref);
+        if (ok) hub_access_event(hub, id, "revoked");
+        yyjson_doc_free(doc);
+        if (ok) hub_send_json(hub, c, 200, "OK", NULL, "{\"ok\":true}");
+        else hub_send_json(hub, c, 409, "Conflict", NULL, "{\"error\":\"enrollment_changed\"}");
+    } else {
+        char ref[17], out[96];
+        unsigned ms = culse_auth_enroll_remaining(&hub->auth, id, culse_enroll_now_ms(), ref);
+        snprintf(out, sizeof(out), "{\"ref\":\"%s\",\"expires_in\":%u}", ref, (ms + 999U) / 1000U);
+        hub_send_json(hub, c, 200, "OK", NULL, out);
+    }
+    return;
+missing:
+    hub_send_json(hub, c, 404, "Not Found", NULL, "{\"error\":\"invalid_node\"}");
+}
+
 /* POST /api/admin/nodes: add a node, or change one */
-void hub_admin_node_save(culse_hub_t *hub, hub_conn_t *c, const hub_http_ctx_t *x) {
+static void node_draft(culse_hub_t *hub, hub_conn_t *c, const hub_http_ctx_t *x, bool preview) {
     const char *body = x->body;
     size_t body_len = x->body_len;
     yyjson_doc *doc = hub_read_json(body, body_len);
@@ -158,6 +221,13 @@ void hub_admin_node_save(culse_hub_t *hub, hub_conn_t *c, const hub_http_ctx_t *
      * is already in use is refused: adding must never overwrite a node that exists.
      */
     bool want_new = yyjson_is_true(yyjson_obj_get(root, "create"));
+    yyjson_val *enroll_arg = yyjson_obj_get(root, "enroll");
+    if (enroll_arg && (!want_new || !yyjson_is_bool(enroll_arg))) {
+        yyjson_doc_free(doc);
+        hub_send_json(hub, c, 400, "Bad Request", NULL, "{\"error\":\"invalid_enrollment_mode\"}");
+        return;
+    }
+    bool enroll = yyjson_is_true(enroll_arg);
     char gen_id[NODE_ID_GEN_LEN + 1U];
     if (want_new && (id == NULL || id[0] == '\0') && hub->cfg.node_count < CULSE_MAX_NODES) {
         if (!hub_gen_node_id(hub, gen_id)) {
@@ -174,6 +244,10 @@ void hub_admin_node_save(culse_hub_t *hub, hub_conn_t *c, const hub_http_ctx_t *
         return;
     }
     bool is_new = (cur == NULL);
+    if (is_new && !preview && !hub_require_private_channel(hub, c, x->req)) {
+        yyjson_doc_free(doc);
+        return;
+    }
     if (!hub_node_id_valid(id) ||
         (is_new && hub->cfg.node_count >= CULSE_MAX_NODES)) {
         yyjson_doc_free(doc);
@@ -257,6 +331,17 @@ void hub_admin_node_save(culse_hub_t *hub, hub_conn_t *c, const hub_http_ctx_t *
             return;
         }
     }
+    if (preview) {
+        yyjson_doc_free(doc);
+        char *result = hub_guest_preview(hub, &nd);
+        if (result) hub_send_json(hub, c, 200, "OK", NULL, result);
+        else hub_send_json(hub, c, 503, "Service Unavailable", NULL, "{\"error\":\"unavailable\"}");
+        free(result);
+        return;
+    }
+    if (is_new || strcmp(cur->interfaces, nd.interfaces) || cur->billing_mode != nd.billing_mode ||
+        cur->reset_day != nd.reset_day) nd.forecast_since = culse_now_utc_sec();
+    if (is_new && !enroll) nd.access_state = CULSE_ACCESS_WAITING;
     bool changed = cur && (strcmp(cur->interfaces, nd.interfaces) ||
                             memcmp(cur->exceptions, nd.exceptions, sizeof(nd.exceptions)));
     yyjson_doc_free(doc);
@@ -285,6 +370,11 @@ void hub_admin_node_save(culse_hub_t *hub, hub_conn_t *c, const hub_http_ctx_t *
         (void)culse_auth_set_node_token(&hub->auth, nd.id, token_hash);
         culse_wipe(token_hash, sizeof(token_hash));
     }
+    if (!is_new && (nd.forecast_since != cur->forecast_since || nd.traffic_quota_gb != cur->traffic_quota_gb ||
+                    nd.billing_mode != cur->billing_mode || nd.reset_day != cur->reset_day)) {
+        culse_node_live_t *live = culse_hub_find_live(hub, nd.id, false);
+        if (live) live->forecast_day = live->forecast_after = 0;
+    }
     *cur = nd;
     ++hub->nodes_revision;
     if (changed) {
@@ -292,6 +382,13 @@ void hub_admin_node_save(culse_hub_t *hub, hub_conn_t *c, const hub_http_ctx_t *
         hub_push_ping_config_node(hub, nd.id);
     }
 
+    /* A one-click node starts with an unreachable random bearer. The long-term
+     * credential is minted only at redemption, never returned to the browser. */
+    if (enroll) {
+        culse_wipe(token_plain, sizeof(token_plain));
+        issue_enrollment(hub, c, cur->id, true);
+        return;
+    }
     /* Both id and generated token have restricted alphabets. No fallible JSON allocation
      * between committing the token hash and returning the one-time credential. */
     char out[256];
@@ -304,6 +401,15 @@ void hub_admin_node_save(culse_hub_t *hub, hub_conn_t *c, const hub_http_ctx_t *
     culse_wipe(token_plain, sizeof(token_plain));
     hub_send_json(hub, c, 200, "OK", NULL, out);
     culse_wipe(out, sizeof(out));
+}
+
+/* Use the same draft validation and public projection, but do not commit or issue credentials. */
+void hub_admin_node_preview(culse_hub_t *hub, hub_conn_t *c, const hub_http_ctx_t *x) {
+    node_draft(hub, c, x, true);
+}
+
+void hub_admin_node_save(culse_hub_t *hub, hub_conn_t *c, const hub_http_ctx_t *x) {
+    node_draft(hub, c, x, false);
 }
 
 /* POST /api/admin/nodes/<id>/traffic — correct this cycle's and/or the lifetime rx/tx counters */
@@ -343,6 +449,7 @@ void hub_admin_node_traffic(culse_hub_t *hub, hub_conn_t *c, const hub_http_ctx_
         return;
     }
     if (has_cycle) {
+        lv->forecast_day = lv->forecast_after = 0;
         culse_ledger_set_usage(&lv->ledger, nid, culse_now_utc_sec(), nc->reset_day,
                                yyjson_get_uint(rxv), yyjson_get_uint(txv));
     }
@@ -361,11 +468,12 @@ void hub_admin_node_traffic(culse_hub_t *hub, hub_conn_t *c, const hub_http_ctx_
  * settings and history. The new token is shown once, like the one given at creation.
  */
 void hub_admin_node_token(culse_hub_t *hub, hub_conn_t *c, const hub_http_ctx_t *x) {
+    if (!hub_require_private_channel(hub, c, x->req)) return;
     const culse_http_req_t *req = x->req;
     size_t plen_path = strlen(req->path);
     char nid[32];
     size_t idlen = plen_path - 17U - 6U;
-    const culse_node_cfg_t *nc = NULL;
+    culse_node_cfg_t *nc = NULL;
     if (idlen < sizeof(nid)) {
         memcpy(nid, req->path + 17U, idlen);
         nid[idlen] = '\0';
@@ -376,13 +484,7 @@ void hub_admin_node_token(culse_hub_t *hub, hub_conn_t *c, const hub_http_ctx_t 
         return;
     }
     char token_plain[128];
-    uint8_t token_hash[CULSE_HASH_BYTES];
-    /* The database gets the new hash first: a restart must never bring the old token back */
-    bool ok = culse_auth_new_node_token(token_plain, sizeof(token_plain), token_hash) == CULSE_OK &&
-              hub_store_node(hub, nc, token_hash) &&
-              culse_auth_set_node_token(&hub->auth, nc->id, token_hash) == CULSE_OK;
-    culse_wipe(token_hash, sizeof(token_hash));
-    if (!ok) {
+    if (!hub_rotate_node_token(hub, nc, token_plain)) {
         culse_wipe(token_plain, sizeof(token_plain));
         hub_send_json(hub, c, 500, "Internal Server Error", NULL, "{\"error\":\"token_failed\"}");
         return;
@@ -392,6 +494,7 @@ void hub_admin_node_token(culse_hub_t *hub, hub_conn_t *c, const hub_http_ctx_t 
             hub_conn_close(hub, &hub->conns[k]);
         }
     }
+    hub_access_event(hub, nc->id, "rotated");
     CULSE_LOGI("hub", "agent token reissued: node=%s", nc->id);
     char out[192];
     int on = snprintf(out, sizeof(out), "{\"ok\":true,\"token\":\"%s\"}", token_plain);
@@ -550,6 +653,10 @@ void hub_admin_settings(culse_hub_t *hub, hub_conn_t *c, const hub_http_ctx_t *x
     bool user_change = new_user != NULL && strcmp(new_user, hub->auth.admin_user) != 0;
     bool pw_change = new_pw != NULL && new_pw[0] != '\0';
     if (user_change || pw_change) {
+        if (!hub_require_private_channel(hub, c, req)) {
+            yyjson_doc_free(doc);
+            return;
+        }
         if (hub_kdf_defer(hub, c)) {
             yyjson_doc_free(doc);
             return;
@@ -560,6 +667,8 @@ void hub_admin_settings(culse_hub_t *hub, hub_conn_t *c, const hub_http_ctx_t *x
         culse_err_t verr = culse_auth_verify_password(
             &hub->auth, client_ip, yyjson_get_str(yyjson_obj_get(root, "current_password")));
         hub_kdf_note(hub, kdf_runs);
+        bool step_up = verr == CULSE_OK && hub->auth.factor.enabled;
+        if (step_up) verr = culse_mfa_prove(&hub->auth, yyjson_get_str(yyjson_obj_get(root, "code")), culse_now_utc_sec());
         if (verr != CULSE_OK) {
             yyjson_doc_free(doc);
             if (verr == CULSE_ERR_LIMIT) {
@@ -567,7 +676,8 @@ void hub_admin_settings(culse_hub_t *hub, hub_conn_t *c, const hub_http_ctx_t *x
             } else if (verr != CULSE_ERR_AUTH) {
                 hub_send_json(hub, c, 503, "Service Unavailable", NULL, "{\"error\":\"auth_unavailable\"}");
             } else {
-                hub_send_json(hub, c, 403, "Forbidden", NULL, "{\"error\":\"invalid_current_password\"}");
+                hub_send_json(hub, c, 403, "Forbidden", NULL, step_up ?
+                    "{\"error\":\"invalid_factor\"}" : "{\"error\":\"invalid_current_password\"}");
             }
             return;
         }
@@ -591,11 +701,16 @@ void hub_admin_settings(culse_hub_t *hub, hub_conn_t *c, const hub_http_ctx_t *x
         next = malloc(sizeof(*next));
         if (next == NULL) goto prepare_failed;
         *next = hub->auth;
+        if (pw_change || user_change) {
+            char sid[CULSE_SID_HEX_LEN + 8U] = {0};
+            bool keep = !pw_change && culse_http_cookie_get(req->headers, req->num_headers, "culse_sid", sid, sizeof(sid));
+            culse_auth_credentials_changed(next, keep ? sid : NULL);
+            culse_wipe(sid, sizeof(sid));
+        }
         if (user_change) culse_strlcpy(next->admin_user, sizeof(next->admin_user), new_user);
         if (pw_change) {
             if (culse_password_hash(new_pw, strlen(new_pw), next->argon2_mem_kib, next->argon2_passes,
                                     next->admin_pw_hash, sizeof(next->admin_pw_hash)) != CULSE_OK) goto prepare_failed;
-            culse_wipe(next->sessions, sizeof(next->sessions));
         }
         memcpy(next->telegram_bot_token, ac.tg_bot_token, sizeof(next->telegram_bot_token));
         memcpy(next->webhook_secret, ac.webhook_secret, sizeof(next->webhook_secret));

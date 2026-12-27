@@ -73,6 +73,12 @@ void hub_check_resources(culse_hub_t *hub, culse_node_live_t *lv, const culse_no
                     "resource", checks[i].label, "limit", high ? 0 : 1, &snapshot))
                 w->incident = high;
         }
+        if (hub_quiet(nc)) {
+            w->alerted = w->incident;
+            w->pending = w->incident != high;
+            w->unconfigured = false;
+            continue;
+        }
         /* A queued (or never queued) notification cannot determine whether
          * an incident happened. Retry the two transitions independently. */
         if (high == w->alerted) {
@@ -135,6 +141,49 @@ void hub_refresh_quality(culse_hub_t *hub, bool thresholds_changed) {
     }
 }
 
+/* At most one active target per carrier. Use its stable ID, never a name or a
+ * similar-looking address, as the grouping key. Cap both message and receipt work. */
+static bool shared_target(const culse_hub_t *hub, const culse_ping_cfg_t *p, const char *id) {
+    for (size_t i = 0; i < hub->cfg.node_count; ++i) {
+        const culse_node_cfg_t *other = &hub->cfg.nodes[i];
+        if (strcmp(other->id, id) && !hub_quiet(other) && culse_ping_assigned(other, p)) return true;
+    }
+    return false;
+}
+
+void hub_flush_quality(culse_hub_t *hub, uint64_t ms) {
+    for (unsigned k = 0; k < 3; ++k) {
+        uint16_t id = 0;
+        for (size_t i = 0; i < hub->live_count; ++i) {
+            struct culse_quality_watch *w = &hub->live[i].quality[k];
+            if (w->due_ms && w->due_ms <= ms) { id = w->id; break; }
+        }
+        if (!id) continue;
+        culse_node_live_t *nodes[16];
+        size_t count = 0;
+        char body[2048];
+        size_t used = 0;
+        for (size_t i = 0; i < hub->live_count && count < 16; ++i) {
+            culse_node_live_t *lv = &hub->live[i];
+            struct culse_quality_watch *w = &lv->quality[k];
+            if (w->id != id || !w->due_ms) continue;
+            const culse_node_cfg_t *n = hub_find_node_cfg(hub, lv->node_id);
+            if (!n || hub_quiet(n) || !w->since || w->notified) { w->due_ms = 0; continue; }
+            int len = w->high_latency ?
+                snprintf(body+used, sizeof(body)-used, "\n%s · 连续 %u 次超过 %u ms", n->name, w->attempts, w->limit) :
+                snprintf(body+used, sizeof(body)-used, "\n%s · 连续 %u 次探测失败", n->name, w->attempts);
+            if (len < 0 || (size_t)len >= sizeof(body)-used) { body[used] = 0; break; }
+            used += (size_t)len;
+            nodes[count++] = lv;
+        }
+        if (!count) continue;
+        char msg[2304];
+        (void)snprintf(msg, sizeof(msg), "[culse] %s · %zu 台节点网络异常%s%s",
+                       carrier_names[k], count, count > 1 ? " · 同一探测目标，请同时检查目标与线路" : "", body);
+        (void)hub_notify_group(hub, nodes, count, k, carriers[k], msg);
+    }
+}
+
 void hub_check_quality(culse_hub_t *hub, culse_node_live_t *lv, const culse_ping_cfg_t *p,
                        const culse_ping_sample_t *sample, int64_t now, uint64_t ms) {
     const culse_notify_rules_t *r = &hub->cfg.rules;
@@ -181,10 +230,24 @@ void hub_check_quality(culse_hub_t *hub, culse_node_live_t *lv, const culse_ping
         (void)culse_storage_incident_rule(hub->storage, lv->node_id, now, "network", carriers[k],
                                           slow ? "latency" : "timeout", 0, &snapshot);
     }
+    if (recovery && w->due_ms && !hub_quiet(node)) {
+        /* A short incident must not vanish during the grouping window. */
+        w->due_ms = ms;
+        hub_flush_quality(hub, ms);
+        if (w->due_ms) return;
+    }
     if (recovery) {
         (void)culse_storage_incident(hub->storage, lv->node_id, now, "network", carriers[k], "", 1);
         if (!w->notified) { w->since = 0; w->unconfigured = false; return; }
     }
+    if (hub_quiet(node)) {
+        w->due_ms = 0;
+        w->notified = false;
+        w->unconfigured = false;
+        if (recovery) w->since = 0;
+        return;
+    }
+    if (w->due_ms) return;
     char reason[128], msg[320];
     if (recovery) (void)snprintf(reason, sizeof(reason), "已恢复，异常持续 %lld 秒", (long long)(now-w->since));
     else if (slow) (void)snprintf(reason, sizeof(reason), "连续 %u 次延迟超过 %u ms",
@@ -198,6 +261,14 @@ void hub_check_quality(culse_hub_t *hub, culse_node_live_t *lv, const culse_ping
         if (!w->unconfigured)
             (void)hub_notify(hub, &ac, "network_high", node->id, carriers[k], "");
         w->unconfigured = true;
+        culse_wipe(&ac, sizeof(ac));
+        return;
+    }
+    if (!recovery && shared_target(hub, p, node->id)) {
+        w->due_ms = ms + 30000;
+        w->attempts = r->network_count;
+        w->limit = r->network_ms;
+        w->high_latency = slow;
         culse_wipe(&ac, sizeof(ac));
         return;
     }

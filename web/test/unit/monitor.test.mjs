@@ -67,3 +67,14 @@ test("reset is the next boundary across a year change and a leap day", () => {
   assert.equal(trafficBudget(n, utc("2028-02-01T00:00")).seconds, 29 * 86400);
   assert.equal(trafficBudget({ ...n, reset_day: 29 }, utc("2028-02-29T10:00")).reset, utc("2028-03-01T00:00"));
 });
+
+test("agent edition uses negotiated features, never version numbers or address availability", async () => {
+  const { agentIdentity } = await import("../../src/node-options.ts");
+  const fresh = { online: false, net_v1: false };
+  assert.deepEqual(agentIdentity(fresh), { seen: false, edition: "unknown" });
+  for (const known of [{online:true}, {last_seen:1}, {total_rx_bytes:12}, {agent_version:"0.2.0"}])
+    assert.ok(agentIdentity({ ...fresh, ...known }).seen);
+  assert.equal(agentIdentity({ ...fresh, online:true, agent_version:"0.2.0" }).edition, "legacy");
+  assert.equal(agentIdentity({ ...fresh, net_v1:true, agent_version:"0.2.0" }).edition, "extended");
+  assert.equal(agentIdentity({ online:true, agent_version:"0.2.0" }).edition, "unknown");
+});

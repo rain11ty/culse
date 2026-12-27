@@ -54,3 +54,19 @@
 .x-check:has(input:disabled) {cursor:default}
 .seg button:disabled {opacity:.55;cursor:default}
 .p9-admin .fg+.fg {margin-top:14px}
+
+.guest-review,.node-operations {min-width:0}
+.draft-grid {display:grid;grid-template-columns:minmax(250px,330px) minmax(0,1fr);align-items:start;gap:18px;padding-block:4px 12px}
+.draft-grid .nc {width:100%;cursor:default;pointer-events:none;content-visibility:visible}
+.draft-grid dl {font-size:12px;margin:0;line-height:1.7}
+.draft-grid dt {color:var(--ink-3)}
+.draft-grid dd {margin:2px 0 16px;overflow-wrap:anywhere}
+.ops-row {display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:10px 0;font-size:12px}
+.ops-row>.input {width:auto;max-width:100%}
+.ops-row>.ops-clock {width:74px;text-align:center}
+.ops-custom .sel {min-width:130px}
+.node-operations .fold.open .fold-i:has(.sel-m) {overflow:visible}
+.ops-row>.sec-help {flex:1 1 220px}
+.node-operations .sec-help,.agent-info {font-size:12px;line-height:1.6;color:var(--ink-3);margin:0 0 12px}
+.node-operations .ops-row .sec-help {margin:0}
+@media(max-width:760px){.draft-grid {grid-template-columns:minmax(0,350px);gap:12px}.node-operations .fold-b{white-space:normal;text-align:left}}

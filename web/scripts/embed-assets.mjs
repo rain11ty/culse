@@ -8,6 +8,7 @@ const distDir = path.resolve(__dirname, "../dist");
 const outFile = path.resolve(__dirname, "../../src/hub/embed_assets.c");
 
 const MIME = {
+  ".bin": "application/octet-stream",
   ".html": "text/html; charset=utf-8",
   ".js": "application/javascript; charset=utf-8",
   ".css": "text/css; charset=utf-8",

@@ -4858,6 +4858,132 @@ static int agent_ip_status(uint16_t port, const char *token) {
     return http_call_raw(port, "GET", "/api/agent/ip", hdr, NULL, buf, sizeof(buf), &blen);
 }
 
+typedef struct {
+    uint16_t port;
+    char headers[256];
+    int status;
+    uint8_t response[1536];
+} redeem_request_t;
+
+static void *redeem_once(void *ctx) {
+    redeem_request_t *r = ctx;
+    size_t len = 0;
+    r->status = http_call_raw(r->port, "POST", "/api/agent/enroll", r->headers, NULL,
+                              r->response, sizeof(r->response) - 1U, &len);
+    r->response[len] = 0;
+    return NULL;
+}
+
+static void check_enrollment_http(uint16_t port, const char *sid, const char *db_path, char enrolled[128]) {
+    char buf[8192];
+    const char *path = "/api/admin/nodes/join-a/enrollment";
+    assert(http_call(port, "POST", path, NULL, NULL, buf, sizeof(buf), NULL, 0) == 401);
+    assert(http_call(port, "GET", path, NULL, NULL, buf, sizeof(buf), NULL, 0) == 401);
+    assert(http_call(port, "DELETE", path, NULL, NULL, buf, sizeof(buf), NULL, 0) == 401);
+    /* A malformed request for one-click mode must never fall back to issuing a bearer. */
+    assert(http_call(port, "POST", "/api/admin/nodes", sid,
+                     "{\"create\":true,\"id\":\"join-typo\",\"name\":\"Invalid\",\"enroll\":\"true\"}",
+                     buf, sizeof(buf), NULL, 0) == 400);
+    assert(!strstr(buf, "culse_tk_"));
+    assert(http_call(port, "POST", "/api/admin/nodes", sid,
+                     "{\"create\":true,\"id\":\"join-a\",\"name\":\"Temporary\",\"enroll\":true}",
+                     buf, sizeof(buf), NULL, 0) == 200);
+    assert(!strstr(buf, "culse_tk_") && strstr(buf, "\"expires_in\":600"));
+    yyjson_doc *doc = yyjson_read(buf, strlen(buf), 0);
+    assert(doc);
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    const char *code = yyjson_get_str(yyjson_obj_get(root, "code"));
+    const char *ref = yyjson_get_str(yyjson_obj_get(root, "ref"));
+    assert(code && ref && strlen(ref) == 16 && agent_ip_status(port, code) == 401);
+    assert(http_call(port, "GET", path, sid, NULL, buf, sizeof(buf), NULL, 0) == 200);
+    assert(strstr(buf, ref) && !strstr(buf, code));
+    assert(http_call(port, "GET", "/api/state", sid, NULL, buf, sizeof(buf), NULL, 0) == 200);
+    assert(!strstr(buf, code) && !strstr(buf, ref));
+
+    redeem_request_t a = { .port = port };
+    snprintf(a.headers, sizeof(a.headers), "Authorization: Bearer %s\r\n", code);
+    redeem_once(&a);
+    assert(a.status == 403); /* no trusted HTTPS proxy */
+    snprintf(a.headers, sizeof(a.headers), "X-Forwarded-Proto: https\r\nAuthorization: Bearer %s\r\n", code);
+    assert(http_call_raw(port, "POST", "/api/agent/enroll?unused=1", a.headers, NULL,
+                         a.response, sizeof(a.response), NULL) == 400);
+    assert(http_call_raw(port, "POST", "/api/agent/enroll", a.headers, "{}",
+                         a.response, sizeof(a.response), NULL) == 400);
+    redeem_request_t bad = { .port = port };
+    snprintf(bad.headers, sizeof(bad.headers), "X-Forwarded-Proto: https\r\nCookie: test=1\r\nAuthorization: Bearer %s\r\n", code);
+    redeem_once(&bad);
+    assert(bad.status == 403);
+    snprintf(bad.headers, sizeof(bad.headers), "X-Forwarded-Proto: https\r\nOrigin: https://example.invalid\r\nAuthorization: Bearer %s\r\n", code);
+    redeem_once(&bad);
+    assert(bad.status == 403);
+    strcpy(bad.headers, "X-Forwarded-Proto: https\r\nX-Forwarded-For: 192.0.2.44\r\n");
+    for (unsigned i = 0; i < 12; ++i) {
+        redeem_once(&bad);
+        assert(bad.status == 401);
+    }
+    redeem_once(&bad);
+    assert(bad.status == 429);
+    /* A rejected browser or rate-limited source never spends the real grant. */
+    redeem_request_t b = a;
+    pthread_t one, two;
+    assert(!pthread_create(&one, NULL, redeem_once, &a));
+    assert(!pthread_create(&two, NULL, redeem_once, &b));
+    pthread_join(one, NULL);
+    pthread_join(two, NULL);
+    assert((a.status == 200 && b.status == 401) || (a.status == 401 && b.status == 200));
+    const char *ok = (const char *)(a.status == 200 ? a.response : b.response);
+    const char *denied = (const char *)(a.status == 401 ? a.response : b.response);
+    assert(!strstr(denied, code) && !strstr(denied, "culse_tk_"));
+    assert(strstr(ok, "Cache-Control: no-store") && !strstr(ok, code));
+    const char *token = strstr(ok, "\r\n\r\n");
+    assert(token && !strncmp(token + 4, "culse_tk_", 9));
+    assert(sscanf(token + 4, "%127s", enrolled) == 1 && agent_ip_status(port, enrolled) == 200);
+    assert(http_call(port, "GET", path, sid, NULL, buf, sizeof(buf), NULL, 0) == 200);
+    assert(strstr(buf, "\"expires_in\":0") && !strstr(buf, ref));
+    yyjson_doc_free(doc);
+
+    /* An offline reinstall is explicitly authorized and cancellable. Issuance alone
+     * must not disconnect the working token, nor can a stale tab cancel its replacement. */
+    assert(http_call(port, "POST", path, sid, NULL, buf, sizeof(buf), NULL, 0) == 200);
+    doc = yyjson_read(buf, strlen(buf), 0);
+    assert(doc);
+    ref = yyjson_get_str(yyjson_obj_get(yyjson_doc_get_root(doc), "ref"));
+    assert(ref && agent_ip_status(port, enrolled) == 200);
+    assert(http_call(port, "DELETE", path, sid, "{\"ref\":\"stale\"}", buf, sizeof(buf), NULL, 0) == 409);
+    char cancel[64];
+    snprintf(cancel, sizeof(cancel), "{\"ref\":\"%s\"}", ref);
+    assert(http_call(port, "DELETE", path, sid, cancel, buf, sizeof(buf), NULL, 0) == 200);
+    yyjson_doc_free(doc);
+    assert(agent_ip_status(port, enrolled) == 200);
+
+#if CULSE_HAVE_SQLITE3
+    /* A failed credential write cannot leak a bearer, spend the old token or
+     * leave a grant redeemable a second time, even after the store recovers. */
+    assert(http_call(port, "POST", path, sid, "{}", buf, sizeof(buf), NULL, 0) == 200);
+    doc = yyjson_read(buf, strlen(buf), 0);
+    assert(doc);
+    code = yyjson_get_str(yyjson_obj_get(yyjson_doc_get_root(doc), "code"));
+    assert(code);
+    snprintf(a.headers, sizeof(a.headers), "X-Forwarded-Proto: https\r\nAuthorization: Bearer %s\r\n", code);
+    sqlite3 *side = NULL;
+    assert(sqlite3_open(db_path, &side) == SQLITE_OK);
+    assert(sqlite3_busy_timeout(side, 1500) == SQLITE_OK);
+    assert(sqlite3_exec(side, "CREATE TRIGGER reject_rotation BEFORE INSERT ON nodes "
+                              "WHEN NEW.id='join-a' AND NEW.token_hash IS NOT NULL "
+                              "BEGIN SELECT RAISE(ABORT,'test store failure'); END;",
+                        NULL, NULL, NULL) == SQLITE_OK);
+    redeem_once(&a);
+    assert(a.status == 503 && !strstr((char *)a.response, code) && !strstr((char *)a.response, "culse_tk_"));
+    assert(sqlite3_exec(side, "DROP TRIGGER reject_rotation", NULL, NULL, NULL) == SQLITE_OK);
+    sqlite3_close(side);
+    redeem_once(&a);
+    assert(a.status == 401 && agent_ip_status(port, enrolled) == 200);
+    yyjson_doc_free(doc);
+#else
+    (void)db_path;
+#endif
+}
+
 /*
  * POST /api/admin/nodes/<id>/token: a node whose token leaked gets a new one without losing its
  * settings or history. The old token stops working at once, the agent connected with it is dropped,
@@ -4890,9 +5016,23 @@ static void test_token_reissue(void) {
                      "{\"id\":\"leak-1\",\"name\":\"Leaky\",\"public_remark\":\"kept\"}",
                      resp, sizeof(resp), NULL, 0U) == 200);
     take_token(resp, old_tok, sizeof(old_tok));
+    char enrolled[128];
+    check_enrollment_http(port, sid, db_path, enrolled);
+    assert(http_call(port, "POST", "/api/admin/nodes/leak-1/enrollment", sid, "{}",
+                     resp, sizeof(resp), NULL, 0) == 200);
+    assert(strstr(resp, "culse_join_"));
     culse_conn_t *ws = open_agent_ws_raw(port, old_tok);
     wait_node_online_state(port, sid, "leak-1", true);
     assert(agent_ip_status(port, old_tok) == 200);
+    assert(http_call(port, "POST", "/api/admin/nodes/leak-1/enrollment", sid, NULL,
+                     resp, sizeof(resp), NULL, 0) == 409);
+
+    assert(http_call(port, "GET", "/api/admin/nodes/leak-1/enrollment", sid, NULL,
+                     resp, sizeof(resp), NULL, 0) == 200);
+    assert(strstr(resp, "\"expires_in\":0")); /* the original agent reclaimed its slot */
+    assert(http_call(port, "POST", "/api/admin/nodes/join-a/enrollment", sid, "{}",
+                     resp, sizeof(resp), NULL, 0) == 200);
+    assert(strstr(resp, "culse_join_")); /* this pending grant must not survive restart */
 
     /* Unknown node, signed out: refused, nothing changes */
     assert(http_call(port, "POST", "/api/admin/nodes/nope-1/token", sid, NULL, resp, sizeof(resp), NULL, 0U) == 404);
@@ -4927,6 +5067,15 @@ static void test_token_reissue(void) {
     char nid[32];
     hub = NULL;
     assert(culse_hub_create(ini_path, &hub) == CULSE_OK);
+    assert(culse_auth_enroll_remaining(culse_hub_auth(hub), "join-a", culse_enroll_now_ms(), NULL) == 0);
+    assert(culse_auth_verify_node_token(culse_hub_auth(hub), enrolled, nid, sizeof(nid)) && !strcmp(nid, "join-a"));
+    culse_auth_t *auth = culse_hub_auth(hub);
+    auth->argon2_mem_kib = 1024U;
+    auth->argon2_passes = 2U;
+    char pending[128];
+    assert(culse_auth_enroll_issue(auth, "join-a", 123U, pending, sizeof(pending)) == CULSE_OK);
+    assert(culse_auth_set_password(auth, "local rotation test") == CULSE_OK);
+    assert(!culse_auth_enroll_take(auth, pending, 124U, nid));
     assert(culse_auth_verify_node_token(culse_hub_auth(hub), new_tok, nid, sizeof(nid)) && strcmp(nid, "leak-1") == 0);
     assert(!culse_auth_verify_node_token(culse_hub_auth(hub), old_tok, nid, sizeof(nid)));
     culse_hub_destroy(hub);
@@ -5876,6 +6025,64 @@ static bool check_event_order(const culse_event_t *e, void *ud) {
     return true;
 }
 
+static void check_shared_target(culse_hub_t *h, alert_srv_t *srv, int64_t now) {
+    h->cfg.node_count = 2;
+    culse_node_cfg_init(&h->cfg.nodes[1], "beta");
+    culse_node_cfg_t *a = &h->cfg.nodes[0], *b = &h->cfg.nodes[1];
+    strcpy(a->name, "alpha");
+    strcpy(b->name, "beta");
+    culse_node_live_t *first = culse_hub_find_live(h, a->id, true), *second = culse_hub_find_live(h, b->id, true);
+    assert(first && second);
+    culse_ping_cfg_t p = { .id=55, .carrier=1, .interval_sec=30, .enabled=true };
+    culse_ping_sample_t fail = { .target_id=55 };
+    h->cfg.pings[0] = p;
+    h->cfg.ping_count = 1;
+    first->presence = second->presence = CULSE_NODE_ONLINE;
+    first->last_metric_ms = second->last_metric_ms = 50000;
+    unsigned tg, wh;
+    alert_srv_counts(srv, &tg, &wh);
+    for (int i=0; i<3; ++i) {
+        hub_check_quality(h, first, &p, &fail, now+i*30, 50000);
+        hub_check_quality(h, second, &p, &fail, now+i*30+2, 52000);
+    }
+    hub_flush_quality(h, 79999);
+    assert(!h->event_count && first->quality[0].due_ms);
+    hub_flush_quality(h, 80000);
+    assert(h->event_count == 2 && h->events[0].receipt == h->events[1].receipt);
+    settle_events(h);
+    expect_webhook(srv, ++wh, "network_high", "beta");
+    assert(first->quality[0].route.accepted[1] && second->quality[0].route.accepted[1]);
+    assert(!first->quality[0].route.accepted[0] && !second->quality[0].route.accepted[0]);
+    /* While maintaining beta, no resource, offline, or recovery delivery. The two
+     * unresolved alarms get one summary with separate recovery routing. */
+    assert(hub_maintenance(h, b, now+1800, now+100));
+    second->metrics.cpu_permille = 950;
+    hub_check_resources(h, second, b, 110000);
+    hub_check_resources(h, second, b, 115000);
+    assert(second->resources[0].incident && !h->event_count);
+    assert(hub_notify_offline(h, second, 115000, now+130) && !h->event_count);
+    assert(hub_maintenance(h, b, 0, now+200));
+    settle_events(h);
+    expect_webhook(srv, ++wh, "maintenance_end", "CPU");
+    assert(second->resources[0].route.accepted[1] && second->quality[0].route.accepted[1]);
+    assert(hub_maintenance(h, b, 0, now+201));
+    second->metrics.cpu_permille = 200;
+    hub_check_resources(h, second, b, 117000);
+    hub_check_resources(h, second, b, 122000);
+    settle_events(h);
+    expect_webhook(srv, ++wh, "resource_recovered", "beta");
+    assert(hub_maintenance(h, b, now+500, now+220));
+    culse_ping_sample_t good = { .target_id=55, .ok=1, .rtt_us=1000 };
+    hub_check_quality(h, second, &p, &good, now+250, 122000);
+    hub_check_quality(h, second, &p, &good, now+280, 122000);
+    assert(!second->quality[0].since);
+    hub_operations_tick(h, now+500, 124000);
+    settle_events(h);
+    unsigned after_tg, after_wh;
+    alert_srv_counts(srv, &after_tg, &after_wh);
+    assert(after_wh == wh && after_tg > tg);
+}
+
 static void test_outage_history(void) {
     const char *path = "./outage.db";
     unlink_db(path);
@@ -6072,6 +6279,7 @@ static void test_outage_history(void) {
     assert(!lv->quality[0].since && !lv->quality[0].notified);
     assert(!raw_int(path, "SELECT COUNT(*) FROM alert_events WHERE kind='network_recovered'"));
 
+    check_shared_target(h, &srv, now + 300);
     culse_event_t e = { .ts = now, .kind = "test", .state = CULSE_EVENT_QUEUED };
     for (size_t i = 0; i < CULSE_EVENT_LIMIT + 2; i++) assert(culse_storage_event_add(h->storage, &e));
     assert(raw_int(path, "SELECT COUNT(*) FROM alert_events") == CULSE_EVENT_LIMIT);

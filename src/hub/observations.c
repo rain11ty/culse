@@ -1,6 +1,7 @@
 /* Observation time is independent of socket presence, the agent's system
  * uptime, the offline notification grace and delivery acknowledgements. */
 #include "hub_internal.h"
+#include <time.h>
 
 #include <stdlib.h>
 #include <string.h>
@@ -214,4 +215,93 @@ void hub_today(culse_hub_t *hub, culse_node_live_t *lv, int64_t now, const culse
         lv->today_pending.tx = add_bytes(lv->today_pending.tx, delta->tx);
     }
     if (!lv->today.hours) lv->today.hours = 1;
+}
+
+/* Forecast only when the current billing cycle has 3..7 consecutive, fully
+ * observed UTC days. Never turn missing hours into zero traffic, extrapolate
+ * a partial day or infer future max(rx,tx) from a sum of daily maxima. */
+typedef struct {
+    double sum, low, high;
+} pace_t;
+
+static void include_day(pace_t *rate, unsigned days, double bytes) {
+    if (!days || rate->low > bytes) rate->low = bytes;
+    if (rate->high < bytes) rate->high = bytes;
+    rate->sum += bytes;
+}
+
+int64_t hub_forecast(culse_hub_t *hub, const culse_node_cfg_t *node, culse_node_live_t *lv, int64_t now) {
+    lv->forecast_days = 0;
+    if (!hub->storage || !node->traffic_quota_gb || !lv->ledger.cycle_key ||
+        lv->metrics.net_invalid || lv->net_baseline_pending) return 0;
+    const double quota = (double)node->traffic_quota_gb * 1073741824.0;
+    double billed = (double)culse_ledger_billed_bytes(&lv->ledger, node->billing_mode);
+    if (billed >= quota) return 0;
+    struct tm calendar;
+    time_t clock = (time_t)now;
+    if (!gmtime_r(&clock, &calendar)) return 0;
+    const int day = node->reset_day >= 1 && node->reset_day <= 28 ? node->reset_day : 1;
+    if (calendar.tm_mday < day) --calendar.tm_mon;
+    calendar.tm_mday = day;
+    calendar.tm_sec = calendar.tm_min = calendar.tm_hour = 0;
+    int64_t cycle = timegm(&calendar);
+    if (cycle < 0 || (calendar.tm_year+1900)*100 + calendar.tm_mon+1 != lv->ledger.cycle_key) return 0;
+    ++calendar.tm_mon;
+    int64_t reset = timegm(&calendar);
+    const int64_t end = now / 86400 * 86400;
+    if (cycle < node->forecast_since) cycle = node->forecast_since;
+    if (end < cycle + 3*86400 || reset <= now) return 0;
+    /* The Beijing "today" flag can reset while the billing day is still
+     * incomplete. Check this UTC day as well as the prior full days. */
+    culse_period_bytes_t current;
+    if (lv->today_gap || !culse_storage_period_bytes(hub->storage, node->id, end, end+86400, &current)
+        || current.partial) return 0;
+    culse_uptime_bucket_t days[7] = {0};
+    for (int i=0; i<7; ++i) {
+        days[i].start = end - (7-i)*86400;
+        days[i].stop = days[i].start + 86400;
+    }
+    if (!culse_storage_buckets(hub->storage, node->id, days, 7)) return 0;
+    unsigned count = 0;
+    pace_t pace[2] = {0};
+    bool maximum = node->billing_mode == CULSE_BILL_MAX;
+    for (int i=6; i>=0; --i) {
+        if (days[i].start < cycle || days[i].up != 86400) break;
+        culse_period_bytes_t row;
+        if (!culse_storage_period_bytes(hub->storage, node->id, days[i].start, days[i].stop, &row)) return 0;
+        if (row.hours != 24 || row.partial || row.rx == UINT64_MAX || row.tx == UINT64_MAX) break;
+        double rx = (double)row.rx, tx = (double)row.tx;
+        double amount = node->billing_mode == CULSE_BILL_BOTH ? rx+tx :
+                        node->billing_mode == CULSE_BILL_OUTBOUND ? tx : rx;
+        include_day(&pace[0], count, amount);
+        if (maximum) include_day(&pace[1], count, tx);
+        ++count;
+    }
+    if (count < 3) return 0;
+    double remaining = (double)(reset-now);
+    for (int k=0; k<(maximum ? 2 : 1); ++k) {
+        if (pace[k].high > 2.0 * pace[k].low) return 0;
+        if (pace[k].sum <= 0) continue;
+        double used = maximum ? (double)(k ? lv->ledger.tx_bytes : lv->ledger.rx_bytes) : billed;
+        double eta = (quota-used) / pace[k].sum * count * 86400.0;
+        if (eta > 0 && eta < remaining) remaining = eta;
+    }
+    if (remaining >= (double)(reset-now)) return 0;
+    lv->forecast_days = count;
+    return (now+(int64_t)remaining) / 86400 * 86400;
+}
+
+/* Spread bounded reads across seconds, outside the per-client projection
+ * and the hot path of incoming Agent samples. Let midnight flush first. */
+void hub_forecast_tick(culse_hub_t *hub, int64_t now) {
+    if (!hub->storage || now%86400 < 120) return;
+    for (size_t i=0; i<hub->cfg.node_count; ++i) {
+        const culse_node_cfg_t *n = &hub->cfg.nodes[i];
+        if (!n->traffic_quota_gb) continue;
+        culse_node_live_t *lv = culse_hub_live_for_cfg_idx(hub, i);
+        if (!culse_node_is_online(lv) || !lv->has_metrics || !lv->last_metric_ms || lv->forecast_after > now) continue;
+        lv->forecast_day = hub_forecast(hub, n, lv, now);
+        lv->forecast_after = (now/3600 + 1)*3600;
+        break;
+    }
 }

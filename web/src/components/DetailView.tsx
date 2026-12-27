@@ -171,6 +171,10 @@ export function DetailView({ hub, theme, trail, nodeId }: DetailViewProps) {
   const rates = on && !node.net_invalid;
   const disk = diskPercent(node);
   const budget = trafficBudget(node, hub.server_ts);
+  const forecast = on && budget?.remaining && node.forecast_day && node.forecast_days &&
+    node.forecast_days >= 3 && node.forecast_days <= 7 &&
+    node.forecast_day >= Math.floor(hub.server_ts / 86400) * 86400 && node.forecast_day < budget.reset
+    ? new Date(node.forecast_day * 1000).toISOString().slice(5,10).replace("-", "/") : null;
 
   const price = fmtPrice(node.price, node.currency, node.bill_cycle);
   const perMonth = monthlyPrice(node.price, node.bill_cycle);
@@ -211,9 +215,12 @@ export function DetailView({ hub, theme, trail, nodeId }: DetailViewProps) {
           marker={node.cycle_quota_gb ? warnPct : undefined}
         >
           {node.cycle_quota_gb ? <>
-            <span class="scope-used">{fmtBytes(node.cycle_used_bytes)}</span> / {fmtGiB(node.cycle_quota_gb)}
+            <span class="scope-amount"><span class="scope-used">{fmtBytes(node.cycle_used_bytes)}</span> / {fmtGiB(node.cycle_quota_gb)}</span>
           </> : t.noQuota}
-          <span class="scope-period"> · {billingLabel(node.cycle_mode)}</span>
+          {forecast ? <span class="scope-forecast warn"
+            title={`${billingLabel(node.cycle_mode)} · ${historyLabels().basedOn(node.forecast_days!)}`}>
+            {historyLabels().forecast(forecast)}
+          </span> : <span class="scope-period"> · {billingLabel(node.cycle_mode)}</span>}
         </Gauge>
         <HistoryBand nodeId={node.id} key={node.id} />
       </section>

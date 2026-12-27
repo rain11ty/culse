@@ -546,18 +546,23 @@ function runCChecks() {
   // CHK-C-06: Constant-time credential verification in src/hub/auth.c
   {
     const errors = [];
-    const authSrc = stripComments(readRel("src/hub/auth.c"), true);
+    const sources = new Map(["src/hub/auth.c", "src/hub/mfa.c"].map(file => [file, stripComments(readRel(file), true)]));
     const fns = [
-      { name: "culse_auth_login", mustCall: ["culse_consttime_eq32", "culse_password_verify"] },
+      { name: "culse_auth_login", mustCall: ["culse_auth_login_code"] },
+      { name: "culse_auth_login_code", mustCall: ["culse_consttime_eq32", "culse_password_verify", "culse_mfa_prove"] },
+      { name: "culse_mfa_match", file: "src/hub/mfa.c", mustCall: ["psa_mac_compute", "culse_consttime_eq32"] },
+      { name: "consume", file: "src/hub/mfa.c", mustCall: ["culse_mfa_match", "culse_consttime_eq32"] },
       { name: "culse_auth_verify_password", mustCall: ["culse_password_verify"] },
       { name: "culse_auth_verify_session", mustCall: ["culse_consttime_eq32"] },
       { name: "culse_auth_verify_node_token", mustCall: ["culse_consttime_eq32"] },
     ];
     for (const fn of fns) {
+      const file = fn.file ?? "src/hub/auth.c";
+      const authSrc = sources.get(file);
       const startRe = new RegExp(`\\b${fn.name}\\s*\\([^)]*\\)\\s*\\{`);
       const m = startRe.exec(authSrc);
       if (!m) {
-        errors.push(`src/hub/auth.c: missing function ${fn.name}`);
+        errors.push(`${file}: missing function ${fn.name}`);
         continue;
       }
       let depth = 1;
@@ -570,11 +575,11 @@ function runCChecks() {
       const body = authSrc.slice(m.index + m[0].length, idx - 1);
       for (const req of fn.mustCall) {
         if (!new RegExp(`\\b${req}\\s*\\(`).test(body)) {
-          errors.push(`src/hub/auth.c:${fn.name}: must call ${req}()`);
+          errors.push(`${file}:${fn.name}: must call ${req}()`);
         }
       }
       if (/\b(?:strcmp|strncmp|memcmp)\s*\(/.test(body)) {
-        errors.push(`src/hub/auth.c:${fn.name}: non-constant-time strcmp/strncmp/memcmp forbidden in auth verification`);
+        errors.push(`${file}:${fn.name}: non-constant-time strcmp/strncmp/memcmp forbidden in auth verification`);
       }
     }
     record("CHK-C-06", "c", errors);

@@ -15,7 +15,7 @@ import { Icon } from "./Icon";
 import { Seg, Select } from "./ui";
 
 type Filter = NodeEvent["kind"] | "";
-const kinds: Filter[] = ["", "presence", "network", "resource", "renewal"];
+const kinds: Filter[] = ["", "presence", "network", "resource", "renewal", "access"];
 
 function resourceUnit(e: NodeEvent) {
   return ["Upload", "Download"].includes(e.detail) ? " Mbps" : "%";
@@ -36,6 +36,7 @@ function describe(e: NodeEvent) {
   const resources: Record<string, string> = { CPU: "CPU", RAM: a.ram, Disk: a.disk, Upload: a.upload, Download: a.download };
   const carriers: Record<string, string> = { telecom: o.telecom, unicom: o.unicom, mobile: o.mobile };
   switch (e.kind) {
+    case "access": return [Object.hasOwn(t.actions, e.detail) ? t.actions[e.detail as keyof typeof t.actions] : t.access, t.access];
     case "presence": return e.detail === "reboot" ? [t.reboot, t.boot] : [t.offline, t.lost];
     case "resource": {
       const unit = resourceUnit(e);
@@ -96,7 +97,7 @@ function Journal({ node, now, zone, range, kind }: {
         const active = e.status === 0, single = e.status === 3;
         const elapsed = single ? "" : duration(Math.max(0, (active ? now : e.stop) - e.start));
         const state = e.kind === "renewal" ? t.triggered : [t.status0, t.status1, t.status2, t.status3][e.status];
-        const tone = e.kind === "renewal" ? "notice" : active ? "bad" : e.kind === "presence" ? "down" : "warn";
+        const tone = e.kind === "renewal" || e.kind === "access" ? "notice" : active ? "bad" : e.kind === "presence" ? "down" : "warn";
         return <li class={"r7-item type-" + tone} key={e.id}>
           <button type="button" class="r7-event" aria-expanded={open === e.id} onClick={() => expand(open === e.id ? 0 : e.id)}>
             <time>{date(e.start)} <span>{stamp(e.start, "time", zone)}</span></time>

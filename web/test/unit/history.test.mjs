@@ -125,3 +125,13 @@ test("today sums both directions of all measured nodes even after disconnect and
   assert.equal(trafficPair([{...list[0], today_incomplete:true}], "today").partial, true);
   assert.deepEqual(nodeGroups([{group:"VPS"}, {group:"vps"}, {}]), ["VPS"]);
 });
+
+test("time coverage is independent of attempts, losses and missing bins", async () => {
+  const { observed } = await import("../../src/history.ts");
+  const line = history([[0,2,1,10],[1,1,0,null],[3,9,9,12]], 4)[1];
+  assert.deepEqual(observed(line.points), { bins:4, missing:1, coverage:75 });
+  assert.equal(line.total.sent, 12);
+  assert.equal(line.total.answered, 10);
+  assert.deepEqual(observed(line.points, {first:1,last:2}), { bins:2, missing:1, coverage:50 });
+  assert.deepEqual(observed(line.points, {first:1,last:1}), { bins:1, missing:0, coverage:100 });
+});

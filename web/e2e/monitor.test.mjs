@@ -50,6 +50,25 @@ for (const lang of languages) describe(`node monitoring [${lang}]`, () => {
     await wait(80);
   }
 
+  test("quota forecast stays on one line and disappears when metrics go stale", async () => {
+    hub.reset();
+    const today = Math.floor(Date.now()/86400000)*86400;
+    hub.setNode("de-01", { online:true, metric_age_sec:0, cycle_quota_gb:100, cycle_used_bytes:78*2**30,
+      forecast_day:today, forecast_days:4, reset_day:1 });
+    await open("/node/de-01",".scope-forecast",320);
+    assert.match(await text(".scope-forecast"), lang === "zh" ? /预计.*用尽/ : /Empty by/);
+    assert.match(await page.eval('return document.querySelector(".scope-forecast").title'), /4.*UTC/);
+    for (const w of [320,390,768,1024,1440]) {
+      await page.setViewport(w,880,1);
+      await checkWidth();
+      assert.ok(await page.eval('const s=document.querySelector(".scope-forecast");return s.offsetWidth>0 && s.parentElement.scrollWidth<=s.parentElement.clientWidth+1;'));
+    }
+    hub.setNode("de-01",{metric_age_sec:11});
+    hub.pushTick();
+    await expectCount(".scope-forecast",0);
+    assert.ok(await text(".scope-used"));
+  });
+
   test("group, label, region, search and status share a cost scope, every card keeps three lanes", async () => {
     hub.reset();
     hub.setNode("de-01", {group:"Atlas",tags:["North"],public_labels:true,price:45,currency:"CAD",bill_cycle:"year"});
@@ -513,6 +532,13 @@ for (const lang of languages) describe(`node monitoring [${lang}]`, () => {
     await open("/node/de-01",".t10-jump",320);
     const height = () => page.eval("return document.querySelector('.net-pane').getBoundingClientRect().height");
     const baseline = await height();
+    await click(".t10-sample-button");
+    await find(".t10-samples");
+    assert.equal(await text(".t10-samples tbody tr:first-child td:nth-child(2)"), "7 / 9");
+    assert.equal(await text(".t10-samples tbody tr:first-child td:last-child"), "80%");
+    assert.equal(await height(),baseline);
+    assert.equal(await page.eval("return document.documentElement.scrollWidth <= innerWidth"), true);
+    await click(".t10-sample-button");
     await expectCount(".t10-miss",2);
     await click(".t10-jump");
     await find(".t10-miss.active");

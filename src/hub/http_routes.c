@@ -3,6 +3,7 @@
  * public routes. Back-office routes live in http_admin.c, WebSocket sessions in server.c.
  */
 #include "hub_internal.h"
+#include "culse/mfa.h"
 
 #include <arpa/inet.h>
 #include <ctype.h>
@@ -225,6 +226,70 @@ void hub_kdf_note(culse_hub_t *hub, uint64_t runs_before) {
 
 /* ---- Public routes ---- */
 
+/* Bounded failure tracking, independent of login and agent heartbeats. A trusted
+ * local proxy supplies the source address and terminates the HTTPS connection. */
+static enroll_limit_t *enroll_limit(culse_hub_t *hub, hub_conn_t *c,
+                                   const culse_http_req_t *req, uint64_t now) {
+    char ip[64];
+    hub_req_client_ip(c, req, ip, sizeof(ip));
+    enroll_limit_t *slot = hub->enroll_limits;
+    for (size_t i = 0; i < sizeof(hub->enroll_limits) / sizeof(*slot); ++i) {
+        enroll_limit_t *cur = &hub->enroll_limits[i];
+        if (!strcmp(ip, cur->client)) {
+            if (now >= cur->start_ms && now - cur->start_ms < 60000U) return cur;
+            slot = cur;
+            break;
+        }
+        if (cur->start_ms < slot->start_ms) slot = cur;
+    }
+    culse_strlcpy(slot->client, sizeof(slot->client), ip);
+    slot->start_ms = now;
+    slot->failures = 0;
+    return slot;
+}
+
+static void route_agent_enroll(culse_hub_t *hub, hub_conn_t *c, const hub_http_ctx_t *x) {
+    const culse_http_req_t *req = x->req;
+    if (!req_is_https(c, req) ||
+        culse_http_header_get(req->headers, req->num_headers, "Origin", NULL, NULL) ||
+        culse_http_header_get(req->headers, req->num_headers, "Cookie", NULL, NULL)) {
+        hub_send_json(hub, c, 403, "Forbidden", NULL, "{\"error\":\"enrollment_https_required\"}");
+        return;
+    }
+    if (req->query[0] || x->body_len) {
+        hub_send_json(hub, c, 400, "Bad Request", NULL, "{\"error\":\"invalid_request\"}");
+        return;
+    }
+    uint64_t now = culse_enroll_now_ms();
+    enroll_limit_t *limit = enroll_limit(hub, c, req, now);
+    if (limit->failures >= 12U) {
+        hub_send_json(hub, c, 429, "Too Many Requests", NULL, "{\"error\":\"rate_limited\"}");
+        return;
+    }
+    /* Do not yield between checking and burning the grant. Even if a write or
+     * the connection fails the caller must obtain a new grant, never replay. */
+    char code[128], id[32];
+    bool ok = culse_http_bearer_token(req->headers, req->num_headers, code, sizeof(code)) &&
+              culse_auth_enroll_take(&hub->auth, code, now, id);
+    culse_wipe(code, sizeof(code));
+    culse_node_cfg_t *node = ok ? hub_find_node_cfg(hub, id) : NULL;
+    if (!node || culse_node_is_online(culse_hub_find_live(hub, id, false))) {
+        limit->failures++;
+        hub_send_json(hub, c, 401, "Unauthorized", NULL, "{\"error\":\"invalid_enrollment\"}");
+        return;
+    }
+    char token[128];
+    if (hub_rotate_node_token(hub, node, token)) {
+        hub_access_event(hub, node->id, "redeemed");
+        limit->failures = 0;
+        hub_send_http(hub, c, 200, "OK", "text/plain; charset=utf-8",
+                      "Cache-Control: no-store, private\r\n", (const uint8_t *)token, strlen(token));
+    } else {
+        hub_send_json(hub, c, 503, "Service Unavailable", NULL, "{\"error\":\"enrollment_failed\"}");
+    }
+    culse_wipe(token, sizeof(token));
+}
+
 /* Authenticated agent egress-IP echo (used by NAT IPv4 agents over forced AF_INET) */
 static void route_agent_ip(culse_hub_t *hub, hub_conn_t *c, const hub_http_ctx_t *x) {
     const culse_http_req_t *req = x->req;
@@ -318,7 +383,7 @@ static void route_timeline(culse_hub_t *hub, hub_conn_t *c, const hub_http_ctx_t
     if (!hub_find_node_cfg(hub, node) || !end || *end || before < 0 ||
         (n == 30 && strcmp(range, "30d")) ||
         (*kind && strcmp(kind, "presence") && strcmp(kind, "resource") &&
-         strcmp(kind, "network") && strcmp(kind, "renewal"))) {
+         strcmp(kind, "network") && strcmp(kind, "renewal") && strcmp(kind, "access"))) {
         hub_send_json(hub, c, 400, "Bad Request", NULL, "{\"error\":\"invalid_query\"}");
         return;
     }
@@ -366,6 +431,90 @@ static void route_timeline(culse_hub_t *hub, hub_conn_t *c, const hub_http_ctx_t
     free(body);
 }
 
+/* The installed reverse proxy sets X-Forwarded-Proto. Direct loopback is for SSH forwarding. */
+static bool private_channel(const hub_conn_t *c, const culse_http_req_t *req) {
+    const char *v;
+    size_t n;
+    if (req_is_https(c, req)) return true;
+    if (!hub_peer_is_loopback(c->peer_ip) ||
+        !culse_http_header_get(req->headers, req->num_headers, "Host", &v, &n) || n > 128) return false;
+    char url[144];
+    (void)snprintf(url, sizeof(url), "http://%.*s", (int)n, v);
+    culse_url_t parsed;
+    return !memchr(v, '/', n) && culse_url_parse(url, &parsed) == CULSE_OK &&
+        (hub_peer_is_loopback(parsed.host) || culse_ieq_slice(parsed.host, strlen(parsed.host), "localhost"));
+}
+
+/* Credentials must never be issued over a plaintext LAN connection, even
+ * when an administrator already has a valid session. */
+bool hub_require_private_channel(culse_hub_t *hub, hub_conn_t *c, const culse_http_req_t *req) {
+    if (private_channel(c, req)) return true;
+    hub_send_json(hub, c, 403, "Forbidden", NULL, "{\"error\":\"secure_channel_required\"}");
+    return false;
+}
+
+static void route_mfa(culse_hub_t *hub, hub_conn_t *c, const hub_http_ctx_t *x) {
+    const culse_http_req_t *req = x->req;
+    if (!hub_require_private_channel(hub, c, req)) return;
+    if (!strcmp(req->method, "GET")) {
+        char body[112];
+        snprintf(body, sizeof(body), "{\"supported\":%s,\"enabled\":%s,\"remaining\":%u}",
+                 CULSE_HAVE_MBEDTLS ? "true" : "false", hub->auth.factor.enabled ? "true" : "false",
+                 culse_mfa_remaining(&hub->auth));
+        hub_send_json(hub, c, 200, "OK", NULL, body);
+        return;
+    }
+    if (hub_kdf_defer(hub, c)) return;
+    yyjson_doc *doc = hub_read_json(x->body, x->body_len);
+    yyjson_val *root = doc ? yyjson_doc_get_root(doc) : NULL;
+    const char *action = yyjson_get_str(yyjson_obj_get(root, "action"));
+    const char *code = yyjson_get_str(yyjson_obj_get(root, "code"));
+    char sid[CULSE_SID_HEX_LEN + 8U] = {0};
+    culse_setup_codes_t out = {0};
+    culse_err_t err = CULSE_ERR_INVAL;
+    if (action && culse_http_cookie_get(req->headers, req->num_headers, "culse_sid", sid, sizeof(sid))) {
+        if (!strcmp(action, "enable")) {
+            err = culse_mfa_enable(&hub->auth, sid, code, culse_now_utc_sec(), culse_now_mono_ms());
+        } else if (!strcmp(action, "cancel")) {
+            culse_mfa_cancel(&hub->auth, sid);
+            err = CULSE_OK;
+        } else if (!strcmp(action, "begin") || !strcmp(action, "disable") || !strcmp(action, "renew")) {
+            char ip[64];
+            hub_req_client_ip(c, req, ip, sizeof(ip));
+            uint64_t before = hub->auth.kdf_runs;
+            err = culse_auth_verify_password(&hub->auth, ip, yyjson_get_str(yyjson_obj_get(root, "password")));
+            hub_kdf_note(hub, before);
+            if (err == CULSE_OK) {
+                if (!strcmp(action, "begin")) err = culse_mfa_begin(&hub->auth, sid, &out, culse_now_mono_ms());
+                else err = culse_mfa_change(&hub->auth, sid, code, !strcmp(action, "renew") ? &out : NULL);
+            }
+        }
+    }
+    if (doc) yyjson_doc_free(doc);
+    culse_wipe(sid, sizeof(sid));
+    if (err == CULSE_OK && out.codes[0][0]) {
+        /* Only generated base32/hex strings, never interpolate request values. */
+        char body[128 + CULSE_RECOVERY_COUNT * 36];
+        size_t pos = (size_t)snprintf(body, sizeof(body), "{\"secret\":\"%s\",\"codes\":[", out.secret);
+        for (unsigned i = 0; i < CULSE_RECOVERY_COUNT; ++i)
+            pos += (size_t)snprintf(body + pos, sizeof(body) - pos, "%s\"%s\"", i ? "," : "", out.codes[i]);
+        memcpy(body + pos, "]}", 3);
+        hub_send_json(hub, c, 200, "OK", NULL, body);
+        culse_wipe(body, sizeof(body));
+    } else if (err == CULSE_OK) {
+        hub_send_json(hub, c, 200, "OK", NULL, "{\"ok\":true}");
+    } else if (err == CULSE_ERR_LIMIT) {
+        hub_send_json(hub, c, 429, "Too Many Requests", NULL, "{\"error\":\"rate_limited\"}");
+    } else if (err == CULSE_ERR_AUTH) {
+        hub_send_json(hub, c, 403, "Forbidden", NULL, "{\"error\":\"invalid_factor\"}");
+    } else if (err == CULSE_ERR_INVAL) {
+        hub_send_json(hub, c, 400, "Bad Request", NULL, "{\"error\":\"bad_request\"}");
+    } else {
+        hub_send_json(hub, c, 503, "Service Unavailable", NULL, "{\"error\":\"auth_unavailable\"}");
+    }
+    culse_wipe(&out, sizeof(out));
+}
+
 static void route_login(culse_hub_t *hub, hub_conn_t *c, const hub_http_ctx_t *x) {
     const culse_http_req_t *req = x->req;
     const char *body = x->body;
@@ -384,8 +533,13 @@ static void route_login(culse_hub_t *hub, hub_conn_t *c, const hub_http_ctx_t *x
     hub_req_client_ip(c, req, client_ip, sizeof(client_ip));
     /* A missing field is one more wrong credential: same answer, same rate limit */
     uint64_t kdf_runs = hub->auth.kdf_runs;
-    culse_err_t err = culse_auth_login(&hub->auth, client_ip, user_str ? user_str : "",
-                                       pw_str ? pw_str : "", sid);
+    if (hub->auth.factor.enabled && !hub_require_private_channel(hub, c, req)) {
+        yyjson_doc_free(doc);
+        return;
+    }
+    bool challenge = false;
+    culse_err_t err = culse_auth_login_code(&hub->auth, client_ip, user_str ? user_str : "",
+        pw_str ? pw_str : "", yyjson_get_str(yyjson_obj_get(lroot, "code")), sid, &challenge);
     hub_kdf_note(hub, kdf_runs);
     yyjson_doc_free(doc);
 
@@ -398,7 +552,8 @@ static void route_login(culse_hub_t *hub, hub_conn_t *c, const hub_http_ctx_t *x
         return;
     }
     if (err != CULSE_OK) {
-        hub_send_json(hub, c, 401, "Unauthorized", NULL, "{\"error\":\"invalid_credentials\"}");
+        hub_send_json(hub, c, 401, "Unauthorized", NULL, challenge ?
+            "{\"error\":\"factor_required\"}" : "{\"error\":\"invalid_credentials\"}");
         return;
     }
     char cookie_hdr[224];
@@ -467,16 +622,24 @@ typedef struct {
 static const route_t k_routes[] = {
     { "GET",    "/ws/agent",                 NULL,        MATCH_EXACT,     ACCESS_ANY,   route_ws_agent },
     { "GET",    "/ws/live",                  NULL,        MATCH_EXACT,     ACCESS_ANY,   route_ws_live },
+    { "POST",   "/api/agent/enroll",          NULL,          MATCH_EXACT,   ACCESS_ANY,   route_agent_enroll },
     { "GET",    "/api/agent/ip",             NULL,        MATCH_EXACT,     ACCESS_ANY,   route_agent_ip },
     { "GET",    "/api/state",                NULL,        MATCH_EXACT,     ACCESS_ROLE,  route_state },
     { "GET",    "/api/nodes/",               "/history",  MATCH_SEGMENT,   ACCESS_ROLE,  route_history },
     { "POST",   "/api/login",                NULL,        MATCH_EXACT,     ACCESS_ROLE,  route_login },
     { "POST",   "/api/logout",               NULL,        MATCH_EXACT,     ACCESS_ROLE,  route_logout },
     { "POST",   "/api/admin/nodes",          NULL,        MATCH_EXACT,     ACCESS_ADMIN, hub_admin_node_save },
+    { "POST",   "/api/admin/nodes/preview",  NULL,        MATCH_EXACT,     ACCESS_ADMIN, hub_admin_node_preview },
     { "POST",   "/api/admin/nodes/batch",    NULL,        MATCH_EXACT,     ACCESS_ADMIN, hub_admin_node_batch },
     { "POST",   "/api/admin/nodes/",         "/traffic",  MATCH_ID_SUFFIX, ACCESS_ADMIN, hub_admin_node_traffic },
+    { "POST",   "/api/admin/nodes/",         "/operations", MATCH_SEGMENT, ACCESS_ADMIN, hub_admin_operations },
+    { "GET",    "/api/admin/nodes/",         "/enrollment", MATCH_SEGMENT, ACCESS_ADMIN, hub_admin_enrollment },
+    { "POST",   "/api/admin/nodes/",         "/enrollment", MATCH_SEGMENT, ACCESS_ADMIN, hub_admin_enrollment },
+    { "DELETE", "/api/admin/nodes/",         "/enrollment", MATCH_SEGMENT, ACCESS_ADMIN, hub_admin_enrollment },
     { "POST",   "/api/admin/nodes/",         "/token",    MATCH_ID_SUFFIX, ACCESS_ADMIN, hub_admin_node_token },
     { "DELETE", "/api/admin/nodes/",         NULL,        MATCH_PREFIX,    ACCESS_ADMIN, hub_admin_node_delete },
+    { "GET",    "/api/admin/mfa",            NULL,        MATCH_EXACT,     ACCESS_ADMIN, route_mfa },
+    { "POST",   "/api/admin/mfa",            NULL,        MATCH_EXACT,     ACCESS_ADMIN, route_mfa },
     { "POST",   "/api/admin/settings",       NULL,        MATCH_EXACT,     ACCESS_ADMIN, hub_admin_settings },
     { "POST",   "/api/admin/geoip/download", NULL,        MATCH_EXACT,     ACCESS_ADMIN, hub_admin_geoip_download },
     { "POST",   "/api/admin/pings",          NULL,        MATCH_EXACT,     ACCESS_ADMIN, hub_admin_pings },
@@ -512,7 +675,8 @@ static bool route_matches(const route_t *r, const culse_http_req_t *req) {
 static void route_static(culse_hub_t *hub, hub_conn_t *c, const culse_http_req_t *req) {
     if (strcmp(req->method, "GET") == 0) {
         const culse_asset_t *asset = culse_asset_find(req->path);
-        if (asset == NULL && strncmp(req->path, "/api/", 5U) != 0) {
+        if (asset == NULL && strncmp(req->path, "/api/", 5U) != 0 &&
+            strncmp(req->path, "/assets/", 8U) != 0) {
             asset = culse_asset_find("/");
         }
         if (asset != NULL) {

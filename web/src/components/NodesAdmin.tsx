@@ -5,7 +5,7 @@ import { admin } from "../i18n/admin";
 import { board } from "../i18n/board";
 import { common } from "../i18n/common";
 import { nodeLabels } from "../i18n/node-options";
-import { badGroup, badTags, normalized, parseTags, previewLabels } from "../node-options";
+import { agentIdentity, badGroup, badTags, normalized, parseTags, previewLabels } from "../node-options";
 import { toggle } from "../probes";
 import { follow, navigate } from "../router";
 import type { HubState, NodeState } from "../types";
@@ -19,12 +19,23 @@ import { Checkbox, ActionButton, useAction } from "./ui";
 const display = (group = "", tags: string[] = []) => [group || nodeLabels().ungrouped, ...tags].join(" · ");
 const visibility = (n: NodeState) => n.public_labels && !n.hidden ? nodeLabels().public : nodeLabels().private;
 
+export function AgentInfo({ node: n, full }: { node: NodeState; full?: boolean }) {
+  const t = nodeLabels(), { edition } = agentIdentity(n);
+  const features = [n.net_v1 && t.nic, n.net_v1 && "ICMP", n.disk_read_bps != null && t.io,
+    n.processes != null && t.proc].filter(Boolean).join(" · ");
+  const label = `Agent ${n.agent_version ? "v" + n.agent_version : "—"} · ${t[edition]}`;
+  const hint = [features && t.features + " · " + features, n.net_v1 && t.icmpHint].filter(Boolean).join("\n");
+  return full ? <p class="sec-help agent-info" title={n.net_v1 ? t.icmpHint : undefined}>
+    {label}{features && <span> · {features}</span>}
+  </p> : <small title={hint || undefined}>{label}</small>;
+}
+
 function Identity({ node: n }: { node: NodeState }) {
   return <div class="p9-ident">
     {n.ip4 && <div class="ip"><span>{n.ip4}</span><CopyIcon text={n.ip4} label="IPv4" /></div>}
     {n.ip6 && <div class="ip"><span>{n.ip6}</span><CopyIcon text={n.ip6} label="IPv6" /></div>}
-    {!n.ip4 && !n.ip6 && <span class="i3">{admin().nodes.neverConnected}</span>}
-    <small>Agent {n.agent_version ? "v" + n.agent_version : "—"}</small>
+    {!n.ip4 && !n.ip6 && <span class="i3">{agentIdentity(n).seen ? nodeLabels().noAddress : admin().nodes.neverConnected}</span>}
+    <AgentInfo node={n} />
   </div>;
 }
 

@@ -76,10 +76,12 @@ HUB_COMMON_SRCS := \
 HUB_LIB_SRCS := \
 	src/hub/geoip.c \
 	src/hub/auth.c \
+	src/hub/mfa.c \
 	src/hub/storage.c \
 	src/hub/storage_monitor.c \
 	src/hub/alerts.c \
 	src/hub/notifications.c \
+	src/hub/operations.c \
 	src/hub/events.c \
 	src/hub/observations.c \
 	src/hub/fetch.c \
@@ -170,7 +172,7 @@ check-symbols: $(AGENT_BIN)
 	sh scripts/check_agent_symbols.sh $(AGENT_BIN) $(AGENT_OBJS)
 
 # Test binaries link the objects built above instead of recompiling every source.
-TEST_NAMES := test_common test_m1 test_m2 test_m3 test_contracts test_monitor
+TEST_NAMES := test_common test_m1 test_m2 test_m3 test_contracts test_monitor test_enrollment test_mfa test_operations
 TEST_BINS  := $(addprefix $(BUILD_DIR)/tests/,$(TEST_NAMES))
 ASAN_BINS  := $(addprefix $(ASAN_DIR)/,$(TEST_NAMES))
 
@@ -182,6 +184,9 @@ OBJS_test_m2        := $(TEST_LOOPBACK_OBJS) $(AGENT_LIB_OBJS)
 OBJS_test_m3        := $(TEST_LOOPBACK_OBJS) $(HUB_COMMON_OBJS) $(HUB_LIB_OBJS) $(ASSETS_OBJ) $(AGENT_LIB_OBJS) $(VENDOR_OBJS)
 OBJS_test_contracts := $(OBJS_test_m3)
 OBJS_test_monitor   := $(OBJS_test_m3)
+OBJS_test_enrollment := $(OBJS_test_m3)
+OBJS_test_mfa        := $(OBJS_test_m3)
+OBJS_test_operations := $(OBJS_test_m3)
 
 # Only local integration tests use a loopback mirror. Production never links this object.
 $(BUILD_DIR)/obj/test/net.o: src/common/net.c $(FLAGS_STAMP)
@@ -222,6 +227,7 @@ test: $(HUB_BIN) $(AGENT_BIN) check-symbols $(TEST_BINS)
 	$(BUILD_DIR)/tests/test_m3
 	$(BUILD_DIR)/tests/test_contracts
 	$(BUILD_DIR)/tests/test_monitor
+	$(BUILD_DIR)/tests/test_enrollment
 	$(HUB_BIN) --version
 	$(AGENT_BIN) --version
 	$(AGENT_BIN) --once
@@ -239,6 +245,7 @@ test-asan: $(ASAN_BINS) $(ASAN_DIR)/culse-hub $(ASAN_DIR)/culse-agent
 	$(ASAN_DIR)/test_m3
 	$(ASAN_DIR)/test_contracts
 	$(ASAN_DIR)/test_monitor
+	$(ASAN_DIR)/test_enrollment
 	$(ASAN_DIR)/culse-hub --version
 	$(ASAN_DIR)/culse-agent --version
 	$(ASAN_DIR)/culse-agent --once

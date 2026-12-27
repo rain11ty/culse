@@ -39,6 +39,10 @@ export const historyLabels = defineMessages({
   one: "单看",
   compare: "恢复三网对比",
   unassigned: "未分配",
+  samples: "采样明细", backPlot: "返回曲线", replies: "成功 / 探测", dropped: "失败", gaps: "缺测格",
+  sampleHelp: (n: number, step: number) => `共 ${n} 格，每格 ${step / 60} 分钟。覆盖率按有探测记录的时间格计算，缺测不算丢包。`,
+  sampleText: (ok: number, sent: number, missed: number) => `成功 ${ok} / ${sent}，失败 ${sent-ok}，缺测 ${missed} 格`,
+  updated: "有新数据，返回曲线查看",
   latency: "三网延迟",
   period: "三网延迟时段",
   more: "更多时段",
@@ -53,6 +57,8 @@ export const historyLabels = defineMessages({
   day: "天",
   year: "年",
   remaining: "剩",
+  forecast: (date:string) => `预计 ${date} 用尽`,
+  basedOn: (days:number) => `按近 ${days} 个完整 UTC 日估算`,
   classification: "分组与标签"
 }, {
   totalDown: "Total downtime",
@@ -93,6 +99,10 @@ export const historyLabels = defineMessages({
   one: "Isolate",
   compare: "Compare all three",
   unassigned: "Unassigned",
+  samples: "Samples", backPlot: "Back to chart", replies: "OK / sent", dropped: "Lost", gaps: "Gaps",
+  sampleHelp: (n: number, step: number) => `${n} slots of ${step / 60} min. Coverage counts slots with probes. Missing slots do not count as losses.`,
+  sampleText: (ok: number, sent: number, missed: number) => `${ok} / ${sent} replies, ${sent-ok} lost, ${missed} empty slots`,
+  updated: "New data available. Return to the live chart.",
   latency: "Latency",
   period: "Latency period",
   more: "More periods",
@@ -107,5 +117,7 @@ export const historyLabels = defineMessages({
   day: "d",
   year: "yr",
   remaining: "Left",
+  forecast: (date:string) => `Empty by ${date}`,
+  basedOn: (days:number) => `Estimated from ${days} complete UTC days`,
   classification: "Group and tags"
 });

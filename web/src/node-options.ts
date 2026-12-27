@@ -102,3 +102,11 @@ export function previewLabels(nodes: NodeState[], group: string | undefined, add
     };
   });
 }
+
+/** The protocol handshake, not a shared semantic version string, identifies extensions. */
+export function agentIdentity(n: NodeState) {
+  const seen = !!(n.online || n.last_seen || n.agent_version || n.net_v1 || n.ip4 || n.ip6 ||
+    n.total_rx_bytes || n.total_tx_bytes || n.metric_age_sec != null || n.processes != null || n.disk_read_bps != null);
+  const edition = n.net_v1 ? "extended" : n.agent_version && n.net_v1 === false ? "legacy" : "unknown";
+  return { seen, edition } as const;
+}

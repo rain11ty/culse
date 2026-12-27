@@ -5,6 +5,7 @@
 #include "culse/ws.h"
 
 #include "hub_internal.h"
+#include "culse/mfa.h"
 #include "yyjson.h"
 
 #include <arpa/inet.h>
@@ -1184,7 +1185,7 @@ static void handle_agent_binary(culse_hub_t *hub, hub_conn_t *c, const uint8_t *
         if (culse_wire_decode_metrics(pl, plen, &hdr, &m) != CULSE_OK) return;
         m.net_rx_bps = culse_limit_rate(m.net_rx_bps);
         m.net_tx_bps = culse_limit_rate(m.net_tx_bps);
-        const culse_node_cfg_t *nc = hub_find_node_cfg(hub, c->node_id);
+        culse_node_cfg_t *nc = hub_find_node_cfg(hub, c->node_id);
         if (m.net_v1 && !c->net_v1) return;
         if (m.net_v1 && !m.available[0]) {
             culse_strlcpy(m.available, sizeof(m.available), lv->metrics.available);
@@ -1202,6 +1203,11 @@ static void handle_agent_binary(culse_hub_t *hub, hub_conn_t *c, const uint8_t *
         if (nc != NULL) hub_check_resources(hub, lv, nc, culse_now_mono_ms());
         else lv->last_metric_ms = culse_now_mono_ms();
         if (c->hello_received) hub_observe(hub, lv, now, lv->last_metric_ms, lv->hello.boot_id, false, false);
+        if (c->hello_received && nc && nc->access_state == CULSE_ACCESS_WAITING && now >= lv->access_retry) {
+            lv->access_retry = now+30;
+            hub_first_report(hub, nc);
+            if (nc->access_state == CULSE_ACCESS_ACTIVE) lv->access_retry = 0;
+        }
         if (c->hello_received) hub_note_recovery(hub, lv, now);
         /* Gauges remain valid without a boot identity. Never reuse the previous
          * connection's HELLO or invent a traffic delta for this connection. */
@@ -1222,7 +1228,12 @@ static void handle_agent_binary(culse_hub_t *hub, hub_conn_t *c, const uint8_t *
                 CULSE_LOGW("hub", "hourly reserve full, holding traffic baseline for node=%s", c->node_id);
             return;
         }
-        hub_today(hub, lv, now, can_bill ? &delta : NULL, !can_bill);
+        bool broken_counter = can_bill && lv->ledger.boot_id[0] &&
+            (lv->net_baseline_pending || strcmp(lv->ledger.boot_id, lv->hello.boot_id) ||
+             lv->ledger.iface_hash != m.iface_hash || lv->ledger.last_raw_rx > m.net_rx_total ||
+             lv->ledger.last_raw_tx > m.net_tx_total);
+        if (broken_counter || !can_bill) lv->forecast_day = 0;
+        hub_today(hub, lv, now, can_bill ? &delta : NULL, !can_bill || broken_counter);
         if (can_bill) {
             lv->ledger = next;
             lv->net_baseline_pending = false;
@@ -1451,6 +1462,11 @@ void hub_ws_upgrade_agent(culse_hub_t *hub, hub_conn_t *c, const culse_http_req_
     }
     culse_wipe(bearer, sizeof(bearer));
 
+    const culse_node_cfg_t *authorized = hub_find_node_cfg(hub, node_id);
+    if (authorized && authorized->access_state == CULSE_ACCESS_PAUSED) {
+        hub_send_json(hub, c, 401, "Unauthorized", NULL, "{\"error\":\"invalid_token\"}");
+        return;
+    }
     const char *wskey = NULL;
     size_t wskey_len = 0;
     if (!culse_http_header_get(req->headers, req->num_headers, "Sec-WebSocket-Key", &wskey, &wskey_len) ||
@@ -1481,6 +1497,12 @@ void hub_ws_upgrade_agent(culse_hub_t *hub, hub_conn_t *c, const culse_http_req_
         hub_conn_close(hub, c);
         return;
     }
+
+    /* The original agent came back while a reinstall command was pending. */
+    char grant_ref[17];
+    if (culse_auth_enroll_remaining(&hub->auth, node_id, culse_enroll_now_ms(), grant_ref) &&
+        culse_auth_enroll_cancel(&hub->auth, node_id, grant_ref))
+        hub_access_event(hub, node_id, "revoked");
 
     /* Replace any prior live connection for the same node only after 101 is queued */
     for (size_t i = 0; i < CULSE_MAX_CONNS; i++) {
@@ -2043,7 +2065,10 @@ static void periodic_housekeeping(culse_hub_t *hub) {
     hub_poll_backup(hub);
     hub_poll_deliveries(hub);
 
+
+    if (hub->auth.pending.factor.enabled) culse_mfa_expire(&hub->auth, now_ms);
     hub_poll_events(hub);
+    hub_operations_tick(hub, now_utc, now_ms);
     if (now_ms - hub->last_renew_ms >= 60000ULL) {
         hub->last_renew_ms = now_ms;
         hub_check_reports(hub, now_utc);

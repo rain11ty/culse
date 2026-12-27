@@ -54,6 +54,7 @@ export const common = defineMessages({
   reveal: { show: "显示密码", hide: "隐藏密码" },
 
   login: {
+    factor: "动态码或一次性恢复码",
     title: "登录",
     username: "用户名",
     password: "密码",
@@ -109,6 +110,8 @@ export const common = defineMessages({
     save_failed: "Hub 没能写入数据库",
     token_failed: "Hub 没能生成 Token",
     bad_range: "不支持这个时间范围",
+    invalid_factor: "请检查密码或使用新的验证码",
+    secure_channel_required: "请使用 HTTPS 或 SSH 本地转发",
     invalid_credentials: "用户名或密码不正确",
     invalid_password: "密码不符合要求",
     invalid_url: "需要公网 HTTPS 直链",
@@ -172,6 +175,7 @@ export const common = defineMessages({
   reveal: { show: "Show password", hide: "Hide password" },
 
   login: {
+    factor: "Authentication or recovery code",
     title: "Sign in",
     username: "Username",
     password: "Password",
@@ -226,6 +230,8 @@ export const common = defineMessages({
     save_failed: "The hub could not write to its database",
     token_failed: "The hub could not create a token",
     bad_range: "Unsupported time range",
+    invalid_factor: "Check your password or try a fresh code.",
+    secure_channel_required: "Use HTTPS or local SSH forwarding.",
     invalid_credentials: "Wrong username or password",
     invalid_password: "The password does not meet the requirements",
     invalid_url: "Use a public HTTPS download URL",

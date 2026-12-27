@@ -49,6 +49,12 @@ typedef struct {
     uint8_t  carrier;    /* 0 custom, 1 telecom, 2 unicom, 3 mobile */
 } culse_ping_cfg_t;
 
+typedef enum {
+    CULSE_ACCESS_ACTIVE = 0,
+    CULSE_ACCESS_PAUSED = 1,   /* token revoked; the retained history still belongs to this node */
+    CULSE_ACCESS_WAITING = 2   /* new credential issued, awaiting a metric after HELLO */
+} culse_access_state_t;
+
 typedef struct {
     char                 id[32];
     char                 name[64];
@@ -66,6 +72,9 @@ typedef struct {
     char                 currency[4];     /* USD | CNY | EUR | GBP | JPY | CAD */
     culse_bill_cycle_t   bill_cycle;
     char                 expires_at[16];  /* YYYY-MM-DD */
+    int64_t              mute_until;    /* fault notifications only, UTC seconds */
+    int64_t              forecast_since;
+    culse_access_state_t access_state;
     bool                 auto_renew;      /* roll expires_at forward by bill_cycle while the node is online */
     char                 public_remark[128];
     char                 private_remark[128];

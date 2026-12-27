@@ -16,31 +16,40 @@ export function AlertHistory({ nodes, testPhase }: { nodes: NodeState[]; testPha
 
   useEffect(() => {
     let controller: AbortController | undefined;
-    let timer = 0;
-    const load = async () => {
+    let timer = 0, timeout = 0;
+    const stop = () => {
       clearTimeout(timer);
+      clearTimeout(timeout);
       controller?.abort();
+      controller = undefined;
+    };
+    const load = async () => {
+      stop();
       if (document.hidden) return;
-      controller = new AbortController();
-      const { signal } = controller;
+      const active = new AbortController();
+      controller = active;
+      timeout = window.setTimeout(() => active.abort(), 15_000);
       let delay = 60_000;
       try {
-        const rows = await api.alertHistory(signal);
-        if (signal.aborted) return;
+        const rows = await api.alertHistory(active.signal);
+        if (controller !== active || active.signal.aborted) return;
         setEntries(rows);
         setStatus("ready");
         if (rows.some((r) => r.state === "queued")) delay = 5_000;
       } catch {
-        if (!signal.aborted) setStatus("error");
+        if (controller === active) setStatus("error");
       } finally {
-        if (!signal.aborted) timer = window.setTimeout(load, delay);
+        if (controller === active) {
+          clearTimeout(timeout);
+          controller = undefined;
+          timer = window.setTimeout(load, delay);
+        }
       }
     };
     void load();
     document.addEventListener("visibilitychange", load);
     return () => {
-      controller?.abort();
-      clearTimeout(timer);
+      stop();
       document.removeEventListener("visibilitychange", load);
     };
   }, [revision, testPhase]);

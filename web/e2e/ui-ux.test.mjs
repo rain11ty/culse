@@ -608,6 +608,10 @@ for (const LANG of LANGS) describe(`culse E2E UI/UX & Performance Invariants [${
     await page.click(".sheet-f .btn.primary");
     await page.waitFor(`document.querySelector(${JSON.stringify(idSel)}).getAttribute("aria-invalid") === "true"`);
     await setInput(idSel, "");
+    // Keep testing the manual Token path even when Agent packages are embedded.
+    if (await page.eval("return !!document.querySelector('.join-mode');")) {
+      await page.click(".join-mode [role=radio]:last-child");
+    }
     await setInput("form.pane.sheet .field:nth-child(2) input", "Tokyo Test");
     await page.click(".sheet-f .btn.primary");
     await page.waitFor(`(document.querySelector(".ph h1")?.textContent || "").includes("Tokyo Test")`);

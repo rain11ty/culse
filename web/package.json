@@ -12,7 +12,8 @@
     "test:e2e": "node --test --test-concurrency=1 \"e2e/*.test.mjs\""
   },
   "dependencies": {
-    "preact": "11.3.0"
+    "preact": "11.3.0",
+    "uqr": "0.1.2"
   },
   "devDependencies": {
     "typescript": "7.0.2",

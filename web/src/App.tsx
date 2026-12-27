@@ -228,8 +228,9 @@ export function App() {
     document.title = nodeName ? `${nodeName} · ${siteTitle}` : siteTitle;
   }, [siteTitle, nodeName]);
 
-  // Preserve scroll position on browser back/forward; reset to top on forward clicks.
-  useEffect(() => {
+  // Reset before first paint. A later effect can undo a new scroll and move
+  // a control between pointer down and click. Leave back/forward to the browser.
+  useLayoutEffect(() => {
     if (!isPop) window.scrollTo(0, 0);
   }, [path, isPop]);
 
@@ -271,8 +272,8 @@ export function App() {
 
   const t = common();
 
-  const signIn = async (username: string, password: string) => {
-    await api.login(username, password);
+  const signIn = async (username: string, password: string, code?: string) => {
+    await api.login(username, password, code);
     setPasswordChanged(false);
     setSignOutError(false);
     const gen = ++reqGen.current;

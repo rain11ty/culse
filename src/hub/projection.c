@@ -62,6 +62,8 @@ static const char *public_alias(const culse_ping_cfg_t *p) {
 
 static void add_network_admin(yyjson_mut_doc *doc, yyjson_mut_val *o, const culse_config_t *cfg,
                               const culse_node_cfg_t *n, const culse_node_live_t *lv) {
+    yyjson_mut_obj_add_int(doc, o, "mute_until", n->mute_until);
+    yyjson_mut_obj_add_int(doc, o, "access_state", n->access_state);
     yyjson_mut_obj_add_bool(doc, o, "public_labels", n->public_labels);
     add_list(doc, o, "interfaces", n->interfaces);
     yyjson_mut_obj_add_bool(doc, o, "net_v1", lv && lv->net_v1);
@@ -187,7 +189,8 @@ static bool range_known(const char *range) {
     return false;
 }
 
-char *culse_proj_state_json_ex(culse_hub_t *hub, bool is_admin, bool include_ping_hist) {
+static char *project_state(culse_hub_t *hub, bool is_admin, bool include_ping_hist,
+                           const culse_node_cfg_t *draft) {
     if (hub == NULL) return NULL;
     culse_config_t *cfg = culse_hub_config(hub);
     culse_geoip_t *geo  = culse_hub_geoip(hub);
@@ -281,8 +284,8 @@ char *culse_proj_state_json_ex(culse_hub_t *hub, bool is_admin, bool include_pin
         const culse_ping_cfg_t *p = &cfg->pings[i];
         if (!visible_probe(p, is_admin)) continue;
         if (!is_admin) {
-            bool visible = false;
-            for (size_t j = 0; j < cfg->node_count; ++j)
+            bool visible = draft && !draft->hidden && culse_ping_assigned(draft, p);
+            for (size_t j = 0; !draft && j < cfg->node_count; ++j)
                 if (!cfg->nodes[j].hidden && culse_ping_assigned(&cfg->nodes[j], p)) visible = true;
             if (!visible) continue;
         }
@@ -314,12 +317,13 @@ char *culse_proj_state_json_ex(culse_hub_t *hub, bool is_admin, bool include_pin
 
     /* Nodes allowlist projection */
     yyjson_mut_val *narr = yyjson_mut_arr(doc);
-    for (size_t i = 0; i < cfg->node_count; i++) {
-        const culse_node_cfg_t *nc = &cfg->nodes[i];
+    for (size_t i = 0; i < (draft ? 1U : cfg->node_count); i++) {
+        const culse_node_cfg_t *nc = draft ? draft : &cfg->nodes[i];
         /* Strict server-side filtering: guests never receive hidden nodes */
         if (!is_admin && nc->hidden) continue;
 
-        culse_node_live_t *lv = culse_hub_live_for_cfg_idx(hub, i);
+        culse_node_live_t *lv = draft ? culse_hub_find_live(hub, draft->id, false) :
+                                culse_hub_live_for_cfg_idx(hub, i);
         /* The region was resolved by the hub when the agent connected and is stored with the node */
         culse_geo_result_t gres;
         culse_geoip_describe(nc->region, &gres);
@@ -342,9 +346,10 @@ char *culse_proj_state_json_ex(culse_hub_t *hub, bool is_admin, bool include_pin
         }
         bool online = culse_node_is_online(lv);
         yyjson_mut_obj_add_bool(doc, no, "online", online);
+        uint64_t tick = online ? culse_now_mono_ms() : 0;
+        bool sampled = online && lv->has_metrics && lv->last_metric_ms && tick >= lv->last_metric_ms;
         if (online) {
-            uint64_t tick = culse_now_mono_ms();
-            if (lv->has_metrics && lv->last_metric_ms && tick >= lv->last_metric_ms)
+            if (sampled)
                 yyjson_mut_obj_add_uint(doc, no, "metric_age_sec", (tick - lv->last_metric_ms) / 1000ULL);
             else
                 yyjson_mut_obj_add_null(doc, no, "metric_age_sec");
@@ -386,6 +391,13 @@ char *culse_proj_state_json_ex(culse_hub_t *hub, bool is_admin, bool include_pin
         yyjson_mut_obj_add_uint(doc, no, "reset_day", nc->reset_day);
         uint64_t billed = (lv != NULL) ? culse_ledger_billed_bytes(&lv->ledger, nc->billing_mode) : 0ULL;
         yyjson_mut_obj_add_uint(doc, no, "cycle_used_bytes", billed);
+        if (!draft && sampled && tick - lv->last_metric_ms < 10000 && !lv->today_gap &&
+            lv->forecast_day >= now/86400*86400 && !lv->net_baseline_pending &&
+            lv->forecast_after > now && !lv->metrics.net_invalid &&
+            billed / (1ULL<<30) < nc->traffic_quota_gb && lv->forecast_days >= 3) {
+            yyjson_mut_obj_add_int(doc, no, "forecast_day", lv->forecast_day);
+            yyjson_mut_obj_add_uint(doc, no, "forecast_days", lv->forecast_days);
+        }
         /* This cycle's download and upload, which the billed figure above is made from; the board adds them up */
         yyjson_mut_obj_add_uint(doc, no, "cycle_rx_bytes", (lv != NULL) ? lv->ledger.rx_bytes : 0ULL);
         yyjson_mut_obj_add_uint(doc, no, "cycle_tx_bytes", (lv != NULL) ? lv->ledger.tx_bytes : 0ULL);
@@ -498,6 +510,14 @@ char *culse_proj_state_json_ex(culse_hub_t *hub, bool is_admin, bool include_pin
     char *out = yyjson_mut_write(doc, 0, NULL);
     yyjson_mut_doc_free(doc);
     return out;
+}
+
+char *culse_proj_state_json_ex(culse_hub_t *hub, bool is_admin, bool include_ping_hist) {
+    return project_state(hub, is_admin, include_ping_hist, NULL);
+}
+
+char *hub_guest_preview(culse_hub_t *hub, const culse_node_cfg_t *draft) {
+    return draft ? project_state(hub, false, true, draft) : NULL;
 }
 
 char *culse_proj_state_json(culse_hub_t *hub, bool is_admin) {

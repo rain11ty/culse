@@ -1,6 +1,8 @@
 import { defineMessages } from "./index";
 
 export const nodeLabels = defineMessages({
+  noAddress: "地址未获取", unknown: "尚未识别", extended: "扩展版", legacy: "基础协议",
+  nic: "网卡选择", proc: "进程数", io: "磁盘 IO", features: "已识别能力", icmpHint: "支持 ICMP 协议，实际探测取决于系统权限",
   group: "分组",
   newGroup: "可新建",
   ungrouped: "未分组",
@@ -61,6 +63,8 @@ export const nodeLabels = defineMessages({
   labelsOnly: "只修改分组和标签，保留每台节点原有的公开设置。",
   refresh: "数据已变化，请重新预览"
 }, {
+  noAddress: "Address unavailable", unknown: "Unverified", extended: "Extended", legacy: "Basic protocol",
+  nic: "Interface selection", proc: "Processes", io: "Disk I/O", features: "Detected capabilities", icmpHint: "ICMP support requires OS permissions to probe",
   group: "Group",
   newGroup: "Or create one",
   ungrouped: "Ungrouped",
