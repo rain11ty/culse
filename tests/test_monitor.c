@@ -170,12 +170,12 @@ static void cache_diffs(culse_hub_t *h) {
      * actual overlapping rows, not just a last timestamp. */
     const char *old = "{\"metrics\":[{\"ts\":1},{\"ts\":2},{\"ts\":3},{\"ts\":4},{\"ts\":5},{\"ts\":6},{\"ts\":7}]}";
     const char *now = "{\"metrics\":[{\"ts\":2,\"rx\":1},{\"ts\":3},{\"ts\":4},{\"ts\":5},{\"ts\":6},{\"ts\":7},{\"ts\":8}]}";
-    hist_cache_t *a = hub_hist_cache_put(h, "node", "m24h", false, strdup(old), 100);
+    hist_cache_t *a = hub_hist_cache_put(h, "node", "m24h", false, strdup(old), 100, 0);
     char rev[sizeof(a->revision)];
     memcpy(rev, a->revision, sizeof(rev));
     assert(strlen(rev) == 16 && !strcmp(hub_history_payload(a, ""), old));
     assert(!strcmp(hub_history_payload(a, rev), "{\"unchanged\":true}"));
-    hist_cache_t *b = hub_hist_cache_put(h, "node", "m24h", false, strdup(now), 70100);
+    hist_cache_t *b = hub_hist_cache_put(h, "node", "m24h", false, strdup(now), 70100, 0);
     assert(a == b && strcmp(b->revision, rev));
     const char *patch = hub_history_payload(b, rev);
     assert(strstr(patch, "\"_reuse\":[[1,2,5]]") && strstr(patch, "\"rx\":1") && strstr(patch,"\"ts\":8"));
@@ -606,10 +606,13 @@ static void series(culse_hub_t *h) {
     assert(hub_latency_start(noon, 14400, 180) == noon - 180*14400);
     assert(hub_latency_start(cut, 86400, 365)+364*86400 == noon-12*3600);
     assert(hub_latency_start(cut, 600, 144) == cut - 86400);
-    hub_hist_cache_put(h, "node", "p7d", false, strdup("cached"), 1234);
+    int64_t prev = culse_now_utc_sec()/60*60 - 1;
+    hub_hist_cache_put(h, "node", "p24h", false, strdup("old minute"), 1234, prev);
+    assert(!hub_hist_cache_get(h, "node", "p24h", false, 1235));
+    hub_hist_cache_put(h, "node", "p7d", false, strdup("cached"), 1234, prev);
     assert(hub_hist_cache_get(h, "node", "p7d", false, 1234+299999));
     assert(!hub_hist_cache_get(h, "node", "p7d", false, 1234+300000));
-    hub_hist_cache_put(h, "node", "p1y", false, strdup("cached"), 1234);
+    hub_hist_cache_put(h, "node", "p1y", false, strdup("cached"), 1234, prev);
     assert(hub_hist_cache_get(h, "node", "p1y", false, 1234+1799999));
     assert(!hub_hist_cache_get(h, "node", "p1y", false, 1234+1800000));
     hub_forget_unknown_ping_samples(h); /* drop the test entries */

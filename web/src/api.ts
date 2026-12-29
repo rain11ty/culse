@@ -1,4 +1,4 @@
-import type { GrantResult } from "./enrollment";
+import { grantOf, tick, type GrantResult } from "./enrollment";
 import type {
   AlertChannels, AlertEvent, AvailabilityHistory, DurationRange, EventPage, HistoryRange, HubState,
   LatencyHistory, LatencyRange, QualityHistory, NodeEvent, NodeHistoryResponse
@@ -14,11 +14,22 @@ export class ApiError extends Error {
   }
 }
 
+export const verificationCancelled = (e: unknown) =>
+  e instanceof ApiError && e.code === "verification_cancelled";
+
 type Verify = (factor: boolean) => Promise<boolean>;
 let verifier: Verify | undefined;
 export function installVerifier(handler: Verify) {
-  verifier = handler;
-  return () => { if (verifier === handler) verifier = undefined; };
+  // Reverification confirms the current session for five minutes. Requests
+  // challenged together on this page share that one decision.
+  let pending: { factor: boolean; result: Promise<boolean> } | undefined;
+  const verify: Verify = factor => {
+    if (pending && pending.factor !== factor) return Promise.reject(new ApiError(403, "session_changed"));
+    pending ??= { factor, result: handler(factor).finally(() => { pending = undefined; }) };
+    return pending.result;
+  };
+  verifier = verify;
+  return () => { if (verifier === verify) verifier = undefined; };
 }
 
 export interface SecurityInventory {
@@ -28,7 +39,7 @@ export interface SecurityInventory {
   available: boolean;
 }
 
-type RequestOptions = RequestInit & { timeoutMs?: number };
+type RequestOptions = RequestInit & { timeoutMs?: number; onAttempt?: () => void };
 
 /** A JSON request. Headers the caller passes are added to, never instead of, the JSON content type. */
 async function jsonResponse(url: string, init?: RequestOptions, retry = true): Promise<Response> {
@@ -36,8 +47,13 @@ async function jsonResponse(url: string, init?: RequestOptions, retry = true): P
   if (!headers.has("Content-Type")) headers.set("Content-Type", "application/json");
   // A network deadline belongs to a single request, never to the time spent
   // entering a password or second factor. Caller cancellation still spans both.
-  const { timeoutMs, ...request } = init ?? {};
-  if (timeoutMs && !request.signal) request.signal = AbortSignal.timeout(timeoutMs);
+  const handler = verifier;
+  const { timeoutMs, onAttempt, ...request } = init ?? {};
+  if (timeoutMs) {
+    const deadline = AbortSignal.timeout(timeoutMs);
+    request.signal = request.signal ? AbortSignal.any([request.signal, deadline]) : deadline;
+  }
+  onAttempt?.();
   const res = await fetch(url, { credentials: "same-origin", ...request, headers });
   if (!res.ok) {
     let code = `HTTP ${res.status}`, factor = false;
@@ -51,10 +67,9 @@ async function jsonResponse(url: string, init?: RequestOptions, retry = true): P
     if (res.status === 401 && url.startsWith("/api/admin/")) window.dispatchEvent(new Event("culse:expired"));
     // The server answers this challenge *before* performing the operation.
     // Never replay a network error, a timed out request, or another 403.
-    if (res.status === 403 && code === "verify_required" && retry && verifier &&
-        url.startsWith("/api/admin/") && !init?.signal?.aborted) {
-      const handler = verifier;
-      if (await handler(factor) && verifier === handler && !init?.signal?.aborted)
+    if (res.status === 403 && code === "verify_required" && retry && handler && url.startsWith("/api/admin/")) {
+      if (verifier === handler && !request.signal?.aborted && await handler(factor) &&
+          verifier === handler && !init?.signal?.aborted)
         return jsonResponse(url, init, false);
       throw new ApiError(403, "verification_cancelled");
     }
@@ -65,6 +80,13 @@ async function jsonResponse(url: string, init?: RequestOptions, retry = true): P
 
 export async function jsonReq<T>(url: string, init?: RequestOptions): Promise<T> {
   return (await jsonResponse(url, init)).json() as Promise<T>;
+}
+
+/** A rejected attempt cannot issue a grant. Only time the request that actually did. */
+async function grantRequest<T extends GrantResult>(url: string, init: RequestOptions) {
+  let start: ReturnType<typeof tick> | undefined;
+  const result = await jsonReq<T>(url, { ...init, onAttempt: () => { start = tick(); } });
+  return { ...result, grant: start ? grantOf(result, start) : null };
 }
 
 /** Check the shape of snapshots shared by HTTP and live charts. */
@@ -218,7 +240,7 @@ export const api = {
       method: "POST", redirect: "error", body: JSON.stringify({ ...operation, if_revision })
     }),
   upsertNode: (payload: Record<string, unknown>) =>
-    jsonReq<GrantResult & { ok: boolean; id: string; token?: string; revision?: number }>("/api/admin/nodes", {
+    grantRequest<GrantResult & { ok: boolean; id: string; token?: string; revision?: number }>("/api/admin/nodes", {
       method: "POST",
       body: JSON.stringify(payload)
     }),
@@ -240,13 +262,13 @@ export const api = {
     jsonReq<{ ref: string; expires_in: number }>(`/api/admin/nodes/${encodeURIComponent(id)}/enrollment`, {
       cache: "no-store", signal
     }),
-  issueEnrollment: (id: string) =>
-    jsonReq<GrantResult>(`/api/admin/nodes/${encodeURIComponent(id)}/enrollment`, {
-      method: "POST", body: "{}", cache: "no-store", timeoutMs: 15000
+  issueEnrollment: (id: string, signal?: AbortSignal) =>
+    grantRequest<GrantResult>(`/api/admin/nodes/${encodeURIComponent(id)}/enrollment`, {
+      method: "POST", body: "{}", cache: "no-store", signal, timeoutMs: 15000
     }),
-  revokeEnrollment: (id: string, ref: string) =>
+  revokeEnrollment: (id: string, ref: string, signal?: AbortSignal) =>
     jsonReq<{ ok: boolean }>(`/api/admin/nodes/${encodeURIComponent(id)}/enrollment`, {
-      method: "DELETE", body: JSON.stringify({ ref }), cache: "no-store", timeoutMs: 15000
+      method: "DELETE", body: JSON.stringify({ ref }), cache: "no-store", signal, timeoutMs: 15000
     }),
   /** Replaces a node's token: the old one stops working at once and the node's agent is disconnected. */
   reissueToken: (id: string) =>

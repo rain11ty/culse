@@ -13,7 +13,7 @@ export const security = defineMessages({
   acknowledged: "已启用。下次验证请等验证器显示新动态码。",
   sessions: "将退出其他会话，并撤销待用的 Agent 注册码。", verify: "请输入下一组动态码，或使用未用过的恢复码。"
 }, {
-  low: "Without your authenticator, sign-in and reset each need a separate code. Replace the remaining codes while signed in and save the new set offline.",
+  low: "You’re running low on recovery codes. Without your authenticator, sign-in and reset each need a separate code. Replace the codes while signed in and save the new set offline.",
   title: "Two-factor authentication", off: "Off", on: "On", left: (n: number) => `${n} recovery codes left`,
   begin: "Set up authenticator", enable: "Enable", disable: "Disable 2FA", renew: "Replace codes",
   cancel: "Cancel", close: "Done", retry: "Retry", unavailable: "This Hub requires a build with Mbed TLS for 2FA.",
@@ -28,6 +28,7 @@ export const security = defineMessages({
 
 export const sessions = defineMessages({
   title:"登录与安全", verify:"确认管理员身份", now:"当前会话", verifyHelp:"确认后，5 分钟内执行敏感操作无需重复验证。",
+  refreshFailed:"操作已完成，但未能更新会话列表。请点击刷新。",
   accept:"验证并继续", wrong:"验证失败，请检查密码和验证码。", limited:"尝试过多，请稍后重试。", unavailable:"暂时无法完成操作，请刷新后重试。",
   logout:"注销", endOthers:"注销其他会话", refresh:"刷新", seen:"最近访问", expires:"到期", started:"登录于", recent:"安全记录",
   notices:"通过已配置的通知渠道发送安全提醒", more:"查看更多", empty:"暂无记录",
@@ -38,6 +39,7 @@ export const sessions = defineMessages({
     publish:"扩大节点公开范围",password:"修改管理员凭据",channel:"更新通知渠道",notices_on:"启用安全提醒",notices_off:"关闭安全提醒",backup:"请求数据库备份" }
 }, {
   title:"Sessions & security", verify:"Confirm your identity", now:"This session", verifyHelp:"After confirmation, sensitive actions are allowed for five minutes.",
+  refreshFailed:"Action completed. The session list could not be updated. Select Refresh to try again.",
   accept:"Verify and continue", wrong:"Check your password and verification code.", limited:"Too many attempts. Try again later.", unavailable:"Action unavailable. Refresh and try again.",
   logout:"Sign out", endOthers:"Sign out other sessions", refresh:"Refresh", seen:"Last request", expires:"Expires", started:"Signed in", recent:"Security activity",
   notices:"Send security alerts to configured channels", more:"Show more", empty:"No events",

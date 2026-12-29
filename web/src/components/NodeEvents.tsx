@@ -1,5 +1,5 @@
-import { savedPlace, useReturnPlace } from "../return-place";
-import { useRef, useState } from "preact/hooks";
+import { clearPlace, savedPlace, useReturnPlace } from "../return-place";
+import { useLayoutEffect, useRef, useState } from "preact/hooks";
 import { api } from "../api";
 import { follow } from "../router";
 import type { DurationRange, HubState, NodeEvent, NodeState } from "../types";
@@ -62,7 +62,8 @@ function describe(e: NodeEvent) {
 function Journal({ node, now, zone, range, kind }: {
   node: NodeState; now: number; zone: number; range: DurationRange; kind: Filter;
 }) {
-  const saved = savedPlace<JournalPlace>();
+  const place = savedPlace<JournalPlace>();
+  const saved = place?.range === range && place.kind === kind ? place : undefined;
   const [previous, store] = useState<NodeEvent[]>(saved?.previous ?? []);
   const loaded = useRef(previous);
   loaded.current = previous;
@@ -89,6 +90,9 @@ function Journal({ node, now, zone, range, kind }: {
   const start = range === "24h" ? now - 86400 :
     (Math.floor((now + zone * 3600) / 86400) - (range === "7d" ? 6 : 29)) * 86400 - zone * 3600;
   const rows = [...previous, ...(value?.events ?? [])];
+  useLayoutEffect(() => {
+    if (place && (!saved || failed)) clearPlace();
+  }, [place, saved, failed]);
   useReturnPlace({range, kind, previous, open}, !!value);
   const when = (v: number) => stamp(v, "full", zone);
   const day = (v: number) => Math.floor((v + zone * 3600) / 86400);

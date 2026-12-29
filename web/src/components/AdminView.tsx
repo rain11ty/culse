@@ -30,7 +30,6 @@ import { probeLabels } from "../i18n/probes";
 import type { LiveTrail } from "../live";
 import { ProbeTargets } from "./ProbeTargets";
 import { Enrollment, hasBundle, type EnrollmentStep } from "./Enrollment";
-import { grantOf, tick } from "../enrollment";
 import { joinText } from "../i18n/enrollment";
 
 interface AdminViewProps {
@@ -161,7 +160,6 @@ function NodeEditor({ hub, node, onRefresh, onIssued, onEnroll, suspended, rules
     const problem = optionsError(options, hub, node, baseOptions);
     if (problem) return bad(() => problem === "duplicate" || problem === "limit" ? probeLabels()[problem] : nodeLabels()[problem]);
     return save.run(async () => {
-      const start = tick();
       const res = await api.upsertNode({
         if_revision: revision,
         ...(isNew ? { create: true, ...(method === "auto" && { enroll: true }) } : {}),
@@ -174,7 +172,7 @@ function NodeEditor({ hub, node, onRefresh, onIssued, onEnroll, suspended, rules
         throw err;
       });
       if (isNew && method === "auto") {
-        onEnroll({ kind: "join", id: res.id, label: name.trim() || res.id, grant: grantOf(res, start) });
+        onEnroll({ kind: "join", id: res.id, label: name.trim() || res.id, grant: res.grant });
       } else if (isNew && res.token) {
         onIssued(res.token, name.trim() || res.id);
       } else {

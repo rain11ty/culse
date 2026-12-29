@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
 import { api, installVerifier, jsonReq, isHubState, downloadBackup, connectLiveStream } from "../../src/api.ts";
+import { remaining } from "../../src/enrollment.ts";
 
 const realFetch = globalThis.fetch;
 afterEach(() => { globalThis.fetch = realFetch; });
@@ -321,9 +322,124 @@ test("enrollment grants a fresh request timeout after the administrator finishes
         ? Response.json({ error:"verify_required", factor:true }, { status:403 })
         : Response.json({ expires_in:600 });
     };
-    assert.equal((await api.issueEnrollment("test")).expires_in, 600);
+    const operation = new AbortController();
+    assert.equal((await api.issueEnrollment("test", operation.signal)).expires_in, 600);
+    assert.ok(!operation.signal.aborted);
     assert.deepEqual([calls,timers.length], [2,2]);
   } finally { unbind(); AbortSignal.timeout = original; }
+});
+
+test("a revocation deadline still stops the request with a live panel and never retries", async t => {
+  const deadline = new AbortController();
+  const panel = new AbortController();
+  t.mock.method(AbortSignal, "timeout", () => deadline.signal);
+  let calls = 0, prompts = 0;
+  t.after(installVerifier(async () => { ++prompts; return true; }));
+  globalThis.fetch = async (_url, init) => {
+    ++calls;
+    deadline.abort(new DOMException("deadline", "TimeoutError"));
+    init.signal.throwIfAborted();
+    return Response.json({error:"verify_required"}, {status:403});
+  };
+  await assert.rejects(api.revokeEnrollment("a", "old", panel.signal), {name:"TimeoutError"});
+  assert.ok(!panel.signal.aborted);
+  assert.deepEqual([calls, prompts], [1, 0]);
+});
+
+test("only the successful attempt counts against a created or reissued grant", async t => {
+  let wall = 1000, calls = 0;
+  t.mock.method(Date, "now", () => wall);
+  const unbind = installVerifier(async () => { wall += 601000; return true; });
+  t.after(unbind);
+  globalThis.fetch = async () => {
+    if (++calls % 2) return Response.json({error:"verify_required"}, {status:403});
+    wall += 2000;
+    return Response.json({id:"demo", code:"culse_join_"+"1".repeat(64), ref:"a".repeat(16), expires_in:600});
+  };
+  for (const send of [() => api.upsertNode({create:true,enroll:true}), () => api.issueEnrollment("demo")]) {
+    const {grant} = await send();
+    assert.equal(remaining(grant, {wall,mono:0}), 598);
+  }
+});
+
+test("concurrent operations share a page's pending verification and cancel together", async t => {
+  let prompts = 0, calls = 0, answer;
+  const visible = new Promise(resolve => { answer = resolve; });
+  const unbind = installVerifier(() => { ++prompts; return visible; });
+  t.after(unbind);
+  globalThis.fetch = async () => {
+    ++calls;
+    return Response.json({error:"verify_required",factor:true}, {status:403});
+  };
+  const pending = Promise.allSettled([api.issueEnrollment("a"),api.issueEnrollment("b")]);
+  await new Promise(resolve => setImmediate(resolve));
+  answer(false);
+  const results = await pending;
+  assert.deepEqual(results.map(r => r.reason?.code), ["verification_cancelled","verification_cancelled"]);
+  assert.deepEqual([calls,prompts],[2,1]);
+});
+
+test("one successful verification replays each pending operation exactly once", async t => {
+  let prompts = 0, answer;
+  const prompt = new Promise(resolve => { answer = resolve; });
+  t.after(installVerifier(() => { ++prompts; return prompt; }));
+  const calls = [];
+  globalThis.fetch = async url => {
+    calls.push(url);
+    if (calls.length <= 2) return Response.json({error:"verify_required",factor:true}, {status:403});
+    return Response.json({ok:true});
+  };
+  const both = Promise.all([api.issueEnrollment("a"), api.issueEnrollment("b")]);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(calls.length, 2);
+  answer(true);
+  await both;
+  assert.equal(prompts, 1);
+  assert.equal(calls.length, 4);
+  assert.notEqual(calls[0], calls[1]);
+  assert.deepEqual(calls.slice(2), calls.slice(0,2));
+});
+
+test("closing a panel during shared verification cancels only its issue and revoke retries", async t => {
+  let prompts = 0, answer;
+  const prompt = new Promise(resolve => { answer = resolve; });
+  t.after(installVerifier(() => { ++prompts; return prompt; }));
+  const calls = [];
+  globalThis.fetch = async (url, init) => {
+    calls.push([init.method, url]);
+    return calls.length <= 3
+      ? Response.json({error:"verify_required"}, {status:403})
+      : Response.json({ok:true});
+  };
+  const closed = new AbortController();
+  const results = Promise.allSettled([
+    api.issueEnrollment("a", closed.signal),
+    api.revokeEnrollment("b", "old", closed.signal),
+    api.issueEnrollment("c", new AbortController().signal)
+  ]);
+  await new Promise(resolve => setImmediate(resolve));
+  closed.abort();
+  answer(true);
+  const [issue, revoke, active] = await results;
+  assert.equal(issue.reason?.code, "verification_cancelled");
+  assert.equal(revoke.reason?.code, "verification_cancelled");
+  assert.equal(active.status, "fulfilled");
+  assert.equal(prompts, 1);
+  assert.deepEqual(calls.slice(3), [["POST", "/api/admin/nodes/c/enrollment"]]);
+});
+
+test("a late challenge cannot open a prompt on a different page", async t => {
+  let prompts = 0, calls = 0;
+  const prompt = async () => { ++prompts; return true; };
+  const unbind = installVerifier(prompt);
+  globalThis.fetch = async () => {
+    ++calls;
+    unbind();
+    t.after(installVerifier(prompt));
+    return Response.json({error:"verify_required"}, {status:403});
+  };
+  await assert.rejects(api.issueEnrollment("a"), {code:"verification_cancelled"});
+  assert.deepEqual([calls,prompts], [1,0]);
 });
 
 test("reverification may replay only one rejected operation, never the challenge or an expired view", async () => {

@@ -136,7 +136,7 @@ All other settings (site title, theme, globe default, nodes, sorting, billing, t
 
 Back up the database, configuration and separate secrets file before upgrading. This Hub upgrades SQLite to schema 10. Roll back the binary and the matching old database together. Existing thresholds, report switches and legacy single or disabled reminders are retained. Update the Hub first. Upgrade agents for ICMP and manual interface selection. Older agents still send metrics and run TCP probes. Forward the agent’s `X-Culse-Network: net-v1` WebSocket request header. The Hub confirms support through its extended probe configuration.
 
-Run `python3 scripts/check_backup.py EXPORTED.db` on a standalone export. It checks schema 9 or 10, integrity, foreign keys and node relationships in read-only mode and reports counts and a digest. Use a static copy without WAL, SHM or journal sidecars. Never delete sidecars from a running database. Rehearse a restore in isolation and keep the matching configuration and secrets separately. Rotate any credentials that could become valid again after rollback.
+Run `python3 scripts/check_backup.py EXPORTED.db` on a standalone export. It checks schema 9 or 10, SQLite integrity, any declared foreign keys and the node and probe relationships maintained by the Hub. It reports table counts, orphan counts and a SHA-256 digest without printing private fields. Alert history can outlive a deleted node. Use a static copy without WAL, SHM or journal sidecars. Never delete sidecars from a running database. Rehearse a restore in isolation and keep the matching configuration and secrets separately. Rotate any credentials that could become valid again after rollback.
 
 Check these settings before upgrading.
 
@@ -227,7 +227,8 @@ Optionally run `make storage-baseline` for a synthetic day with three and ten no
 
 ## Releases & CI/CD
 
-- **CI** ([.github/workflows/ci.yml](.github/workflows/ci.yml)): runs Web build, POSIX shell checks, Debian GCC + ASan/UBSan + `check-symbols`, and native `amd64` & `arm64` Alpine 3.25 static musl builds with live HTTP/SPA smoke tests on every push and PR.
+- [CI](.github/workflows/ci.yml) checks the web UI, installer and rollback, C tests under GCC and Clang, ASan/UBSan and Agent symbols. The TLS job checks detached backups and restores a real dashboard export into a separate database.
+- Native Alpine 3.25 builds run on `amd64` and `arm64`. After the required checks and enrollment tests pass, `paired-hub` starts each static Hub on loopback, checks its advertised Agent release, compares the installer and both Agent downloads with their inputs, and samples public WebSocket traffic. Each artifact includes `manifest.json` with the SHA-256 digests and `SHA256SUMS`. CI does not deploy the binaries.
 - **Releases** ([.github/workflows/release.yml](.github/workflows/release.yml)): pushing a `v*` tag runs the full gate, builds static `amd64` and `arm64` binaries, generates `SHA256SUMS`, and publishes the GitHub Release automatically.
 
 ## License

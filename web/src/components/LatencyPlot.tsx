@@ -140,7 +140,18 @@ export function LatencyPlot({ nodeId, nodes, clock, eventAt, initial }: PlotProp
   const samples = report?.key === key ? report : undefined;
   const {value: latest, failed, retry} = useWindowData(key, async signal => {
     if (!comparison) return api.getLatency(nodeId, range, signal);
-    const windows = await Promise.all([nodeId,...comparison.peers].map(id => api.getLatency(id, range, signal)));
+    const ids = [nodeId, ...comparison.peers];
+    const read = (id: string) => api.getLatency(id, range, signal);
+    const windows = await Promise.all(ids.map(read));
+    // Rolling aggregates move by a minute even when each bin spans several
+    // minutes. Retry just the older reads once, never shift their samples.
+    const { step, epoch } = windows[0];
+    if (step > 60 && step < 3600 && windows.every(w => w.step === step && w.epoch === epoch)) {
+      const latestStart = Math.max(...windows.map(w => w.start));
+      await Promise.all(windows.map(async (w, i) => {
+        if (latestStart - w.start === 60) windows[i] = await read(ids[i]);
+      }));
+    }
     return sameLine(windows, comparison.carrier);
   }, range === "1y" ? 3600000 : range.endsWith("d") ? 600000 : 60000);
   const { value, at: cursor, control, locked, clear, props } =

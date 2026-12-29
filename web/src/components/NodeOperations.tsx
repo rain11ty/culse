@@ -119,8 +119,8 @@ export function NodeOperations({ node, now, revision, disabled, changed }: {
     const result = await api.nodeOperation(node.id, revision, value === "archive" ? { archive:true } :
       value === "pause" ? { pause:true } : { mute_until:value });
     choose(false);
-    await changed(result.revision);
     if (value === "archive") navigate("/admin/nodes", true);
+    await changed(result.revision);
   });
   return <div class="node-operations">
     <Fold title={[t.title, status].filter(Boolean).join(" · ")} onToggle={setOpen}>

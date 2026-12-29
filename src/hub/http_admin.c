@@ -52,25 +52,23 @@ static void send_backup_file(culse_hub_t *hub, hub_conn_t *c, int bfd) {
         hub_conn_close(hub, c);
         return;
     }
-    if (total_len > 0ULL) {
-        c->stream_fd = bfd;
-        c->stream_rem = total_len;
-        hub_conn_transition(hub, c, CONN_ST_HTTP_STREAMING);
-    } else {
-        close(bfd);
-        hub_conn_transition(hub, c, CONN_ST_HTTP_DRAINING);
-    }
+    c->stream_fd = bfd;
+    c->stream_rem = total_len;
+    hub_conn_transition(hub, c, CONN_ST_HTTP_STREAMING);
 }
 
 /* Answers the admin who asked for a backup once the worker is done; on the loop thread, like every answer */
 void hub_poll_backup(culse_hub_t *hub) {
     culse_err_t res = CULSE_ERR_IO;
-    if (hub->backup_job == NULL || !culse_storage_backup_poll(hub->backup_job, &res)) return;
+    if (!hub->backup_job) return;
     hub_conn_t *c = hub_conn_from_key(hub, hub->backup_conn_key);
-    hub->backup_conn_key = 0ULL;
     if (c != NULL && c->state != CONN_ST_HTTP_WAITING) c = NULL;
     /* A queued export does not outlive its administrator session. */
-    if (c && !culse_auth_verify_session(&hub->auth, c->admin_sid)) {
+    bool expired = c && !culse_auth_verify_session(&hub->auth, c->admin_sid);
+    if (expired) culse_storage_backup_cancel(hub->backup_job);
+    if (!culse_storage_backup_poll(hub->backup_job, &res)) return;
+    hub->backup_conn_key = 0ULL;
+    if (expired) {
         hub_send_json(hub, c, 401, "Unauthorized", "Cache-Control: no-store\r\n", "{\"error\":\"auth_required\"}");
         c = NULL;
     }

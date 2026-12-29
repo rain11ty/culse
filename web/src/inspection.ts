@@ -44,8 +44,13 @@ export function sameLine(windows: LatencyHistory[], carrier: number): LatencyHis
   const base = windows[0], first = base?.series.find(r => r.carrier === carrier);
   if (!first?.target_id || !first.protocol || base.epoch == null || windows.length < 2 || windows.length > 3) return null;
   const start = Math.max(...windows.map(w => w.start));
-  const end = Math.min(...windows.map(w => w.end ?? w.start + w.count*w.step));
-  if (end <= start || base.step <= 0) return null;
+  const ends = windows.map(w => w.end ?? w.start + w.count*w.step);
+  let end = Math.min(...ends);
+  if (base.step <= 0) return null;
+  // A partial last bin is comparable only when all cutoffs match. Its
+  // aggregate cannot be split, even if one of the series has no point there.
+  if (ends.some(stop => stop !== end)) end -= (end-start) % base.step;
+  if (end <= start) return null;
   const count = Math.ceil((end-start)/base.step);
   const series: LatencyHistory["series"] = [];
   for (const w of windows) {
@@ -57,7 +62,6 @@ export function sameLine(windows: LatencyHistory[], carrier: number): LatencyHis
     for (const [i, sent, ok, mean] of row.points) {
       const j = i-offset;
       if (j < 0 || j >= count) continue;
-      if (Math.min(w.end ?? Infinity, start+(j+1)*base.step) > end) return null;
       points.push([j,sent,ok,mean]);
     }
     series.push({ ...row, carrier: (series.length+1) as 1|2|3, points });

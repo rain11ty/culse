@@ -440,16 +440,20 @@ export async function startMockHub() {
         }) });
       }
       if (range.startsWith("p") || range.startsWith("q")) {
-        if (latencyOverride && range.startsWith("p")) return send(res, 200, latencyOverride);
-        const [step, count] = ({p10m:[60,10],p30m:[60,30],p1h:[60,60],p6h:[180,120],p12h:[300,144],
+        const window = ({p10m:[60,10],p30m:[60,30],p1h:[60,60],p6h:[180,120],p12h:[300,144],
           p24h:[600,144],p2d:[1200,144],p4d:[2400,144],p7d:[3600,168],p30d:[14400,180],p1y:[86400,365]})[range.replace(/^q/,"p")];
+        if (!window || (range.startsWith("q") && window[0] > 600)) return send(res,400,{error:"bad_range"});
+        if (latencyOverride && range.startsWith("p")) return send(res, 200, latencyOverride);
+        const [step, count] = window;
         const node = allNodes(false).find(n => n.id === histMatch[1]);
+        if (!node) return send(res,404,{error:"not_found"});
         const sparse = node.id === "de-02" && step === 60 && count === 60;
         const observed = sparse ? 4 : count;
         const end = Math.floor(serverTs/60)*60;
-        const meta = { epoch:7, step, count, end, start:end-count*step };
+        const boundary = step >= 3600 ? Math.ceil((end+28800)/step)*step-28800 : end;
+        const meta = { epoch:7, step, count, end, start:boundary-count*step };
         if (range.startsWith("q")) return send(res,200,{...meta, series:pingTargets
-          .filter(t => t.enabled && t.carrier && node?.pings.some(p => p.target_id === t.id))
+          .filter(t => t.enabled && t.carrier && node.pings?.some(p => p.target_id === t.id))
           .map(({carrier,id,protocol}) => {
             const sent = 3 * (observed - (carrier === 2 && observed > 4 ? 1 : 0));
             const lost = carrier === 3;
@@ -458,7 +462,7 @@ export async function startMockHub() {
               ...(lost ? {last_loss:meta.start+step*3-1} : {})};
           })});
         return send(res, 200, { ...meta, series: pingTargets
-          .filter(t => t.enabled && t.carrier && node?.pings.some(p => p.target_id === t.id))
+          .filter(t => t.enabled && t.carrier && node.pings?.some(p => p.target_id === t.id))
           .map(({carrier,id,protocol}) => ({ carrier, target_id:id, protocol, points: Array.from({length: count}, (_,i) => {
             if (i === 2 && carrier === 3) return [i, 3, 0, null];
             const offset = node.id.endsWith("01") ? 0 : node.id.endsWith("03") ? 27 : 14;

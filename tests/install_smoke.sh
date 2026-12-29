@@ -9,13 +9,26 @@ cat >/tmp/bin/systemctl <<'STUB'
 #!/bin/sh
 echo "$1" >> /tmp/ops
 case "$1" in
-    is-active|is-enabled) test -e /tmp/started ;;
-    restart) touch /tmp/started; if [ -e /tmp/fail ]; then rm /tmp/fail; exit 1; fi ;;
+    is-active) test -e /tmp/started ;;
+    is-enabled) test -e /tmp/started && test ! -e /tmp/disabled ;;
+    stop) rm -f /tmp/started ;;
+    restart)
+        touch /tmp/started
+        if [ -e /tmp/fail ]; then rm /tmp/fail; exit 1; fi
+        if [ -e /tmp/crash ]; then mv /tmp/crash /tmp/unstable; fi ;;
 esac
 STUB
-for name in rc-service rc-update; do
-    printf '#!/bin/sh\necho "$*" >> /tmp/ops\n' > "/tmp/bin/$name"
-done
+cat >/tmp/bin/rc-service <<'STUB'
+#!/bin/sh
+case "$2" in status) exec systemctl is-active ;; *) exec systemctl "$2" ;; esac
+STUB
+printf '#!/bin/sh\necho "$*" >> /tmp/ops\n' > /tmp/bin/rc-update
+# Advance past the instant at which a just-started process exits.
+cat >/tmp/bin/sleep <<'STUB'
+#!/bin/sh
+test "$1" -ge 2 || exit 1
+if [ -e /tmp/unstable ]; then rm -f /tmp/started /tmp/unstable; fi
+STUB
 for role in agent hub; do
     printf '#!/bin/sh\necho "culse-%s test"\n' "$role" > "/tmp/bin/$role"
 done
@@ -54,6 +67,7 @@ done
 test -n "$out"
 case "$mode" in
     asset)
+        echo hit >>/tmp/downloads
         cp /tmp/bin/agent "$out"
         if [ -e /tmp/tamper ]; then echo 'modified' >>"$out"; fi ;;
     issue)
@@ -96,10 +110,38 @@ if grep -Eq 'culse_join_|culse_tk_' /tmp/join.log /tmp/ops /etc/culse-agent/agen
 if join_node; then exit 1; fi
 test "$(wc -l </tmp/exchanges)" -eq 4
 # An upgrade never redeems a code, rewrites a service, or changes credentials.
-upgrade() { sh /joined.sh --init systemd --role agent --hub wss://probe.invalid/ws/agent --upgrade-agent; }
+upgrade() { sh /joined.sh --init "${1:-systemd}" --role agent --hub wss://probe.invalid/ws/agent --upgrade-agent; }
+crash_after_restart() {
+    : >/tmp/ops
+    touch /tmp/crash /tmp/disabled
+    if upgrade "$1" >/tmp/upgrade.log 2>&1; then echo "Missed early $1 exit" >&2; exit 1; fi
+    grep -q 'Restoring previous files' /tmp/upgrade.log
+    cmp /tmp/original-agent /usr/local/bin/culse-agent
+    test -e /tmp/started
+    test "$(grep -cx restart /tmp/ops)" -eq 2
+    if grep -Eq '^(daemon-reload|disable|enable|del|add)' /tmp/ops; then exit 1; fi
+    rm /tmp/disabled
+}
 sha256sum /etc/culse-agent/agent.token /etc/culse-agent/agent.env /etc/systemd/system/culse-agent.service > /tmp/before.sha
 echo '# old' >> /usr/local/bin/culse-agent
 cp /usr/local/bin/culse-agent /tmp/original-agent
+crash_after_restart systemd
+: >/tmp/downloads
+: >/tmp/ops
+if sh /joined.sh --init systemd --hub wss://other.invalid/ws/agent --upgrade-agent >/dev/null 2>&1; then exit 1; fi
+for config in /etc/culse-agent/agent.env /etc/systemd/system/culse-agent.service; do
+    mode=$(stat -c %a "$config")
+    for unsafe in g+w o+w; do
+        chmod "$unsafe" "$config"
+        if upgrade >/dev/null 2>&1; then exit 1; fi
+        chmod "$mode" "$config"
+    done
+done
+test ! -s /tmp/ops
+rm /tmp/started
+if upgrade >/dev/null 2>&1; then exit 1; fi
+touch /tmp/started
+test ! -s /tmp/downloads
 touch /tmp/tamper
 if upgrade >/dev/null 2>&1; then exit 1; fi
 rm /tmp/tamper
@@ -109,6 +151,11 @@ if upgrade >/dev/null 2>&1; then exit 1; fi
 cmp /tmp/original-agent /usr/local/bin/culse-agent
 upgrade
 cmp /tmp/bin/agent /usr/local/bin/culse-agent
+: >/tmp/ops
+: >/tmp/downloads
+upgrade | grep -q 'already up to date'
+test ! -s /tmp/downloads
+if grep -qx restart /tmp/ops; then exit 1; fi
 sha256sum -c /tmp/before.sha
 test "$(wc -l </tmp/exchanges)" -eq 4
 echo "PASS manual binary-only upgrade and rollback without credential changes"
@@ -142,6 +189,24 @@ rm /etc/culse-agent/agent.token
 sh /installer.sh --hub wss://next.invalid/ws/agent --token-file /tmp/token --init openrc --binary /tmp/bin/agent
 grep -qx next-test /etc/culse-agent/agent.token
 test -x /etc/init.d/culse-agent
+printf 'CULSE_HUB=wss://probe.invalid/ws/agent\n' >/etc/culse-agent/agent.env
+cp /usr/local/bin/culse-agent /tmp/original-agent
+sed -i '/^# next release$/d' /tmp/bin/agent
+crash_after_restart openrc
+grep -qx next-test /etc/culse-agent/agent.token
+test -z "$(find /usr/local/bin /etc -name '*.rollback.*' -print)"
 test -z "$(find /var/tmp -name 'culse-install.*' -print)"
+# A failed restore keeps the private backup, never a stray staging file.
+cat >/tmp/bin/mv <<'STUB'
+#!/bin/sh
+case "$*" in *.rollback.*) exit 1 ;; esac
+exec /bin/mv "$@"
+STUB
+chmod 755 /tmp/bin/mv
+touch /tmp/fail
+if upgrade openrc >/tmp/rollback.log 2>&1; then exit 1; fi
+grep -q 'Check rollback files' /tmp/rollback.log
+cmp /tmp/original-agent /var/tmp/culse-install.*/bin.old
+test -z "$(find /usr/local/bin /etc -name '*.rollback.*' -print)"
 echo "PASS installer preflight, IPv6, permissions, token inputs, rollback, symlinks and both init systems"
 CONTAINER

@@ -146,6 +146,77 @@ for (const LANG of LANGS) describe(`culse back office [${LANG}]`, () => {
     hub.reset();
   });
 
+  test("E2E-AD-JOIN-VERIFY: registration starts after a long identity check and cancelling a reissue stays silent", async () => {
+    if (!BUNDLED) return;
+    hub.reset();
+    await open("/admin/add", LANG, 390);
+    await setInput("form.pane.sheet .field:nth-child(2) input", "Wait for verification");
+    await page.eval(`
+      const realFetch = window.fetch.bind(window);
+      let challenged = false;
+      window.fetch = async (url, init) => {
+        if (init?.method === "POST" && ((url === "/api/admin/nodes" && !challenged) || url.endsWith("/enrollment"))) {
+          challenged = true;
+          return Response.json({error:"verify_required",factor:true}, {status:403});
+        }
+        return realFetch(url, init);
+      };
+    `);
+    await page.click(SAVE);
+    await page.waitFor('document.querySelector(".verify-password")');
+    await page.eval("const base = Date.now(); Date.now = () => base + 601000;");
+    await setInput(".verify-password", MOCK_PASSWORD);
+    await setInput(".verify-gate .mfa-code", "123456");
+    await page.click(".verify-gate button[type=submit]");
+    await page.waitFor('document.querySelector(".join-sheet")');
+    assert.match(await text(".join-sheet [role=timer]") ?? "", /^(10:00|09:5\d)$/);
+    await page.click(".join-revoke");
+    await page.waitFor('document.querySelector(".join-issue")');
+    await page.click(".join-issue");
+    await page.waitFor('document.querySelector(".verify-gate[open]")');
+    await page.click(".verify-gate button.btn[type=button]");
+    await page.waitFor('!document.querySelector(".verify-gate") && !document.querySelector(".join-issue").disabled');
+    assert.equal(await text(".join-sheet [role=alert]"), null);
+    hub.reset();
+  });
+
+  test("E2E-AD-JOIN-REOPEN: verification only replays the open panel's request for the same node", async () => {
+    if (!BUNDLED) return;
+    hub.reset();
+    hub.setNode("de-01", { online: false });
+    await open("/admin/nodes/de-01", LANG, 390, ".join-start");
+    await page.eval(`
+      const realFetch = window.fetch.bind(window);
+      window.issues = 0;
+      window.verifications = 0;
+      window.fetch = async (url, init) => {
+        if (url === "/api/admin/security" && init?.method === "POST") ++window.verifications;
+        if (url === "/api/admin/nodes/de-01/enrollment" && init?.method === "POST" && ++window.issues <= 2) {
+          // Deliver even an aborted request's late 403 to exercise the replay guard.
+          if (window.issues === 1) await new Promise(resolve => { window.releaseFirst = resolve; });
+          return Response.json({error:"verify_required",factor:true}, {status:403});
+        }
+        return realFetch(url, init);
+      };
+    `);
+    await page.click(".join-start");
+    await page.click(".join-issue");
+    await page.waitFor("window.issues === 1");
+    await page.click(".join-sheet .sheet-f .btn.primary");
+    await page.waitFor("!document.querySelector('.join-sheet')");
+    await page.click(".join-start");
+    await page.click(".join-issue");
+    await page.waitFor("document.querySelector('.verify-gate[open]')");
+    await page.eval("window.releaseFirst()");
+    await setInput(".verify-password", MOCK_PASSWORD);
+    await setInput(".verify-gate .mfa-code", "123456");
+    await page.click(".verify-gate button[type=submit]");
+    await page.waitFor("document.querySelector('.join-copy')");
+    assert.deepEqual(await page.eval("return [window.verifications, window.issues]"), [1, 3]);
+    assert.equal(hub.requests.filter(r => r.method === "POST" && r.path.endsWith("/enrollment")).length, 1);
+    hub.reset();
+  });
+
   test("E2E-AD-JOIN-EDIT: an offline install preserves draft edits and ends on connection", async () => {
     if (!BUNDLED) return;
     hub.reset();
@@ -448,6 +519,8 @@ for (const LANG of LANGS) describe(`culse back office [${LANG}]`, () => {
     await page.eval('document.querySelector(".agent-versions .fold-b").click()');
     await page.waitFor('document.querySelector(".agent-versions .session-row")');
     if (!BUNDLED) return;
+    await setInput(".update-host","https://invalid.test/path");
+    assert.ok(await text(".agent-versions [role=alert]"));
     await setInput(".update-host","example.test");
     await page.waitFor('document.querySelector(".update-show")');
     await page.eval('document.querySelector(".update-show").click()');
@@ -457,6 +530,51 @@ for (const LANG of LANGS) describe(`culse back office [${LANG}]`, () => {
     assert.doesNotMatch(command,/--enroll|--token|culse_join_/);
     assert.ok(!hub.requests.some(r=>r.path.endsWith("/enrollment")));
     assert.ok(await page.eval("return document.documentElement.scrollWidth <= innerWidth"));
+  });
+
+  test("cancelled admin actions stay idle and failed inventory reads distinguish completed writes", async () => {
+    hub.reset();
+    try {
+      await open("/admin/settings", LANG, 390);
+      await page.eval(`
+        const realFetch = window.fetch.bind(window);
+        let failList = false, rejectVerify = true;
+        window.fetch = async (url, init) => {
+          if (url === "/api/admin/backup") return Response.json({error:"verify_required"}, {status:403});
+          if (url === "/api/admin/security") {
+            if (failList && !init?.method) return new Response("", {status:503});
+            const action = init?.body && JSON.parse(init.body).action;
+            if (action === "verify" && rejectVerify) {
+              rejectVerify = false;
+              return Response.json({error:"secure_channel_required"}, {status:403});
+            }
+            const result = await realFetch(url, init);
+            if (action === "revoke" && result.ok) failList = true;
+            return result;
+          }
+          return realFetch(url, init);
+        };
+      `);
+      await page.click(".data-settings button");
+      await page.waitFor('document.querySelector(".verify-gate[open]")');
+      await page.click(".verify-gate button.btn[type=button]");
+      await page.waitFor('!document.querySelector(".verify-gate") && !document.querySelector(".data-settings button").disabled');
+      assert.equal(await text(".backup-summary [role=alert]"), null);
+      await page.click(".session-open");
+      await page.waitFor('document.querySelector(".session-end")');
+      await page.click(".session-end");
+      await page.waitFor('document.querySelector(".verify-password")');
+      await setInput(".verify-password", MOCK_PASSWORD);
+      await setInput(".verify-gate .mfa-code", "123456");
+      await page.click(".verify-gate button[type=submit]");
+      await page.waitFor('document.querySelector(".verify-gate [role=alert]")');
+      assert.match(await text(".verify-gate [role=alert]"), /HTTPS/);
+      await setInput(".verify-gate .mfa-code", "123456");
+      await page.click(".verify-gate button[type=submit]");
+      await page.waitFor('document.querySelector(".session-list [role=alert]")');
+      assert.match(await text(".session-list [role=alert]"), /已完成|completed/i);
+      assert.equal(await text(".session-end"), null);
+    } finally { hub.reset(); }
   });
 
   test("security inventory requires confirmation, cancels safely and revokes a single session", async () => {

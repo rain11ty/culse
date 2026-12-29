@@ -116,7 +116,7 @@ jobs:
           pkg-config --modversion mbedtls
           make HAVE_MBEDTLS=1 all check-symbols test-asan
           python3 tests/check_backup_test.py
-          CULSE_BACKUP_CHECK=scripts/check_backup.py node tests/mfa_smoke.mjs
+          node tests/mfa_smoke.mjs
 
   gcc-analyzer:
     name: GCC -fanalyzer (non-blocking)
@@ -257,7 +257,7 @@ jobs:
 
   paired-hub:
     name: Paired Hub (${{ matrix.arch }})
-    needs: enrollment
+    needs: [enrollment, web-and-debian-asan, debian-clang, asan-tls]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 35
     strategy:
@@ -306,10 +306,10 @@ jobs:
             AGENT_BUNDLE=agent-pair
             VITE_ADMIN_LOOPBACK_ONLY=1
           outputs: type=local,dest=dist-${{ matrix.arch }}
-          cache-from: type=gha,scope=alpine-${{ matrix.arch }}
-          cache-to: type=gha,mode=max,scope=alpine-${{ matrix.arch }}
+          cache-from: type=gha,scope=paired-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=paired-${{ matrix.arch }}
 
-      - name: Test both embedded downloads on a loopback-only Hub
+      - name: Verify the static Hub, installer and both embedded Agents on loopback
         run: |
           mkdir output
           arch="${{ matrix.arch }}"

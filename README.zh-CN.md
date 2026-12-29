@@ -136,7 +136,7 @@ secrets_file = /etc/culse/private/secrets.ini
 
 这是基于 v0.2.0 的本地扩展。首次启动新版 Hub 会将 SQLite 数据库升级到版本 10。升级前保存数据库、配置和独立密钥文件，回退时恢复旧程序及与其匹配的旧库。保留已存的阈值、报表开关和旧版单次或关闭的到期提醒。先升级 Hub，再升级需要 ICMP 或指定网卡的 Agent。旧 Agent 仍可上报普通指标并执行 TCPing。反代需保留 Agent 的 WebSocket 握手请求头 `X-Culse-Network: net-v1`。Hub 通过扩展探测配置确认新能力。
 
-对导出的独立副本执行 `python3 scripts/check_backup.py EXPORTED.db`。工具以只读方式检查版本 9 或 10、完整性、外键和节点关联，输出摘要与计数。只使用静止且没有 WAL、SHM 或事务日志伴随文件的副本。不要删除运行中数据库的伴随文件。校验通过后仍应在隔离环境试恢复，单独保管匹配的配置与密钥。恢复旧快照后检查并轮换可能重新生效的凭据。
+对导出的独立副本执行 `python3 scripts/check_backup.py EXPORTED.db`。工具以只读方式检查版本 9 或 10 的表结构、SQLite 完整性、已声明的外键，以及 Hub 维护的节点和探测目标关联。输出包含各表行数、孤立记录数和 SHA-256 摘要，不含私密字段。已删除节点的告警历史允许保留。只使用静止且没有 WAL、SHM 或事务日志伴随文件的副本。不要删除运行中数据库的伴随文件。校验通过后仍应在隔离环境试恢复，单独保管匹配的配置与密钥。恢复旧快照后检查并轮换可能重新生效的凭据。
 
 升级前还需检查以下设置。
 
@@ -225,7 +225,8 @@ make static-alpine
 
 ## CI/CD 与自动发布
 
-- **CI**（[.github/workflows/ci.yml](.github/workflows/ci.yml)）：每次推送或 PR 自动运行前端构建、POSIX 脚本检查、Debian GCC + ASan/UBSan + `check-symbols`，以及原生 `amd64` / `arm64` Alpine 3.25 静态构建与实时 HTTP/SPA 冒烟测试。
+- [CI](.github/workflows/ci.yml) 检查前端、安装与回滚、GCC 和 Clang 下的 C 测试、ASan/UBSan 及 Agent 符号。TLS 任务会校验独立备份，并将管理端实际导出的副本恢复到单独的数据库。
+- Alpine 3.25 在 `amd64` 和 `arm64` 上分别进行原生构建。必跑检查和注册测试通过后，`paired-hub` 在回环地址启动各架构的静态 Hub，核对管理端报告的 Agent 版本，将安装器和两种 Agent 的下载内容与构建输入逐一比对，并采样公开 WebSocket 流量。每份产物包含记录 SHA-256 摘要的 `manifest.json` 和 `SHA256SUMS`。CI 不执行部署。
 - **自动发布**（[.github/workflows/release.yml](.github/workflows/release.yml)）：推送 `v*` 标签或手动触发后，自动通过完整测试门禁、构建 `amd64` / `arm64` 静态二进制、生成并校验 `SHA256SUMS`，并自动创建/更新 GitHub Release。
 
 ## 开源许可

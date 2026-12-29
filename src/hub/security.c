@@ -103,7 +103,7 @@ void hub_security_record(culse_hub_t *hub, const culse_http_req_t *req, const ch
         !strcmp(kind, "disable") ? "已关闭两步验证" : NULL;
     if (!reason || (!strcmp(kind, "new_device") && ms < hub->notice_after) || !notices(hub)) return;
     if (!strcmp(kind, "new_device")) hub->notice_after = ms + 60000;
-    culse_alert_cfg_t cfg = hub_saved_channels(hub);
+    culse_alert_cfg_t cfg = hub_build_alert_cfg(hub);
     if (culse_alert_cfg_has_channel(&cfg)) {
         char body[240];
         (void)snprintf(body, sizeof(body), "Culse 管理员安全提醒\n%s · %s\n若非本人操作，请检查会话并修改凭据。", reason, device);
@@ -171,13 +171,16 @@ static void write_inventory(culse_hub_t *hub, hub_conn_t *c, culse_session_t *me
         sqlite3_bind_int64(st, 1, culse_now_utc_sec()-2592000);
         int rc;
         while ((rc = sqlite3_step(st)) == SQLITE_ROW) {
-            yyjson_mut_val *o = yyjson_mut_arr_add_obj(doc, events);
-            yyjson_mut_obj_add_int(doc, o, "ts", sqlite3_column_int64(st, 0));
-            yyjson_mut_obj_add_strcpy(doc, o, "kind", (const char *)sqlite3_column_text(st, 1));
             int64_t attempts = sqlite3_column_int64(st, 4) == hub->failure_row ?
                 (int64_t)hub->failure_count : sqlite3_column_int64(st, 3);
-            if (attempts > 1) yyjson_mut_obj_add_int(doc, o, "attempts", attempts);
-            yyjson_mut_obj_add_strcpy(doc, o, "device", attempts > 1 ? "" : (const char *)sqlite3_column_text(st, 2));
+            yyjson_mut_val *o = yyjson_mut_arr_add_obj(doc, events);
+            if (!o || !yyjson_mut_obj_add_int(doc, o, "ts", sqlite3_column_int64(st, 0)) ||
+                !yyjson_mut_obj_add_strcpy(doc, o, "kind", (const char *)sqlite3_column_text(st, 1)) ||
+                (attempts > 1 && !yyjson_mut_obj_add_int(doc, o, "attempts", attempts)) ||
+                !yyjson_mut_obj_add_strcpy(doc, o, "device", attempts > 1 ? "" : (const char *)sqlite3_column_text(st, 2))) {
+                sqlite3_finalize(st);
+                goto fail;
+            }
         }
         available = rc == SQLITE_DONE;
     }

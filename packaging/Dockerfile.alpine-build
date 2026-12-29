@@ -49,12 +49,14 @@ COPY packaging/install.sh /packaging/install.sh
 COPY web/scripts ./scripts
 COPY web/src ./src
 COPY --from=agent-bundle / /agents/
+ARG AGENT_BUNDLE
 ARG VITE_PUBLIC_HUB
 ARG VITE_ADMIN_LOOPBACK_ONLY
 ENV CULSE_AGENT_DIR=/agents
 RUN mkdir -p /src/hub \
     && pnpm typecheck \
-    && pnpm build
+    && pnpm build \
+    && if [ "$AGENT_BUNDLE" = agent-pair ]; then node scripts/verify-bundle.mjs; fi
 
 FROM native AS builder
 COPY --from=web-builder /src/hub/embed_assets.c ./src/hub/embed_assets.c

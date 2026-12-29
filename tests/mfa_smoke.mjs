@@ -5,6 +5,7 @@ import { once } from "node:events";
 import { mkdtemp, writeFile, readFile, stat, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { spawn, spawnSync } from "node:child_process";
 import { createServer } from "node:net";
 import { request as loopbackRequest } from "node:http";
@@ -215,17 +216,15 @@ try {
   await stop();
   // Boot a separate restored database with matching private credentials, never overwrite the original.
   await writeFile(join(dir,"restored.db"),copy,{ mode:0o600 });
-  if (process.env.CULSE_BACKUP_CHECK) {
-    const verify = () => spawnSync("python3", [process.env.CULSE_BACKUP_CHECK, join(dir,"restored.db")],
-      {encoding:"utf8",timeout:20000});
-    const valid = verify();
-    assert.equal(valid.status,0);
-    const manifest = JSON.parse(valid.stdout);
-    assert(manifest.ok && manifest.schema === 10 && manifest.counts.nodes === 1);
-    assert(!valid.stdout.includes("draft") && !valid.stdout.includes(password));
-    assert(copy.equals(await readFile(join(dir,"restored.db"))));
-    console.log("PASS detached backup inventory and assignment checks");
-  }
+  const checker = process.env.CULSE_BACKUP_CHECK || fileURLToPath(new URL("../scripts/check_backup.py", import.meta.url));
+  const valid = spawnSync("python3", [checker, join(dir,"restored.db")], {encoding:"utf8",timeout:20000});
+  if (valid.error) throw valid.error;
+  assert.equal(valid.status, 0, "detached backup verification failed");
+  const manifest = JSON.parse(valid.stdout);
+  assert(manifest.ok && manifest.schema === 10 && manifest.counts.nodes === 1);
+  assert(!valid.stdout.includes("draft") && !valid.stdout.includes(password));
+  assert(copy.equals(await readFile(join(dir,"restored.db"))));
+  console.log("PASS detached backup inventory and assignment checks");
   await writeFile(join(dir,"restored.ini"),await readFile(join(dir,"local.ini")),{ mode:0o600 });
   await writeFile(join(dir, "test.ini"), `[hub]\nlisten_addr = ${host}\nlisten_port = ${port}\nsqlite_path = ${dir}/restored.db\nsecrets_file = ${dir}/restored.ini\n`);
   await start();

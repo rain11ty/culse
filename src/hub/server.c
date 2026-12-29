@@ -394,7 +394,8 @@ const hist_cache_t *hub_hist_cache_get(culse_hub_t *hub, const char *node_id, co
         const hist_cache_t *e = &hub->hist_cache[i];
         if (e->json != NULL && now_ms < e->expires_ms &&
             e->private_probes == private_probes &&
-            strcmp(e->node_id, node_id) == 0 && strcmp(e->range, range) == 0) {
+            strcmp(e->node_id, node_id) == 0 && strcmp(e->range, range) == 0 &&
+            (!e->probe_minute || e->probe_minute == culse_now_utc_sec()/60)) {
             return e;
         }
     }
@@ -402,14 +403,18 @@ const hist_cache_t *hub_hist_cache_get(culse_hub_t *hub, const char *node_id, co
 }
 
 /* Takes ownership of json. Short ranges change quickly; a year changes little in half an hour */
-hist_cache_t *hub_hist_cache_put(culse_hub_t *hub, const char *node_id, const char *range, bool private_probes, char *json, uint64_t now_ms) {
+hist_cache_t *hub_hist_cache_put(culse_hub_t *hub, const char *node_id, const char *range,
+                                 bool private_probes, char *json, uint64_t now_ms, int64_t now_utc) {
     uint64_t ttl_ms = 30000ULL;
+    hist_cache_t next = {0};
     const char *window = *range == 'm' || *range == 'p' ? range+1 : range;
     if (!strcmp(window, "7d") || !strcmp(window, "30d")) ttl_ms = 300000ULL;
     else if (!strcmp(window, "1y")) ttl_ms = 1800000ULL;
     else if (*range == 'p' || *range == 'q') {
-        /* These ranges never include the current, incomplete minute. */
-        ttl_ms = (uint64_t)(60 - culse_now_utc_sec()%60) * 1000ULL;
+        /* Whole-second TTLs can overshoot by nearly a second. Use the minute
+         * from before projection, including when a slow read spans the cutoff. */
+        next.probe_minute = now_utc / 60;
+        ttl_ms = (uint64_t)(60 - now_utc%60) * 1000ULL;
     }
     hist_cache_t *slot = &hub->hist_cache[0];
     bool match = false;
@@ -424,7 +429,6 @@ hist_cache_t *hub_hist_cache_put(culse_hub_t *hub, const char *node_id, const ch
         /* Do not stop at the first expired slot: it can precede our baseline. */
         if (e->expires_ms < slot->expires_ms) slot = e;
     }
-    hist_cache_t next = {0};
     uint8_t nonce[8];
     /* No cursor on the legacy API, which may carry private probes. */
     if ((*range == 'm' || *range == 'p' || *range == 'u') &&
@@ -580,8 +584,8 @@ static void agent_conn_gone(culse_hub_t *hub, hub_conn_t *c) {
 void hub_conn_close_ex(culse_hub_t *hub, hub_conn_t *c, bool notify_disconnect) {
     if (c == NULL || c->state == CONN_ST_UNUSED) return;
     if (hub->backup_job && hub->backup_conn_key == hub_conn_key(hub, c)) {
-        culse_storage_backup_release(hub->backup_job);
-        hub->backup_job = NULL;
+        /* Keep the slot until the worker has left SQLite and closed its files. */
+        culse_storage_backup_cancel(hub->backup_job);
         hub->backup_conn_key = 0ULL;
     }
     if (notify_disconnect) agent_conn_gone(hub, c);
@@ -1829,12 +1833,13 @@ static void on_conn_readable(culse_hub_t *hub, hub_conn_t *c) {
     }
 }
 
-static bool live_session_valid(culse_hub_t *hub, const hub_conn_t *c) {
-    return !c->is_admin || culse_auth_verify_session(&hub->auth, c->admin_sid);
+static bool stream_session_valid(culse_hub_t *hub, const hub_conn_t *c) {
+    if (c->state != CONN_ST_HTTP_STREAMING && !(c->state == CONN_ST_WS_LIVE && c->is_admin)) return true;
+    return culse_auth_verify_session(&hub->auth, c->admin_sid);
 }
 
 static void on_conn_writable(culse_hub_t *hub, hub_conn_t *c) {
-    if (c->state == CONN_ST_WS_LIVE && !live_session_valid(hub, c)) {
+    if (!stream_session_valid(hub, c)) {
         hub_conn_close(hub, c);
         return;
     }
@@ -1860,6 +1865,8 @@ static void on_conn_writable(culse_hub_t *hub, hub_conn_t *c) {
         c->tx_since_ms = 0U;
 
         if (c->state == CONN_ST_HTTP_STREAMING && c->stream_fd >= 0) {
+            /* Keep the final chunk in the authenticated state until sent. */
+            if (!c->stream_rem) { hub_conn_close(hub, c); return; }
             if (++chunks > 4U) return;
             size_t want = (c->stream_rem > (uint64_t)CULSE_STREAM_CHUNK)
                 ? CULSE_STREAM_CHUNK : (size_t)c->stream_rem;
@@ -1871,26 +1878,10 @@ static void on_conn_writable(culse_hub_t *hub, hub_conn_t *c) {
             do {
                 r = read(c->stream_fd, c->tx, want);
             } while (r < 0 && errno == EINTR);
-            if (r < 0) {
-                hub_conn_close(hub, c);
-                return;
-            }
-            if (r == 0) {
-                if (c->stream_rem) { hub_conn_close(hub, c); return; }
-                close(c->stream_fd);
-                c->stream_fd = -1;
-                c->stream_rem = 0ULL;
-                c->state = CONN_ST_HTTP_DRAINING;
-            } else {
-                c->tx_len = (size_t)r;
-                c->stream_rem -= (uint64_t)r;
-                if (c->stream_rem == 0ULL) {
-                    close(c->stream_fd);
-                    c->stream_fd = -1;
-                    c->state = CONN_ST_HTTP_DRAINING;
-                }
-                continue;
-            }
+            if (r <= 0) { hub_conn_close(hub, c); return; }
+            c->tx_len = (size_t)r;
+            c->stream_rem -= (uint64_t)r;
+            continue;
         }
         break;
     }
@@ -2020,7 +2011,7 @@ static void broadcast_live_ws(culse_hub_t *hub) {
         for (size_t i = 0; i < CULSE_MAX_CONNS; ++i) {
             hub_conn_t *c = &hub->conns[i];
             if (c->state != CONN_ST_WS_LIVE || c->is_admin != (role != 0)) continue;
-            if (!live_session_valid(hub, c)) {
+            if (!stream_session_valid(hub, c)) {
                 hub_conn_close(hub, c);
                 continue;
             }
@@ -2133,7 +2124,7 @@ static void periodic_housekeeping(culse_hub_t *hub) {
         for (size_t i = 0; i < CULSE_MAX_CONNS; i++) {
             hub_conn_t *c = &hub->conns[i];
             uint64_t head_ms = c->reserved ? CONN_RESERVE_HEAD_MS : CONN_HEAD_DEADLINE_MS;
-            if ((c->state == CONN_ST_WS_LIVE && !live_session_valid(hub, c)) ||
+            if (!stream_session_valid(hub, c) ||
                 ((c->state == CONN_ST_WS_AGENT || c->state == CONN_ST_WS_LIVE) &&
                  c->tx_len > c->tx_off && older_than(now_ms, c->tx_since_ms, CONN_TX_DEADLINE_MS)) ||
                 (c->state == CONN_ST_HTTP_WAITING && older_than(now_ms, c->accepted_ms, CONN_BACKUP_WAIT_MS))) {
@@ -2317,7 +2308,7 @@ void culse_hub_destroy(culse_hub_t *hub) {
     hist_cache_drop(hub, NULL);
     yyjson_doc_free(hub->live_base[0]);
     yyjson_doc_free(hub->live_base[1]);
-    culse_storage_backup_release(hub->backup_job); /* an unfinished copy is stopped and removed by its worker */
+    culse_storage_backup_shutdown(hub->backup_job);
     hub->backup_job = NULL;
     culse_geoip_close(hub->geoip);
     culse_storage_close(hub->storage);

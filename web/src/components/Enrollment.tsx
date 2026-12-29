@@ -1,9 +1,10 @@
-import { useEffect, useRef, useState } from "preact/hooks";
-import { ApiError, api } from "../api";
-import { enrollmentCommand, grantOf, remaining, tick, timeLabel, type Grant } from "../enrollment";
+import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
+import { ApiError, api, verificationCancelled } from "../api";
+import { enrollmentCommand, remaining, tick, timeLabel, type Grant } from "../enrollment";
 import { installHost } from "../form";
 import { holdLeave } from "../guard";
 import { admin } from "../i18n/admin";
+import { common } from "../i18n/common";
 import { joinText } from "../i18n/enrollment";
 import { follow } from "../router";
 import { copyText, Sec, useLeaveGuard } from "./admin-ui";
@@ -36,17 +37,24 @@ export function Enrollment({ step, online, onGrant, onDone }: {
   const [copied, setCopied] = useState(false);
   const [separate, setSeparate] = useState(false);
   const [codeCopied, setCodeCopied] = useState(false);
-  const [error, setError] = useState<"error" | "fail" | "codeFail" | "privateOnly" | "check" | "">("");
+  const [error, setError] = useState<"error" | "fail" | "codeFail" | "privateOnly" | "check" | "" | ApiError>("");
   const [busy, setBusy] = useState(false);
   const next = useRef(0);
-  useEffect(() => () => { ++next.current; }, []);
+  const operation = useRef<AbortController | null>(null);
+  // The page's verification dialog can outlive this panel and its grant.
+  const invalidate = () => {
+    ++next.current;
+    operation.current?.abort();
+    operation.current = null;
+  };
+  useLayoutEffect(() => invalidate, [id]);
   const active = !!grant && seconds > 0 && !online;
   const guard = useLeaveGuard(active && (!copied || (separate && !codeCopied)));
   const host = installHost(endpoint);
   const command = active ? enrollmentCommand(host, __INSTALL_SHA256__, grant.code, separate) : "";
 
   const change = (value: Grant | null, note: Notice | "" = "") => {
-    ++next.current;
+    invalidate();
     setBusy(false);
     setError("");
     setShown("");
@@ -70,14 +78,14 @@ export function Enrollment({ step, online, onGrant, onDone }: {
     return () => { clearTimeout(timeout); c.abort(); };
   }, [id, online, grant, notice, busy]);
 
+  useLayoutEffect(() => {
+    if (online && (grant || busy)) change(null, "online");
+  }, [online, grant, busy]);
+
   // Only the opaque reference travels on status checks. Ignore late replies
   // from previous grants and stop polling while the page is in the background.
   useEffect(() => {
-    if (online) {
-      if (grant) change(null, "online");
-      return;
-    }
-    if (!grant) return;
+    if (online || !grant) return;
     let live = true;
     let pending: AbortController | undefined;
     const update = () => {
@@ -121,25 +129,34 @@ export function Enrollment({ step, online, onGrant, onDone }: {
   }, [grant, busy, online, id]);
 
   const submit = async (revokeRef = "") => {
-    if (busy || online) return;
+    if (busy || online || operation.current) return;
+    const controller = new AbortController();
+    operation.current = controller;
     const generation = ++next.current;
-    const start = tick();
     setBusy(true);
     setError("");
     setShown("");
     try {
       if (revokeRef) {
-        await api.revokeEnrollment(id, revokeRef);
+        await api.revokeEnrollment(id, revokeRef, controller.signal);
         if (generation === next.current) change(null, "revoked");
       } else {
-        const issued = grantOf(await api.issueEnrollment(id), start);
+        const { grant: issued } = await api.issueEnrollment(id, controller.signal);
         if (!issued) throw new Error("invalid grant");
         if (generation === next.current) change(issued);
       }
     } catch (err) {
       if (generation !== next.current) return;
-      if (err instanceof ApiError && err.status === 409) change(null, err.code === "node_online" ? "online" : "invalid");
-      else { setError(err instanceof ApiError && err.code === "secure_channel_required" ? "privateOnly" : "error"); setBusy(false); }
+      if (verificationCancelled(err)) setBusy(false);
+      else if (err instanceof ApiError && err.code === "node_online") change(null, "online");
+      else if (err instanceof ApiError && err.code === "enrollment_changed") change(null, "invalid");
+      else {
+        setError(err instanceof ApiError && err.code === "secure_channel_required" ? "privateOnly" :
+          err instanceof ApiError && Object.hasOwn(common().errors, err.code) ? err : "error");
+        setBusy(false);
+      }
+    } finally {
+      if (operation.current === controller) operation.current = null;
     }
   };
   const copy = async (codeOnly = false) => {
@@ -224,7 +241,7 @@ export function Enrollment({ step, online, onGrant, onDone }: {
               <p class="once">{t.next}</p>
             </>}
           </>}
-          {error && <p class="once err" role="alert">{t[error]}</p>}
+          {error && <p class="once err" role="alert">{error instanceof ApiError ? common().errors[error.code] : t[error]}</p>}
         </Sec>
         <div class="sheet-f">
           <span class="note" role="status">{guard.held ? t.leave : ""}</span>

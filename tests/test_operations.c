@@ -100,6 +100,28 @@ static void quiet_hours(culse_hub_t *h, culse_node_cfg_t *n, culse_node_live_t *
     assert(!n->mute_until && !lv->resources[0].route.waiting);
 }
 
+static void security_channels(culse_hub_t *h) {
+    int64_t enabled = 1;
+    assert(culse_storage_report_cursor(h->storage, "security_notify", &enabled, true));
+    culse_http_req_t req = {0};
+    strcpy(h->cfg.webhook_url, "http://legacy.invalid/hook");
+    assert(!culse_webhook_allowed(h->cfg.webhook_url));
+    hub_security_record(h, &req, "password");
+    assert(!h->event_count);
+    h->cfg.webhook_url[0] = 0;
+
+    hub_security_record(h, &req, "failed");
+    int64_t row = h->failure_row;
+    uint64_t until = h->login_failure_after;
+    hub_security_record(h, &req, "failed");
+    hub_security_flush(h, until - 1);
+    assert(row && h->failure_row == row && h->failure_count == 2 && h->login_failure_after == until);
+    hub_security_flush(h, until);
+    assert(!h->failure_row && !h->failure_count);
+    hub_security_record(h, &req, "failed");
+    assert(h->failure_row > row && h->failure_count == 1);
+}
+
 static void stop_agent(culse_hub_t *h, culse_node_cfg_t *n) {
     char old[128], replacement[128], code[128], id[32];
     assert(hub_rotate_node_token(h, n, old));
@@ -115,6 +137,7 @@ static void stop_agent(culse_hub_t *h, culse_node_cfg_t *n) {
     assert(culse_auth_verify_node_token(&h->auth, replacement, id, sizeof(id)));
     hub_first_report(h, n);
     assert(!n->access_state);
+    assert(culse_auth_enroll_issue(&h->auth, n->id, 125, code, sizeof(code)) == CULSE_OK);
     assert(hub_archive_node(h, n, true));
     assert(n->access_state == CULSE_ACCESS_ARCHIVED && n->hidden);
     assert(!culse_auth_verify_node_token(&h->auth, replacement, id, sizeof(id)));
@@ -123,6 +146,7 @@ static void stop_agent(culse_hub_t *h, culse_node_cfg_t *n) {
     assert(!hub_archive_node(h, n, true));
     assert(hub_archive_node(h, n, false));
     assert(n->access_state == CULSE_ACCESS_PAUSED && n->hidden);
+    assert(!culse_auth_enroll_take(&h->auth, code, 126, id));
     assert(!culse_auth_verify_node_token(&h->auth, old, id, sizeof(id)));
 }
 #endif
@@ -155,6 +179,7 @@ int main(void) {
     forecast(h, n, lv);
     quiet_hours(h, n, lv);
     stop_agent(h, n);
+    security_channels(h);
     culse_storage_close(h->storage);
     free(h);
     assert(unlink(file) == 0);

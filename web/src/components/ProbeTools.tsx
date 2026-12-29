@@ -21,7 +21,7 @@ interface ToolsProps {
 function Quality({ data, range, nodeId }: Pick<ToolsProps, "data" | "range" | "nodeId">) {
   const t = historyLabels(), o = overview();
   const names = [o.telecom, o.unicom, o.mobile];
-  const { value, failed, retry } = useWindowData(nodeId + range, signal => api.getQuality(nodeId, range, signal), 0);
+  const { value, failed, retry } = useWindowData(nodeId + "/" + range, signal => api.getQuality(nodeId, range, signal), 0);
   if (failed) return <button type="button" class="btn sm" onClick={retry}>{t.failed} ↻</button>;
   if (!value) return <p role="status">{t.loading}</p>;
   const number = (v?:number) => v == null ? "—" : v.toFixed(1);
@@ -65,7 +65,7 @@ function Peers({ nodes, nodeId, data, choose }: ToolsProps) {
   const [peers, setPeers] = useState<string[]>([]);
   const target = routes.find(r => r.carrier === carrier);
   const choices = nodes.filter(n => n.id !== nodeId && n.access_state !== 3 &&
-    n.pings.some(p => p.target_id === target?.target_id));
+    n.pings?.some(p => p.target_id === target?.target_id));
   const selected = peers.filter(id => choices.some(n => n.id === id));
   const current = selected.length ? selected : choices.slice(0, 1).map(n => n.id);
   return <div class="t10-peers">

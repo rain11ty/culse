@@ -48,8 +48,9 @@ void hub_check_resources(culse_hub_t *hub, culse_node_live_t *lv, const culse_no
         }
         if (gap || lv->resource_hold_sec != r->resource_hold_sec) w->pending = false;
         bool high = checks[i].value >= limit;
-        bool resumed = w->resume && checks[i].valid && high && w->incident;
-        if (checks[i].valid) w->resume = false;
+        /* A full queue must not restart the hold on an already confirmed incident. */
+        if (checks[i].valid && (!high || !w->incident || w->alerted)) w->resume = false;
+        bool resumed = w->resume;
         if (!limit || !checks[i].valid || (high == w->incident && high == w->alerted)) {
             w->pending = false;
             continue;
@@ -76,6 +77,7 @@ void hub_check_resources(culse_hub_t *hub, culse_node_live_t *lv, const culse_no
                 w->incident = high;
         }
         if (hub_quiet(nc)) {
+            w->resume = false;
             w->alerted = w->incident;
             w->pending = w->incident != high;
             w->unconfigured = false;
@@ -104,6 +106,7 @@ void hub_check_resources(culse_hub_t *hub, culse_node_live_t *lv, const culse_no
         if (hub_notify_alarm(hub, &w->route, !high, &ac, high ? "resource_high" : "resource_recovered",
                              nc->id, checks[i].label, msg, 0)) {
             w->alerted = high;
+            w->resume = false;
             w->unconfigured = false;
             w->pending = false;
         }
@@ -143,8 +146,7 @@ void hub_refresh_quality(culse_hub_t *hub, bool thresholds_changed) {
     }
 }
 
-/* At most one active target per carrier. Use its stable ID, never a name or a
- * similar-looking address, as the grouping key. Cap both message and receipt work. */
+/* Each node has at most one active target per carrier. Other nodes may use a different one. */
 static bool shared_target(const culse_hub_t *hub, const culse_ping_cfg_t *p, const char *id) {
     for (size_t i = 0; i < hub->cfg.node_count; ++i) {
         const culse_node_cfg_t *other = &hub->cfg.nodes[i];
@@ -153,36 +155,46 @@ static bool shared_target(const culse_hub_t *hub, const culse_ping_cfg_t *p, con
     return false;
 }
 
+/* Reserve the first slot for the node that triggered this flush. A different
+ * target or an earlier batch of 16 must never displace a recovering node. */
+static void flush_quality_group(culse_hub_t *hub, unsigned k, culse_node_live_t *first) {
+    uint16_t id = first->quality[k].id;
+    culse_node_live_t *nodes[16];
+    size_t count = 0;
+    char body[2048];
+    size_t used = 0;
+    for (size_t i = 0; i <= hub->live_count && count < 16; ++i) {
+        /* Each node needs its own observer. Always try the first one so
+         * hub_notify_group can reclaim completed receipts when full. */
+        if (count && hub->event_count + count >= CULSE_ALERT_QUEUE_CAP) break;
+        culse_node_live_t *lv = i ? &hub->live[i-1] : first;
+        if (i && lv == first) continue;
+        struct culse_quality_watch *w = &lv->quality[k];
+        if (w->id != id || !w->due_ms) continue;
+        const culse_node_cfg_t *n = hub_find_node_cfg(hub, lv->node_id);
+        if (!n || hub_quiet(n) || !w->since || w->notified) { w->due_ms = 0; continue; }
+        int len = w->high_latency ?
+            snprintf(body+used, sizeof(body)-used, "\n%s · 连续 %u 次超过 %u ms", n->name, w->attempts, w->limit) :
+            snprintf(body+used, sizeof(body)-used, "\n%s · 连续 %u 次探测失败", n->name, w->attempts);
+        if (len < 0 || (size_t)len >= sizeof(body)-used) { body[used] = 0; break; }
+        used += (size_t)len;
+        nodes[count++] = lv;
+    }
+    if (!count) return;
+    char msg[2304];
+    (void)snprintf(msg, sizeof(msg), "[culse] %s · %zu 台节点网络异常%s%s",
+                   carrier_names[k], count, count > 1 ? " · 同一探测目标，请同时检查目标与线路" : "", body);
+    (void)hub_notify_group(hub, nodes, count, k, carriers[k], msg);
+}
+
 void hub_flush_quality(culse_hub_t *hub, uint64_t ms) {
     for (unsigned k = 0; k < 3; ++k) {
-        uint16_t id = 0;
         for (size_t i = 0; i < hub->live_count; ++i) {
             struct culse_quality_watch *w = &hub->live[i].quality[k];
-            if (w->due_ms && w->due_ms <= ms) { id = w->id; break; }
+            if (!w->due_ms || w->due_ms > ms) continue;
+            flush_quality_group(hub, k, &hub->live[i]);
+            break;
         }
-        if (!id) continue;
-        culse_node_live_t *nodes[16];
-        size_t count = 0;
-        char body[2048];
-        size_t used = 0;
-        for (size_t i = 0; i < hub->live_count && count < 16; ++i) {
-            culse_node_live_t *lv = &hub->live[i];
-            struct culse_quality_watch *w = &lv->quality[k];
-            if (w->id != id || !w->due_ms) continue;
-            const culse_node_cfg_t *n = hub_find_node_cfg(hub, lv->node_id);
-            if (!n || hub_quiet(n) || !w->since || w->notified) { w->due_ms = 0; continue; }
-            int len = w->high_latency ?
-                snprintf(body+used, sizeof(body)-used, "\n%s · 连续 %u 次超过 %u ms", n->name, w->attempts, w->limit) :
-                snprintf(body+used, sizeof(body)-used, "\n%s · 连续 %u 次探测失败", n->name, w->attempts);
-            if (len < 0 || (size_t)len >= sizeof(body)-used) { body[used] = 0; break; }
-            used += (size_t)len;
-            nodes[count++] = lv;
-        }
-        if (!count) continue;
-        char msg[2304];
-        (void)snprintf(msg, sizeof(msg), "[culse] %s · %zu 台节点网络异常%s%s",
-                       carrier_names[k], count, count > 1 ? " · 同一探测目标，请同时检查目标与线路" : "", body);
-        (void)hub_notify_group(hub, nodes, count, k, carriers[k], msg);
     }
 }
 
@@ -216,8 +228,8 @@ void hub_check_quality(culse_hub_t *hub, culse_node_live_t *lv, const culse_ping
     w->last = now;
     bool slow = sample->ok && r->network_ms && sample->rtt_us > (uint32_t)r->network_ms * 1000U;
     bool good = sample->ok && !slow;
-    bool resumed = w->resume && !good && w->since;
-    w->resume = false;
+    if (good || !w->since || w->notified) w->resume = false;
+    bool resumed = w->resume;
     w->lost = !sample->ok ? (uint8_t)(w->lost < 10 ? w->lost+1 : 10) : 0;
     w->slow = slow ? (uint8_t)(w->slow < 10 ? w->slow+1 : 10) : 0;
     w->good = good ? (uint8_t)(w->good < 2 ? w->good+1 : 2) : 0;
@@ -236,8 +248,7 @@ void hub_check_quality(culse_hub_t *hub, culse_node_live_t *lv, const culse_ping
     }
     if (recovery && w->due_ms && !hub_quiet(node)) {
         /* A short incident must not vanish during the grouping window. */
-        w->due_ms = ms;
-        hub_flush_quality(hub, ms);
+        flush_quality_group(hub, k, lv);
         if (w->due_ms) {
             /* Delivery congestion must not keep an observed incident open or
              * attach its delayed alarm to a subsequent failure. */
@@ -250,6 +261,7 @@ void hub_check_quality(culse_hub_t *hub, culse_node_live_t *lv, const culse_ping
         if (!w->notified) { w->since = 0; w->unconfigured = false; return; }
     }
     if (hub_quiet(node)) {
+        w->resume = false;
         w->due_ms = 0;
         w->notified = false;
         w->unconfigured = false;
@@ -286,6 +298,7 @@ void hub_check_quality(culse_hub_t *hub, culse_node_live_t *lv, const culse_ping
                                node->id, carriers[k], msg, recovery ? now-w->since : 0);
     culse_wipe(&ac, sizeof(ac));
     if (!ok) return;
+    w->resume = false;
     w->notified = !recovery;
     w->unconfigured = false;
     if (recovery) w->since = 0;

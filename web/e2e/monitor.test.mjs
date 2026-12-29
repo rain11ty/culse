@@ -123,6 +123,60 @@ for (const lang of languages) describe(`node monitoring [${lang}]`, () => {
     await find(".charts-h .seg button:nth-of-type(3)[aria-checked=true]");
   });
 
+  test("a minute rollover refreshes only the older rolling comparison window", async () => {
+    hub.reset();
+    await open("/node/de-01",".t10-plot");
+    await click(".t10-sample-button");
+    await click(".t10-samples > .seg button:nth-of-type(3)");
+    await find(".t10-choice");
+    await page.eval(`
+      const realFetch = window.fetch.bind(window);
+      window.plots = [];
+      window.fetch = async (url, init) => {
+        const res = await realFetch(url, init);
+        if (!url.includes("range=p24h")) return res;
+        window.plots.push(url);
+        if (window.plots.length !== 1) return res;
+        const data = await res.json();
+        return Response.json({...data, start:data.start-60, end:data.end-60});
+      };
+    `);
+    await click(".t10-choice .btn");
+    await page.waitFor("window.plots.length >= 2 && document.querySelector('.comparing .t10-stroke, .comparing .t10-blank')");
+    const calls = await page.eval("return window.plots");
+    assert.deepEqual(calls,[calls[0],calls[1],calls[0]]);
+    await expectCount(".comparing .t10-stroke",2);
+  });
+
+  test("filtering during a pending journal return discards saved rows and cursor", async () => {
+    hub.reset();
+    await open("/admin/nodes/de-01/events",".r7-event");
+    await click(".r7-jfoot button:nth-child(2)");
+    await expectCount(".r7-event",10);
+    await click(".r7-event");
+    await click(".r7-story a");
+    await find(".inspect-time");
+    await page.eval(`
+      const realFetch = window.fetch.bind(window);
+      window.fetch = (url, init) => {
+        if (url.startsWith("/api/admin/nodes/events?")) {
+          const q = new URL(url, location.href).searchParams;
+          if (!q.get("kind")) return new Promise((_,reject) =>
+            init.signal.addEventListener("abort", () => reject(init.signal.reason), {once:true}));
+          window.journalBefore = q.get("before");
+        }
+        return realFetch(url, init);
+      };
+    `);
+    await click(".detail .bk");
+    await find(".r7-story");
+    await click(".r7-tabs button:nth-of-type(4)");
+    await page.waitFor("window.journalBefore !== undefined");
+    assert.equal(await page.eval("return window.journalBefore"), "0");
+    await expectCount(".r7-event",4);
+    await expectCount(".r7-story",0);
+  });
+
   test("inspection keeps the selected board card in memory and restores the event source", async () => {
     hub.reset();
     await open("/",".nc");
@@ -632,6 +686,30 @@ for (const lang of languages) describe(`node monitoring [${lang}]`, () => {
       assert.deepEqual(await layout(),opened);
       await checkWidth();
     }
+  });
+
+  test("a window without connection counters falls back to throughput", async () => {
+    hub.reset();
+    await open("/node/de-01",".chart-toggle");
+    await click(".chart-toggle");
+    await page.waitFor("document.querySelector('.chart:nth-child(3) .lg')?.textContent.includes('TCP')");
+    await page.eval(`
+      const realFetch = window.fetch.bind(window);
+      window.fetch = async (url, init) => {
+        const res = await realFetch(url, init);
+        if (!url.includes("range=m1y")) return res;
+        const data = await res.json();
+        for (const point of data.metrics) delete point.conns;
+        window.olderHistory = true;
+        return Response.json(data);
+      };
+    `);
+    await click(".charts-h .seg button:last-of-type");
+    await page.waitFor("window.olderHistory && !document.querySelector('.chart:nth-child(3) .lg')?.textContent.includes('TCP')");
+    assert.ok(await text(".chart:nth-child(3) .lg"));
+    assert.equal(await text(".chart-toggle"), undefined);
+    await click(".charts-h .seg button:nth-of-type(2)");
+    await page.waitFor("document.querySelector('.chart:nth-child(3) .lg')?.textContent.includes('TCP')");
   });
 
   test("connections share the network chart, UTC cursor and fixed panel height", async () => {

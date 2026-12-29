@@ -136,6 +136,7 @@ typedef struct {
     char     range[8];
     bool     private_probes;
     uint64_t expires_ms;  /* monotonic; 0 = empty slot */
+    int64_t  probe_minute; /* rolling probe windows also expire at a UTC minute boundary */
     char    *json;
     char     revision[17], previous[17];
     char    *patch; /* one bounded transition, only for matching opt-in clients */
@@ -339,7 +340,8 @@ char *hub_live_delta(yyjson_doc *prev, yyjson_doc *current);
 char *hub_history_delta(const char *prev, const char *current);
 const char *hub_history_payload(const hist_cache_t *e, const char *since);
 const hist_cache_t *hub_hist_cache_get(culse_hub_t *hub, const char *node_id, const char *range, bool private_probes, uint64_t now_ms);
-hist_cache_t *hub_hist_cache_put(culse_hub_t *hub, const char *node_id, const char *range, bool private_probes, char *json, uint64_t now_ms);
+hist_cache_t *hub_hist_cache_put(culse_hub_t *hub, const char *node_id, const char *range,
+                                 bool private_probes, char *json, uint64_t now_ms, int64_t now_utc);
 void hub_forget_node(culse_hub_t *hub, const char *node_id);
 void hub_forget_unknown_ping_samples(culse_hub_t *hub);
 void hub_push_ping_config_all(culse_hub_t *hub);

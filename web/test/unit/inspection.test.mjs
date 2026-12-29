@@ -29,6 +29,20 @@ test("comparison intersects exact windows and preserves gaps and losses", () => 
   assert.equal(sameLine([a,b,a,b],2),null);
 });
 
+test("different cutoffs drop only the partially shared trailing bin, even when sparse", () => {
+  const a = {...windowOf(0), step:3600, end:7800};
+  const b = {...windowOf(0), step:3600, end:7860};
+  const c = sameLine([a,b],2);
+  assert.equal(c?.end,7200);
+  assert.equal(c.count,2);
+  assert.deepEqual(c.series[0].points,a.series[0].points.slice(0,2));
+  assert.deepEqual(c.series[1].points,b.series[0].points.slice(0,2));
+  assert.equal(sameLine([a,a],2).count,3);
+  b.series[0].points.pop();
+  assert.equal(sameLine([b,a],2).end,7200);
+  assert.equal(sameLine([{...a,end:60},{...b,end:120}],2),null);
+});
+
 test("event time overrides only valid saved ranges", () => {
   assert.equal(eventTime("?at=900",901),900);
   for (const t of ["-1","1e3","999999999999","902","3.5","0",""]) assert.equal(eventTime("?at="+t,901),null);

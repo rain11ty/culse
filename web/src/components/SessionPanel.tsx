@@ -1,12 +1,22 @@
 import { useEffect, useMemo, useState } from "preact/hooks";
-import { api, ApiError, installVerifier, type SecurityInventory } from "../api";
+import { api, ApiError, installVerifier, verificationCancelled, type SecurityInventory } from "../api";
 import { langTag } from "../i18n";
+import { common } from "../i18n/common";
 import { sessions, security } from "../i18n/security";
 import { Field } from "./admin-ui";
 import { FactorCode } from "./TwoFactor";
 import { Checkbox, Modal, PasswordInput } from "./ui";
 
 type Prompt = { factor: boolean; finish: (answer: boolean) => void };
+
+function securityError(e: unknown) {
+  const t = sessions();
+  if (!(e instanceof ApiError)) return t.unavailable;
+  if (e.code === "invalid_factor") return t.wrong;
+  if (e.status === 429) return t.limited;
+  const errors = common().errors;
+  return Object.hasOwn(errors, e.code) ? errors[e.code] : t.unavailable;
+}
 
 function Confirm({ factor, finish }: Prompt) {
   const t = sessions();
@@ -24,8 +34,7 @@ function Confirm({ factor, finish }: Prompt) {
       finish(true);
     } catch (e) {
       setCode("");
-      setError(e instanceof ApiError && e.status === 403 ? t.wrong :
-        e instanceof ApiError && e.status === 429 ? t.limited : t.unavailable);
+      setError(securityError(e));
       setBusy(false);
     }
   }
@@ -54,7 +63,6 @@ export function VerifyGate() {
   useEffect(() => {
     let pending: Prompt["finish"] | undefined;
     const remove = installVerifier(factor => new Promise<boolean>(resolve => {
-      if (pending) return resolve(false);
       pending = resolve;
       setPrompt({ factor, finish: answer => {
         if (pending !== resolve) return;
@@ -72,7 +80,7 @@ function Inventory() {
   const t = sessions();
   const [info, setInfo] = useState<SecurityInventory>();
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState(false);
+  const [error, setError] = useState("");
   const [count, setCount] = useState(5);
   const locale = langTag();
   const format = useMemo(() => new Intl.DateTimeFormat(locale,
@@ -84,11 +92,20 @@ function Inventory() {
   async function refresh(action?: Parameters<typeof api.securityAction>[0]) {
     if (busy) return;
     setBusy(true);
-    setError(false);
-    try {
-      if (action) await api.securityAction(action);
-      setInfo(await api.security());
-    } catch (e) { setError(!(e instanceof ApiError && e.code === "verification_cancelled")); }
+    setError("");
+    if (action) {
+      try { await api.securityAction(action); }
+      catch (e) {
+        if (!verificationCancelled(e)) setError(securityError(e));
+        if (e instanceof ApiError && e.code === "session_changed") setInfo(undefined);
+        setBusy(false);
+        return;
+      }
+      // Do not offer actions for sessions that have just been revoked.
+      setInfo(undefined);
+    }
+    try { setInfo(await api.security()); }
+    catch (e) { setError(action ? t.refreshFailed : securityError(e)); }
     finally { setBusy(false); }
   }
   useEffect(() => { void refresh(); }, []);
@@ -104,7 +121,7 @@ function Inventory() {
       {info && info.sessions.length > 1 && <button class="btn" type="button" disabled={busy}
         onClick={() => void refresh({ action:"others" })}>{t.endOthers}</button>}
     </div>
-    {error && <span class="note err" role="alert">{t.unavailable}</span>}
+    {error && <span class="note err" role="alert">{error}</span>}
     {info?.available && <>
       <label class="notice-pref"><Checkbox checked={info.notify} disabled={busy}
         onChange={e => { const value = e.currentTarget.checked; e.currentTarget.checked = info.notify;

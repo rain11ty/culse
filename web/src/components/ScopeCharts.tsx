@@ -462,17 +462,18 @@ export function ScopeCharts({ state, theme, onRetry, cursor, eventAt }: ScopeCha
     };
   }, [history, curLang]);
 
-  const swap = d.connectionSeries.length || connections ? {
-    label:connections ? L.showThroughput : L.showConnections, change:() => setConnections(!connections)
+  const showConnections = connections && d.connectionSeries.length > 0;
+  const swap = d.connectionSeries.length ? {
+    label:showConnections ? L.showThroughput : L.showConnections, change:() => setConnections(!showConnections)
   } : undefined;
   const shared = { theme, viewState: state, hoverTs, onHover: setHoverTs, onRetry, range: d.range, domain: d.domain };
   return (
     <div class="charts">
       <Chart title={L.charts.cpu} {...shared} y={d.cpuY} ts={d.ts} series={d.cpuSeries} bands={d.cpuBands} />
       <Chart title={L.charts.mem} {...shared} y={d.memY} ts={d.ts} series={d.memSeries} bands={d.memBands} />
-      <Chart title={connections ? L.conns : history ? L.netIn(rateUnitLabel(d.netY.unit)) : L.charts.net}
-        {...shared} swap={swap} ts={d.ts} y={connections ? d.connectionY : d.netY}
-        series={connections ? d.connectionSeries : d.netSeries} bands={connections ? undefined : d.netBands} />
+      <Chart title={showConnections ? L.conns : history ? L.netIn(rateUnitLabel(d.netY.unit)) : L.charts.net}
+        {...shared} swap={swap} ts={d.ts} y={showConnections ? d.connectionY : d.netY}
+        series={showConnections ? d.connectionSeries : d.netSeries} bands={showConnections ? undefined : d.netBands} />
     </div>
   );
 }

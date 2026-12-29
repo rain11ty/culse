@@ -348,8 +348,9 @@ static void route_history(culse_hub_t *hub, hub_conn_t *c, const hub_http_ctx_t 
     const hist_cache_t *entry = err == CULSE_OK ?
         hub_hist_cache_get(hub, node_id, range, private_probes, now_ms) : NULL;
     if (!entry && err == CULSE_OK) {
+        int64_t now_utc = culse_now_utc_sec();
         char *json = culse_proj_history_json(hub, node_id, range, is_admin, &err);
-        if (json) entry = hub_hist_cache_put(hub, node_id, range, private_probes, json, now_ms);
+        if (json) entry = hub_hist_cache_put(hub, node_id, range, private_probes, json, now_ms, now_utc);
     }
     if (!entry) {
         if (err == CULSE_ERR_INVAL) {

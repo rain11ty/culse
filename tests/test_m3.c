@@ -33,6 +33,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -5481,11 +5482,35 @@ static void test_alert_queue_and_retry(void) {
     (void)pthread_join(hth, NULL);
     assert(lv->presence == CULSE_NODE_OFFLINE_GRACE);
 
+    /* The first valid sample after maintenance is still due if the queue was full. */
+    culse_node_cfg_t *n = &cfg->nodes[cfg->node_count++];
+    culse_node_cfg_init(n, "resumed");
+    culse_node_live_t *resumed = culse_hub_find_live(hub, n->id, true);
+    assert(resumed);
+    resumed->presence = CULSE_NODE_ONLINE;
+    cfg->rules.cpu_warn_pct = 80;
+    cfg->rules.resource_hold_sec = 60;
+    cfg->rules.network_enabled = true;
+    resumed->metrics.cpu_permille = 950;
+    resumed->resources[0] = (culse_resource_watch_t){.threshold=80, .incident=true, .resume=true};
+    resumed->quality[0] = (struct culse_quality_watch){.id=1, .since=90, .resume=true};
+    culse_ping_cfg_t p = {.id=1, .carrier=1, .interval_sec=5};
+    culse_ping_sample_t lost = {.target_id=1};
+    hub_check_resources(hub, resumed, n, 1000);
+    hub_check_quality(hub, resumed, &p, &lost, 100, 1000);
+    assert(!resumed->resources[0].alerted && !resumed->quality[0].notified);
+    assert(resumed->resources[0].resume && resumed->quality[0].resume);
+
     alert_srv_set(&srv, 200, 200, false);
     wait_srv_counts(&srv, 0U, taken, 4000);
+    hub_check_resources(hub, resumed, n, 6000);
+    hub_check_quality(hub, resumed, &p, &lost, 105, 6000);
+    assert(resumed->resources[0].alerted && resumed->quality[0].notified);
+    assert(!resumed->resources[0].resume && !resumed->quality[0].resume);
+    wait_srv_counts(&srv, 0U, taken + 2U, 4000);
     hctx.stop = 0;
     assert(pthread_create(&hth, NULL, hub_thread_fn, &hctx) == 0);
-    wait_srv_counts(&srv, 0U, taken + 1U, 4000);
+    wait_srv_counts(&srv, 0U, taken + 3U, 4000);
     hctx.stop = 1;
     (void)pthread_join(hth, NULL);
     assert(lv->presence == CULSE_NODE_OFFLINE_ALERTED);
@@ -5522,6 +5547,54 @@ static void test_alert_queue_and_retry(void) {
 
     alert_srv_stop(&srv, sth);
     culse_alert_set_telegram_api(NULL);
+}
+
+/* A recovery forces its own group, even behind another target or a full batch. */
+static void test_grouped_recovery(void) {
+    alert_srv_t srv;
+    pthread_t th;
+    alert_srv_start(&srv, &th);
+    culse_hub_t *h = calloc(1, sizeof(*h));
+    assert(h);
+    culse_config_init_defaults(&h->cfg);
+    h->cfg.rules.network_enabled = true;
+    (void)snprintf(h->cfg.webhook_url, sizeof(h->cfg.webhook_url), "http://127.0.0.1:%u/hook", srv.port);
+    for (unsigned i = 0; i <= CULSE_ALERT_QUEUE_CAP; ++i) {
+        char id[32];
+        (void)snprintf(id, sizeof(id), "batch-%u", i);
+        culse_node_cfg_init(&h->cfg.nodes[h->cfg.node_count++], id);
+        culse_node_live_t *lv = culse_hub_find_live(h, id, true);
+        assert(lv);
+        lv->presence = CULSE_NODE_ONLINE;
+        lv->last_metric_ms = 40000;
+        lv->quality[0] = (struct culse_quality_watch){.id=i == 0 ? 1 : i <= 17 ? 2 : 3, .since=100, .attempts=3,
+            .due_ms=i == 17 ? 55000 : 35000, .good=1};
+    }
+    culse_ping_cfg_t p = {.id=2, .carrier=1, .interval_sec=5};
+    culse_ping_sample_t good = {.ok=1, .target_id=2};
+    alert_srv_set(&srv, 200, 200, true);
+    hub_check_quality(h, &h->live[17], &p, &good, 120, 40000);
+    assert(!h->live[17].quality[0].since && !h->live[17].quality[0].due_ms);
+    assert(h->recovery_count == 1 && !strcmp(h->recoveries[0].node, "batch-17"));
+    assert(h->event_count == 16 && h->live[0].quality[0].due_ms);
+    hub_flush_quality(h, 40000);
+    hub_flush_quality(h, 41000);
+    assert(h->event_count == 18);
+    /* Fill the remaining observer slots in batches, leaving exactly one node
+     * queued. A full-sized final batch would fail even with 14 slots free. */
+    for (unsigned i = 18; i < CULSE_ALERT_QUEUE_CAP; i += 16) hub_flush_quality(h, 42000);
+    assert(h->event_count == CULSE_ALERT_QUEUE_CAP);
+    assert(!h->live[CULSE_ALERT_QUEUE_CAP-1].quality[0].due_ms);
+    assert(h->live[CULSE_ALERT_QUEUE_CAP].quality[0].due_ms);
+    alert_srv_set(&srv, 200, 200, false);
+    for (int i = 0; i < 400 && (h->event_count || h->recovery_count); ++i) {
+        sleep_ms(10);
+        hub_poll_events(h);
+    }
+    assert(!h->event_count && !h->recovery_count);
+    alert_srv_stop(&srv, th);
+    assert(srv.wh_count == 7 && strstr(srv.wh_body, "network_recovered") && strstr(srv.wh_body, "batch-17"));
+    free(h);
 }
 
 /* `key` of node `node_id` in a /api/state document as an integer; false when the node or key is absent */
@@ -5926,6 +5999,14 @@ static bool dir_has_backup_file(const char *dir) {
     closedir(d);
     return found;
 }
+
+static void wait_backup_file(const char *dir, bool present) {
+    const uint64_t deadline = culse_now_mono_ms() + 3000U;
+    while (dir_has_backup_file(dir) != present) {
+        assert(culse_now_mono_ms() < deadline);
+        sleep_ms(10);
+    }
+}
 #endif
 
 /*
@@ -5941,8 +6022,38 @@ static void test_backup_off_loop(void) {
     (void)snprintf(db_path, sizeof(db_path), "%s/culse.db", dir);
     assert(mkdir(dir, 0700) == 0);
     write_ini(ini_path, db_path, sec_path, NULL);
+    /* Like main(), exit immediately after destroy. Only the parent can check
+     * whether cleanup depended on a worker surviving past process exit. */
+    pid_t child = fork();
+    assert(child >= 0);
+    if (child == 0) {
+        alarm(10);
+        culse_hub_t *stopping = NULL;
+        assert(culse_hub_create(ini_path, &stopping) == CULSE_OK);
+        char dest[192];
+        (void)snprintf(dest, sizeof(dest), "%s/.culse-backup-%ld-1.db", dir, (long)getpid());
+        culse_storage_set_backup_delay_ms(800U);
+        assert(culse_storage_backup_start(stopping->storage, dest, &stopping->backup_job) == CULSE_OK);
+        assert(dir_has_backup_file(dir) && !culse_storage_backup_poll(stopping->backup_job, NULL));
+        culse_hub_destroy(stopping);
+        _exit(0);
+    }
+    int status;
+    assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    assert(!dir_has_backup_file(dir));
+
     culse_hub_t *hub = NULL;
     assert(culse_hub_create(ini_path, &hub) == CULSE_OK);
+    /* Releasing an unfinished job outside shutdown must not wait for it. */
+    char early[192];
+    (void)snprintf(early, sizeof(early), "%s/.culse-backup-early.db", dir);
+    culse_backup_job_t *job = NULL;
+    culse_storage_set_backup_delay_ms(800U);
+    assert(culse_storage_backup_start(hub->storage, early, &job) == CULSE_OK);
+    culse_storage_backup_release(job);
+    assert(dir_has_backup_file(dir));
+    wait_backup_file(dir, false);
+
     culse_hub_auth(hub)->argon2_mem_kib = 1024U;
     culse_hub_auth(hub)->argon2_passes = 2U;
     assert(culse_auth_set_password(culse_hub_auth(hub), "bkoff-admin-pass") == CULSE_OK);
@@ -5966,7 +6077,7 @@ static void test_backup_off_loop(void) {
     culse_storage_set_backup_delay_ms(1500U);
     pthread_t bth;
     assert(pthread_create(&bth, NULL, backup_req_thread, &req) == 0);
-    sleep_ms(300);
+    wait_backup_file(dir, true);
     uint64_t t0 = culse_now_mono_ms();
     assert(http_call(port, "GET", "/api/state", NULL, NULL, resp, sizeof(resp), NULL, 0U) == 200);
     assert(http_call(port, "GET", "/api/admin/backup", sid, NULL, resp, sizeof(resp), NULL, 0U) == 409);
@@ -5992,17 +6103,20 @@ static void test_backup_off_loop(void) {
                       "GET /api/admin/backup HTTP/1.1\r\nHost: 127.0.0.1:%u\r\n%sContent-Length: 0\r\n\r\n",
                       port, req.ck);
     assert(culse_conn_write_all(gone, (const uint8_t *)greq, (size_t)gn) == CULSE_OK);
-    sleep_ms(100);
+    wait_backup_file(dir, true);
+    /* A reset is unambiguous even while the server is only waiting for a worker. */
+    const struct linger reset = { .l_onoff = 1, .l_linger = 0 };
+    assert(setsockopt(culse_conn_fd(gone), SOL_SOCKET, SO_LINGER, &reset, sizeof(reset)) == 0);
     culse_conn_close(gone);
-    sleep_ms(900);
-    assert(!dir_has_backup_file(dir));
+    assert(http_call(port, "GET", "/api/admin/backup", sid, NULL, resp, sizeof(resp), NULL, 0U) == 409);
+    wait_backup_file(dir, false);
     culse_storage_set_backup_delay_ms(0U);
     assert(http_call_raw(port, "GET", "/api/admin/backup", req.ck, NULL, req.buf, 1024U * 1024U, &req.len) == 200);
 
     /* An export that is still being prepared must not go to a revoked session. */
     culse_storage_set_backup_delay_ms(900U);
     assert(pthread_create(&bth, NULL, backup_req_thread, &req) == 0);
-    sleep_ms(200);
+    wait_backup_file(dir, true);
     assert(http_call(port, "POST", "/api/logout", sid, "{}", resp, sizeof(resp), NULL, 0U) == 200);
     (void)pthread_join(bth, NULL);
     assert(req.status == 401 && !dir_has_backup_file(dir));
@@ -6010,16 +6124,43 @@ static void test_backup_off_loop(void) {
                      resp, sizeof(resp), sid, sizeof(sid)) == 200);
     (void)snprintf(req.ck, sizeof(req.ck), "Cookie: culse_sid=%s\r\n", sid);
 
+    /* Block a large response in the kernel send queue, then revoke the same
+     * session through a different connection. No new chunks should follow. */
+    culse_storage_set_backup_delay_ms(0U);
+    raw_exec(db_path, "CREATE TABLE padding(data BLOB); INSERT INTO padding VALUES(zeroblob(8388608));");
+    int slow = tcp_open("127.0.0.1", port);
+    int window = 128 * 1024;
+    assert(setsockopt(slow, SOL_SOCKET, SO_RCVBUF, &window, sizeof(window)) == 0);
+    gn = snprintf(greq, sizeof(greq), "GET /api/admin/backup HTTP/1.1\r\nHost: 127.0.0.1:%u\r\n%s\r\n", port, req.ck);
+    assert(gn > 0 && (size_t)gn < sizeof(greq));
+    tcp_send_str(slow, greq);
+    assert(tcp_read_status(slow, 5000) == 200);
+    assert(http_call(port, "POST", "/api/logout", sid, "{}", resp, sizeof(resp), NULL, 0U) == 200);
+    size_t drained = 0;
+    for (;;) {
+        struct pollfd read_end = {.fd = slow, .events = POLLIN};
+        assert(poll(&read_end, 1, 3000) > 0);
+        ssize_t bytes = recv(slow, req.buf, 1024U * 1024U, 0);
+        if (bytes == 0) break;
+        assert(bytes > 0);
+        drained += (size_t)bytes;
+    }
+    close(slow);
+    assert(drained < 8388608U);
+    assert(!dir_has_backup_file(dir));
+    assert(http_call(port, "POST", "/api/login", NULL, "{\"username\":\"admin\",\"password\":\"bkoff-admin-pass\"}",
+                     resp, sizeof(resp), sid, sizeof(sid)) == 200);
+    (void)snprintf(req.ck, sizeof(req.ck), "Cookie: culse_sid=%s\r\n", sid);
+
     /* 3. A hub stopped while a copy is being made leaves no file behind */
     culse_storage_set_backup_delay_ms(800U);
     assert(pthread_create(&bth, NULL, backup_req_thread, &req) == 0);
-    sleep_ms(200);
+    wait_backup_file(dir, true);
     hctx.stop = 1;
     (void)pthread_join(hth, NULL);
     culse_hub_destroy(hub);
     (void)pthread_join(bth, NULL);
     assert(req.status != 200);
-    sleep_ms(1000);
     assert(!dir_has_backup_file(dir));
     culse_storage_set_backup_delay_ms(0U);
 
@@ -6681,6 +6822,7 @@ static void test_resource_alerts_and_reports(void) {
 
 int main(void) {
     test_root_enter();
+    test_backup_off_loop(); /* fork before any other suite starts background threads */
     test_geoip_resolution();
     test_auth_and_ratelimit();
     test_storage_rollup_ledger_backup();
@@ -6709,6 +6851,7 @@ int main(void) {
     test_token_reissue();
     test_alert_test_outcome();
     test_alert_queue_and_retry();
+    test_grouped_recovery();
     test_resource_alerts_and_reports();
 #if CULSE_HAVE_SQLITE3
     test_outage_history();
@@ -6717,12 +6860,12 @@ int main(void) {
     test_history_lost_buckets();
     test_rollup_after_restart();
     test_history_cache();
-    test_backup_off_loop();
-    printf("PASS: test_m3 (35 suites: outage+history, resource-alerts+reports, geoip, auth+ratelimit, sqlite-366d+ledger+totals+backup, config-tables, "
+    printf("PASS: test_m3 (36 suites: outage+history, resource-alerts+reports, geoip, auth+ratelimit, sqlite-366d+ledger+totals+backup, config-tables, "
            "schema-versions, rollup-every-series, minute-merge, rollup-resumes, damaged-db-moved-aside, "
            "tls-handshake-failure, node-tokens+cleanup, hub-agent-e2e+projection, auto-renew, mmdb-download+region, "
            "prod-hardening, state-machines+security, presence+grace-alerts, ping-hist+edit-redispatch, "
            "utf8-text-limits, quota-bounds, origin-check, credential-change, login-throttling, connection-budget, "
-           "flush-backoff, token-reissue, alert-test-outcome, alert-queue+retry, last-seen+start-grace, history-lost-buckets, rollup-after-restart, history-cache, backup-off-loop)\n");
+           "flush-backoff, token-reissue, alert-test-outcome, alert-queue+retry, grouped-recovery, last-seen+start-grace, "
+           "history-lost-buckets, rollup-after-restart, history-cache, backup-off-loop)\n");
     return 0;
 }

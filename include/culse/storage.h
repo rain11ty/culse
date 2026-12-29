@@ -328,7 +328,11 @@ culse_err_t culse_storage_backup_start(culse_storage_t *db, const char *dest_pat
 /* True once finished, with its outcome in *out_result */
 bool culse_storage_backup_poll(culse_backup_job_t *job, culse_err_t *out_result);
 const char *culse_storage_backup_path(const culse_backup_job_t *job);
+/* Stop copying or checking the file, retaining the caller's reference for polling. */
+void culse_storage_backup_cancel(culse_backup_job_t *job);
 void culse_storage_backup_release(culse_backup_job_t *job);
+/* Shutdown only: cancel, wait for the worker and release the job and its copy. */
+void culse_storage_backup_shutdown(culse_backup_job_t *job);
 /* Test seam: the worker waits this long before it starts copying (0 = no wait) */
 void culse_storage_set_backup_delay_ms(uint32_t ms);
 

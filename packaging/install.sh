@@ -122,6 +122,44 @@ if [ "$TOKEN_MODE" = --enroll-stdin ] || [ "$TOKEN_MODE" = --upgrade-agent ]; th
     [ "${#EXPECTED}" -eq 64 ] || die "Invalid bundled digest"
 fi
 TARGET_BIN=$INSTALL_DIR/$BIN_NAME
+if [ "$ROLE" = agent ]; then ACCOUNT=culse-agent; else ACCOUNT=culse; fi
+ETC=/etc/$ACCOUNT
+safe_file() {
+    if [ -L "$1" ] || { [ -e "$1" ] && [ ! -f "$1" ]; }; then die "Unsafe destination $1"; fi
+}
+service_active() {
+    if [ "$INIT_SYS" = systemd ]; then systemctl is-active --quiet "$BIN_NAME"
+    else rc-service "$BIN_NAME" status >/dev/null 2>&1; fi
+}
+restart_checked() {
+    if [ "$INIT_SYS" = systemd ]; then systemctl restart "$BIN_NAME" || return 1
+    else rc-service "$BIN_NAME" restart || return 1; fi
+    # Both service managers can return before a broken process exits.
+    sleep 2 || return 1
+    service_active
+}
+check_upgrade() {
+    # Manual, binary-only update. Never source the environment or read the token.
+    [ ! -L "$ETC" ] && [ ! -L "$INSTALL_DIR" ] || die "Refusing a symlinked directory"
+    safe_file "$SERVICE"
+    safe_file "$TARGET_BIN"
+    safe_file "$ETC/agent.env"
+    safe_file "$ETC/agent.token"
+    [ -f "$SERVICE" ] && [ -x "$TARGET_BIN" ] || die "Expected a packaged Agent"
+    [ -s "$ETC/agent.token" ] && [ -f "$ETC/agent.env" ] || die "Missing Agent configuration"
+    for path in "$ETC/agent.env" "$SERVICE"; do
+        mode=$(stat -c %a "$path") || die "Cannot check Agent configuration"
+        [ "$(stat -c %u "$path")" = 0 ] && [ "$((0$mode & 022))" -eq 0 ] ||
+            die "Expected root-owned Agent configuration without group or public write access"
+    done
+    uid=$(id -u "$ACCOUNT" 2>/dev/null) || die "Missing Agent account"
+    [ "$uid" -gt 0 ] || die "Service account must be unprivileged"
+    # A configured endpoint may differ from the web origin. Refuse implicit migration.
+    printf 'CULSE_HUB=%s\n' "$HUB_URL" > "$WORK/expected"
+    cmp -s "$WORK/expected" "$ETC/agent.env" || die "Different Hub or custom environment; upgrade manually"
+    # OpenRC status can execute the service script. Check ownership and mode first.
+    service_active || die "Expected an active packaged Agent"
+}
 WORK=$(mktemp -d /var/tmp/culse-install.XXXXXXXX)
 TTY_STATE='' TMP='' ACTIVATING=0 WAS_ACTIVE=0 WAS_ENABLED=0 REDEEMED=0
 # $WORK is private. Record only paths chosen here, never strings supplied by the user.
@@ -140,25 +178,29 @@ cleanup() {
         if [ "$ACTIVATING" = 1 ]; then
             if [ "$INIT_SYS" = systemd ]; then
                 systemctl stop "$BIN_NAME"
-                if [ "$WAS_ENABLED" = 0 ]; then systemctl disable "$BIN_NAME"; fi
+                if [ "$TOKEN_MODE" != --upgrade-agent ] && [ "$WAS_ENABLED" = 0 ]; then systemctl disable "$BIN_NAME"; fi
             else
                 rc-service "$BIN_NAME" stop
-                if [ "$WAS_ENABLED" = 0 ]; then rc-update del "$BIN_NAME" default; fi
+                if [ "$TOKEN_MODE" != --upgrade-agent ] && [ "$WAS_ENABLED" = 0 ]; then rc-update del "$BIN_NAME" default; fi
             fi
         fi
         restored=1
         while IFS=' ' read -r key dest; do
             if [ -f "$WORK/$key.old" ]; then
-                tmp=$(mktemp "$dest.rollback.XXXXXXXX") &&
-                    cp -p "$WORK/$key.old" "$tmp" && mv -f "$tmp" "$dest" || restored=0
+                if ! TMP=$(mktemp "$dest.rollback.XXXXXXXX") ||
+                   ! cp -p "$WORK/$key.old" "$TMP" || ! mv -f "$TMP" "$dest"; then
+                    if [ -n "$TMP" ]; then rm -f -- "$TMP"; fi
+                    restored=0
+                fi
             else
                 rm -f -- "$dest" || restored=0
             fi
         done < "$WORK/changes"
-        if [ "$INIT_SYS" = systemd ]; then systemctl daemon-reload; fi
-        if [ "$WAS_ACTIVE" = 1 ]; then
-            if [ "$INIT_SYS" = systemd ]; then systemctl restart "$BIN_NAME" || restored=0
-            else rc-service "$BIN_NAME" restart || restored=0; fi
+        if [ "$TOKEN_MODE" != --upgrade-agent ] && [ "$INIT_SYS" = systemd ]; then
+            systemctl daemon-reload || restored=0
+        fi
+        if [ "$WAS_ACTIVE" = 1 ] && [ "$restored" = 1 ]; then
+            restart_checked || restored=0
         fi
         if [ "$restored" != 1 ]; then echo "Check rollback files in $WORK" >&2; exit 1; fi
     fi
@@ -167,6 +209,14 @@ cleanup() {
 }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
+
+if [ "$TOKEN_MODE" = --upgrade-agent ]; then
+    check_upgrade
+    if printf '%s  %s\n' "$EXPECTED" "$TARGET_BIN" | sha256sum -c - >/dev/null 2>&1; then
+        echo "Agent already up to date."
+        exit 0
+    fi
+fi
 
 if [ "$TOKEN_MODE" = --enroll-stdin ]; then
     unset JOIN_CODE
@@ -238,9 +288,6 @@ if [ "$ROLE" = agent ] && [ "$TOKEN_MODE" != --enroll-stdin ] && [ "$TOKEN_MODE"
     printf 'CULSE_HUB=%s\n' "$HUB_URL" > "$WORK/env"
 fi
 
-safe_file() {
-    if [ -L "$1" ] || { [ -e "$1" ] && [ ! -f "$1" ]; }; then die "Unsafe destination $1"; fi
-}
 # Stage each replacement in the destination directory, on the same filesystem.
 publish() {
     key=$1 dest=$2 owner=$3 mode=$4
@@ -254,47 +301,29 @@ publish() {
     mv -f "$TMP" "$dest"
     TMP=''
 }
-safe_file "$SERVICE"
-safe_file "$TARGET_BIN"
-if [ "$INIT_SYS" = systemd ]; then
-    systemctl is-active --quiet "$BIN_NAME" && WAS_ACTIVE=1
-    systemctl is-enabled --quiet "$BIN_NAME" 2>/dev/null && WAS_ENABLED=1
-else
-    rc-service "$BIN_NAME" status >/dev/null 2>&1 && WAS_ACTIVE=1
-    [ ! -e "/etc/runlevels/default/$BIN_NAME" ] || WAS_ENABLED=1
-fi
-
-if [ "$TOKEN_MODE" = --enroll-stdin ] && [ "$WAS_ACTIVE" = 1 ]; then
-    die "An Agent is running. Stop it before reinstalling."
-fi
-if [ "$ROLE" = agent ]; then ACCOUNT=culse-agent; else ACCOUNT=culse; fi
-ETC=/etc/$ACCOUNT
-[ ! -L "$ETC" ] && [ ! -L "$INSTALL_DIR" ] || die "Refusing a symlinked directory"
 if [ "$TOKEN_MODE" = --upgrade-agent ]; then
-    # Manual, binary-only update. Never source the environment or read the token.
-    [ "$WAS_ACTIVE" = 1 ] && [ -f "$SERVICE" ] && [ -x "$TARGET_BIN" ] || die "Expected an active packaged Agent"
-    safe_file "$ETC/agent.env"
-    safe_file "$ETC/agent.token"
-    [ -s "$ETC/agent.token" ] && [ -f "$ETC/agent.env" ] || die "Missing Agent configuration"
-    [ "$(stat -c %u "$ETC/agent.env")" = 0 ] && [ "$(stat -c %u "$SERVICE")" = 0 ] ||
-        die "Expected root-owned Agent configuration"
-    [ "$(id -u "$ACCOUNT")" -gt 0 ] || die "Missing unprivileged Agent account"
-    # A configured endpoint may differ from the web origin. Refuse implicit migration.
-    printf 'CULSE_HUB=%s\n' "$HUB_URL" > "$WORK/expected"
-    cmp -s "$WORK/expected" "$ETC/agent.env" || die "Different Hub or custom environment; upgrade manually"
+    # Service state and files may have changed during the download.
+    check_upgrade
+    WAS_ACTIVE=1
     if cmp -s "$WORK/bin" "$TARGET_BIN"; then echo "Agent already up to date."; exit 0; fi
     publish bin "$TARGET_BIN" root:root 0755
     ACTIVATING=1
-    if [ "$INIT_SYS" = systemd ]; then
-        systemctl restart "$BIN_NAME"
-        systemctl is-active --quiet "$BIN_NAME"
-    else
-        rc-service "$BIN_NAME" restart
-        rc-service "$BIN_NAME" status
-    fi
+    restart_checked
     echo "Agent updated. Verify the next report in the Hub."
     exit 0
 fi
+safe_file "$SERVICE"
+safe_file "$TARGET_BIN"
+service_active && WAS_ACTIVE=1
+if [ "$INIT_SYS" = systemd ]; then
+    systemctl is-enabled --quiet "$BIN_NAME" 2>/dev/null && WAS_ENABLED=1
+else
+    [ ! -e "/etc/runlevels/default/$BIN_NAME" ] || WAS_ENABLED=1
+fi
+if [ "$TOKEN_MODE" = --enroll-stdin ] && [ "$WAS_ACTIVE" = 1 ]; then
+    die "An Agent is running. Stop it before reinstalling."
+fi
+[ ! -L "$ETC" ] && [ ! -L "$INSTALL_DIR" ] || die "Refusing a symlinked directory"
 if ! id "$ACCOUNT" >/dev/null 2>&1; then
     if command -v useradd >/dev/null 2>&1; then
         useradd --system --user-group --no-create-home --shell /sbin/nologin "$ACCOUNT"
@@ -550,15 +579,10 @@ ACTIVATING=1
 if [ "$INIT_SYS" = systemd ]; then
     systemctl daemon-reload
     systemctl enable "$BIN_NAME"
-    systemctl restart "$BIN_NAME"
-    sleep 2
-    systemctl is-active --quiet "$BIN_NAME"
 else
     rc-update add "$BIN_NAME" default
-    rc-service "$BIN_NAME" restart
-    sleep 2
-    rc-service "$BIN_NAME" status
 fi
+restart_checked
 echo "Installed and restarted $BIN_NAME via $INIT_SYS."
 if [ "$ROLE" = hub ]; then
     echo "The first sign-in password for admin appears once in the private service log. Change it after sign-in."

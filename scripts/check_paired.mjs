@@ -2,13 +2,16 @@
 import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
 import { once } from "node:events";
+import { get } from "node:http";
 import { createServer } from "node:net";
+import { buffer } from "node:stream/consumers";
 import { execFileSync, spawn } from "node:child_process";
 import { appendFile, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { resolve, join } from "node:path";
 import { tmpdir } from "node:os";
 import { setTimeout as delay } from "node:timers/promises";
-import { gzipSync } from "node:zlib";
+import { gunzipSync, gzipSync } from "node:zlib";
+import { bundleAgents } from "../web/scripts/agent-assets.mjs";
 
 const [binary, agents, native, manifest] = process.argv.slice(2);
 assert(binary && agents);
@@ -18,9 +21,13 @@ const definitions = await readFile(new URL("../include/culse/version.h", import.
 const version = definitions.match(/^#define CULSE_VERSION\s+"([^"]+)"/m)[1];
 const release = version + definitions.match(/^#define CULSE_AGENT_RELEASE\s+CULSE_VERSION\s+"([^"]+)"/mi)[1];
 const wire = Number(definitions.match(/^#define CULSE_WIRE_VERSION\s+(\d+)U/m)[1]);
+const elf = execFileSync("readelf", ["-lWd", resolve(binary)], {encoding:"utf8", timeout:5000});
+assert.doesNotMatch(elf, /^\s*INTERP\b|\(NEEDED\)/m, "expected a static Hub");
 const details = execFileSync(resolve(binary), ["--version"], {encoding:"utf8", timeout:5000});
 assert(details.startsWith(`culse-hub ${version} (wire=${wire},`));
-assert(/sqlite3=\d/.test(details) && /mbedtls=\d/.test(details));
+assert.match(details, /sqlite3=\d/);
+assert.match(details, /mbedtls=\d/);
+assert.match(details, /maxminddb=\d/);
 const commit = process.env.GITHUB_SHA || null;
 if (commit) assert.match(commit, /^[a-f\d]{40}$/);
 const host = "127.0.0.1", server = createServer().listen(0, host);
@@ -40,6 +47,53 @@ function submit(path, data, cookie = "") {
   return request(path, { method:"POST", headers:{Origin:origin, Cookie:cookie, "Content-Type":"application/json"},
     body:JSON.stringify(data) });
 }
+async function waitForHub(proc) {
+  await once(proc, "spawn");
+  const deadline = performance.now() + 10_000;
+  while (performance.now() < deadline) {
+    if (proc.exitCode != null || proc.signalCode != null) throw Error("Hub exited before becoming ready");
+    const res = await fetch(origin + "/api/state", {redirect:"error", signal:AbortSignal.timeout(1500)})
+      .catch(() => null);
+    if (res?.ok) {
+      const state = await res.json();
+      assert.equal(state.is_admin, false);
+      assert.equal(state.agent_release, undefined);
+      return;
+    }
+    await res?.body?.cancel();
+    await delay(50);
+  }
+  throw Error("Hub did not become ready within 10 seconds");
+}
+// Stream large, close-delimited downloads through node:http and compare
+// the same decompressed bytes the installer checks on disk.
+async function download(path) {
+  const res = await new Promise((resolve, reject) => {
+    get(origin + path, {headers:{"Accept-Encoding":"gzip"}, signal:AbortSignal.timeout(5000)}, resolve)
+      .on("error", reject);
+  });
+  const data = await buffer(res);
+  assert.equal(res.statusCode, 200, path);
+  return res.headers["content-encoding"] === "gzip" ? gunzipSync(data) : data;
+}
+async function verifyDownloads() {
+  const template = await readFile(new URL("../packaging/install.sh", import.meta.url), "utf8");
+  const bundle = bundleAgents(agents, template.replace(/\r\n/g, "\n"));
+  assert.equal(bundle.files.length, 2, "expected both native Agents");
+  const expected = Buffer.from(bundle.installer);
+  const installer = fingerprint(expected);
+  const actual = await download(`/assets/install-${installer.sha256}.txt`);
+  assert(actual.equals(expected), "embedded installer differs from the paired build");
+  const pair = {};
+  for (const {arch, fileName, source} of bundle.files) {
+    const digest = fingerprint(source);
+    assert(actual.includes(`BUNDLE_${arch.toUpperCase()}='${digest.sha256}'`), `wrong ${arch} installer digest`);
+    const bytes = await download("/" + fileName);
+    assert(bytes.equals(source), `embedded ${arch} Agent differs from its input`);
+    pair[arch] = digest;
+  }
+  return {installer, pair};
+}
 async function entrySize() {
   const page = await (await request("/")).text();
   assert.match(page, /<!doctype html/i);
@@ -47,7 +101,7 @@ async function entrySize() {
   assert(parts.some(m => m[1].endsWith(".js")) && parts.some(m => m[1].endsWith(".css")));
   const sizes = { html: gzipSync(page).length };
   for (const [,path] of parts) {
-    const bytes = Buffer.from(await (await request(path)).arrayBuffer());
+    const bytes = await download(path);
     const key = path.endsWith(".js") ? "js" : "css";
     sizes[key] = (sizes[key] || 0) + gzipSync(bytes).length;
   }
@@ -73,6 +127,8 @@ function sampleStream(delta) {
     ws.onmessage = ({data}) => {
       try {
         const msg = JSON.parse(data);
+        assert.notEqual(msg.is_admin, true, "administrator data on public stream");
+        assert.equal(msg.agent_release, undefined);
         if (!initialBytes || !delta) {
           assert.equal(msg.is_admin, false);
           assert.equal(msg.nodes?.length, 3);
@@ -93,31 +149,18 @@ try {
   const start = performance.now();
   proc = spawn(resolve(binary), ["-c",ini], {cwd:dir, stdio:"ignore",
     env:{CULSE_DISABLE_FX:"1", CULSE_ADMIN_USER:"admin", CULSE_ADMIN_PASSWORD:password}});
-  for (let i=0; i<150; ++i) {
-    if (proc.exitCode != null) throw Error("Hub exited");
-    if (await fetch(origin + "/api/state", {signal:AbortSignal.timeout(1500)}).then(async r => {
-      await r.arrayBuffer();
-      return r.ok;
-    }).catch(() => false)) break;
-    await delay(50);
-  }
-  assert.equal((await (await request("/api/state")).json()).is_admin, false);
+  await waitForHub(proc);
   const readyMs = Math.round(performance.now() - start);
   await (await request("/api/admin/security", {}, 401)).arrayBuffer();
   const entryGzipBytes = await entrySize();
-  const pair = {};
-  for (const arch of ["amd64","arm64"]) {
-    const name = "culse-agent-linux-" + arch, input = await readFile(join(agents,name));
-    const digest = fingerprint(input);
-    const res = await request(`/assets/${name}-${digest.sha256}.bin`);
-    const actual = Buffer.from(await res.arrayBuffer());
-    assert(actual.equals(input), "embedded bytes differ");
-    pair[arch] = digest;
-  }
+  const {installer, pair} = await verifyDownloads();
   const session = await submit("/api/login", {username:"admin", password});
   const cookie = session.headers.get("set-cookie")?.split(";")[0];
   assert(cookie);
   await session.arrayBuffer();
+  const admin = await (await request("/api/state", {headers:{Cookie:cookie}})).json();
+  assert.equal(admin.is_admin, true);
+  assert.equal(admin.agent_release, release);
   for (const id of ["one","two","three"])
     await (await submit("/api/admin/nodes", {id,name:id,create:true,enroll:true}, cookie)).arrayBuffer();
   const [full, delta] = await Promise.all([sampleStream(false),sampleStream(true)]);
@@ -131,7 +174,7 @@ try {
       throw err;
     })};
   if (manifest) await writeFile(manifest, JSON.stringify({
-    commit, wire, hub, expectedAgentRelease:release, agents:pair, addedBytesVsNative:diff, smoke
+    commit, wire, hub, expectedAgentRelease:release, agents:pair, installer, addedBytesVsNative:diff, smoke
   }, null, 2) + "\n", {flag:"wx"});
   const total = arr => arr.reduce((a,b) => a+b, 0);
   const summary = [
@@ -146,7 +189,8 @@ try {
   if (proc?.pid && proc.exitCode == null && proc.signalCode == null) {
     const done = once(proc,"exit");
     proc.kill("SIGTERM");
-    await done;
+    const force = setTimeout(() => proc.kill("SIGKILL"), 5000);
+    try { await done; } finally { clearTimeout(force); }
   }
   await rm(dir,{recursive:true,force:true});
 }

@@ -1,6 +1,7 @@
 import { Component, type ComponentChildren, type FunctionComponent, type InputHTMLAttributes, type RefObject } from "preact";
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { Icon, type IconName } from "./Icon";
+import { verificationCancelled } from "../api";
 import { lang, type Lang } from "../i18n";
 import { admin } from "../i18n/admin";
 import { common } from "../i18n/common";
@@ -423,7 +424,8 @@ export function useAction(): Action {
         }
         return true;
       } catch (e) {
-        if (mine === runId.current) commit({ phase: "failed", message: () => errText(e) });
+        if (mine === runId.current) commit(verificationCancelled(e)
+          ? { phase: "idle" } : { phase: "failed", message: () => errText(e) });
         return false;
       } finally {
         if (mine === runId.current) busy.current = false;
