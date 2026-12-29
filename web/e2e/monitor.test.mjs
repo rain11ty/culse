@@ -169,6 +169,68 @@ for (const lang of languages) describe(`node monitoring [${lang}]`, () => {
     assert.ok(await text(".scope-used"));
   });
 
+  test("today, price and expiry share a baseline even with partial traffic", async () => {
+    hub.reset();
+    hub.showOnly(["de-01","de-02"]);
+    const billing = {price:45,currency:"CAD",bill_cycle:"year",expires_at:"2027-06-15",
+      today_rx_bytes:36.3*1024**3,today_tx_bytes:1024**3};
+    hub.setNode("de-01",{...billing,today_incomplete:true});
+    hub.setNode("de-02",{...billing,today_incomplete:false});
+    await open("/",".nc-bill .f6-price",1248);
+    await expectCount(".f6-foot",2);
+    assert.equal(await text(".f6-price"),lang==="zh" ? "CA$45/年" : "CA$45/yr");
+    for (const width of [1440,1248,390,320]) {
+      await page.setViewport(width,910,1);
+      const rows = await page.eval(`
+        await document.fonts.ready;
+        return ["de-01","de-02"].map(id => {
+          const el = document.querySelector('a[href="/node/'+id+'"] .f6-foot');
+          el.scrollIntoView({block:"center"});
+          const today = el.querySelector(".f6-today");
+          const baseline = part => {
+            const mark = document.createElement("i");
+            mark.style.cssText="display:inline-block;height:0;width:0;vertical-align:baseline";
+            part.append(mark);
+            const y = mark.getBoundingClientRect().y - el.getBoundingClientRect().y;
+            mark.remove();
+            return y;
+          };
+          const price = el.querySelector(".f6-price"), expiry = el.querySelector(".f6-expiry");
+          const ys = [today.firstElementChild, today.querySelector("b"), price, expiry].map(baseline);
+          return {ys, tip:today.title, value:today.textContent, h:el.getBoundingClientRect().height,
+            fits:[el,today,price,expiry].every(n=>n.scrollWidth<=n.clientWidth+1),
+            separator:getComputedStyle(expiry,"::before").content};
+        });`);
+      for (const row of rows) {
+        assert.ok(row.fits,`footer overflow at ${width}`);
+        assert.notEqual(row.separator,"none");
+        assert.ok(Math.max(...row.ys)-Math.min(...row.ys)<0.5,`footer baselines ${row.ys} at ${width}`);
+        assert.match(row.value,/37\.3 GiB/);
+        assert.doesNotMatch(row.value,/\*/);
+      }
+      assert.equal(rows[0].h,rows[1].h);
+      assert.deepEqual(rows[0].ys,rows[1].ys);
+      assert.notEqual(rows[0].tip,rows[1].tip);
+      await checkWidth();
+    }
+    await expectCount(".f6-foot .today-partial",1);
+    await expectCount(".f6-foot sup, .today-row sup",0);
+  });
+
+  test("card billing separates price from expiry only when both are shown", async () => {
+    hub.reset();
+    hub.showOnly(["de-01","de-02","de-03"]);
+    hub.setNode("de-01",{price:45,currency:"CAD",bill_cycle:"once",expires_at:""});
+    hub.setNode("de-02",{price:0,expires_at:"2027-06-15"});
+    hub.setNode("de-03",{price:0,expires_at:""});
+    await open("/",".f6-price",320);
+    await expectCount(".f6-price",1);
+    await expectCount(".f6-expiry",1);
+    assert.equal(await text(".f6-price"),lang==="zh" ? "CA$45 一次性" : "CA$45 one-time");
+    assert.equal(await page.eval('return getComputedStyle(document.querySelector(".f6-expiry"),"::before").content'),"none");
+    await checkWidth();
+  });
+
   test("group, label, region, search and status share a cost scope, every card keeps three lanes", async () => {
     hub.reset();
     hub.setNode("de-01", {group:"Atlas",tags:["North"],public_labels:true,price:45,currency:"CAD",bill_cycle:"year"});
@@ -686,7 +748,7 @@ for (const lang of languages) describe(`node monitoring [${lang}]`, () => {
     await expectCount(".t10-loss-note",0);
   });
 
-  test("loss bands locate contiguous periods, handle midnight and filter by carrier", async () => {
+  test("loss bands are passive and inspectable by hovering or keyboard, including across midnight", async () => {
     hub.reset();
     const series = [
       { carrier: 1, points: [[0,2,2,40],[1,4,2,120],[2,2,2,60],[4,1,1,75]] },
@@ -694,7 +756,7 @@ for (const lang of languages) describe(`node monitoring [${lang}]`, () => {
       { carrier: 3, points: [[1,1,1,30],[2,3,3,50],[4,1,0,null]] }
     ];
     hub.setLatency({ start: Date.UTC(2026,11,21,15,40) / 1000, step:600, count:5, series });
-    await open("/node/de-01",".t10-jump",320);
+    await open("/node/de-01",".t10-miss",320);
     const height = () => page.eval("return document.querySelector('.net-pane').getBoundingClientRect().height");
     const baseline = await height();
     await click(".t10-sample-button");
@@ -705,34 +767,42 @@ for (const lang of languages) describe(`node monitoring [${lang}]`, () => {
     assert.equal(await page.eval("return document.documentElement.scrollWidth <= innerWidth"), true);
     await click(".t10-sample-button");
     await expectCount(".t10-miss",2);
-    await click(".t10-jump");
+    await expectCount(".t10-loss button,.t10-loss [role=button],.t10-loss a",0);
+    assert.match(await text(".t10-loss"),lang==="zh" ? /2 段丢包/ : /2 loss periods/);
+    const plot = await page.eval(`
+      const el=document.querySelector(".t10-plot");
+      el.scrollIntoView({block:"center"});
+      const r=el.getBoundingClientRect();
+      return {x:r.x,y:r.y+r.height/2,step:r.width/4};`);
+    const hover = i => page.mouseMove(plot.x + plot.step*i - 1,plot.y);
+    await hover(1);
     await find(".t10-miss.active");
-    assert.equal(await text(".t10-stamp"),"12/21 23:50–12/22 00:10");
-    assert.equal(await text(".t10-legend-key.lane0 .t10-ms"),"90.0 ms");
-    assert.match(await text(".t10-loss-note .lane0"),/33%/);
-    assert.match(await text(".t10-loss-note .lane1"),/50%/);
-    assert.equal(await text(".t10-loss-note .lane2"),"");
+    assert.equal(await text(".t10-stamp"),"12/21 23:50–12/22 00:00");
+    assert.equal(await text(".t10-legend-key.lane0 .t10-ms"),"120.0 ms");
+    assert.match(await text(".t10-loss-note .lane0"),/50%/);
+    assert.equal(await text(".t10-loss-note .lane1"),"");
     assert.equal(await height(),baseline);
-    await click(".t10-jump");
+    await hover(2);
+    assert.equal(await text(".t10-stamp"),"12/22 00:00–00:10");
+    assert.match(await text(".t10-loss-note .lane1"),/100%/);
+    await hover(4);
     assert.equal(await text(".t10-stamp"),"12/22 00:20–00:30");
     assert.match(await text(".t10-loss-note .lane2"),/100%/);
     assert.equal(await height(),baseline);
-    const key = key => page.eval(`document.activeElement.dispatchEvent(new KeyboardEvent("keydown",{key:${JSON.stringify(key)},bubbles:true}));`);
-    await key("ArrowLeft");
-    assert.match(await text(".t10-stamp"),/23:50/);
-    await key("Escape");
+    await page.mouseMove(1,1);
     await expectCount(".t10-stamp",0);
     await click(".t10-legend-key.lane1");
     await expectCount(".t10-miss",1);
-    await click(".t10-jump");
+    await expectCount(".t10-loss button",0);
+    await click(".t10-plot");
+    await find(".t10-stamp.loss");
     assert.equal(await text(".t10-stamp"),"12/22 00:00–00:10");
     assert.match(await text(".t10-loss-note"),/100%/);
     assert.equal(await height(),baseline);
-    await click(".t10-jump");
-    await expectCount(".t10-stamp",0);
-    await click(".t10-jump");
-    await find(".t10-stamp.loss");
-    await click(".t10-return");
+    const key = key => page.eval(`document.querySelector(".t10-plot").dispatchEvent(new KeyboardEvent("keydown",{key:${JSON.stringify(key)},bubbles:true}));`);
+    await key("ArrowLeft");
+    assert.match(await text(".t10-stamp"),/23:50/);
+    await key("Escape");
     await expectCount(".t10-stamp",0);
     await checkWidth();
   });
@@ -802,8 +872,8 @@ for (const lang of languages) describe(`node monitoring [${lang}]`, () => {
     const sampleWindow = (time, good) => ({ start:time, count:144, step:600,
       series: [{ carrier:1, points:[[0,10,good,120],[1,10,10,80]] }] });
     hub.setLatency(sampleWindow(start,5));
-    await open("/node/de-01",".t10-jump",390);
-    await click(".t10-jump");
+    await open("/node/de-01",".t10-miss",390);
+    await page.eval('const c=document.querySelector(".t10-plot"); c.focus(); c.dispatchEvent(new KeyboardEvent("keydown",{key:"Home",bubbles:true}))');
     await find(".t10-stamp.loss");
     const selected = await text(".t10-stamp");
     assert.match(await text(".t10-loss-note"),/50%/);
@@ -815,7 +885,7 @@ for (const lang of languages) describe(`node monitoring [${lang}]`, () => {
     assert.equal(await text(".t10-stamp"),selected);
     assert.match(await text(".t10-loss-note"),/50%/);
     await click(".t10-return");
-    await expectCount(".t10-jump",0);
+    await expectCount(".t10-miss",0);
     assert.match(await text(".t10-loss"),/0%/);
   });
 

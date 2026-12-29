@@ -99,11 +99,14 @@ export function fmtMoney(amount: number, currency: Currency = "USD"): string {
 }
 
 /** "€7.50 / mo", "¥1,200 one-time"; empty when the node has no price. */
-export function fmtPrice(price: number | undefined, currency: Currency | undefined, cycle: BillCycle): string {
+export function fmtPrice(price: number | undefined, currency: Currency | undefined, cycle: BillCycle,
+                         style: "full" | "compact" = "full"): string {
   if (!price) return "";
   const m = fmtMoney(price, currency);
   const f = common().fmt;
-  return cycle === "once" ? f.priceOnce(m) : f.pricePer(m, Object.hasOwn(f.cycle, cycle) ? f.cycle[cycle] : f.cycle.month);
+  if (cycle === "once") return f.priceOnce(m);
+  const unit = Object.hasOwn(f.cycle, cycle) ? f.cycle[cycle] : f.cycle.month;
+  return style === "compact" ? `${m}/${unit}` : f.pricePer(m, unit);
 }
 
 /** Price normalised to one month, or null for one-off purchases and monthly plans. */

@@ -201,9 +201,7 @@
 .p9-public .nc .strip-p i.p-m {background:color-mix(in srgb,var(--warn) 66%,var(--surface))}
 .p9-public .nc .strip-p i.p-g {background:color-mix(in srgb,var(--ok) 67%,var(--surface))}
 .p9-public .nc:has(.tone-off,.tone-idle,.tone-stale) .strip-p {opacity:.50}
-.p9-public .nc .f6-foot {line-height:17px}
 .p9-public .nc .f6-price {color:var(--ink-2)}
-.p9-public .nc .f6-today b {font-size:11.5px}
 .p9-public .f6-grid .nc {contain-intrinsic-block-size:auto 361px}
 .p9-public .pane h2 {font-weight:570;font-size:14px}
 .p9-public .g-v {letter-spacing:-.022em;line-height:1.05;font-weight:410}
@@ -355,7 +353,6 @@
   .p9-public .g-v {font-size:24px}
   .p9-public .nc .strip-p {height:9px}
   .p9-public .pings.wide .strip-p {height:10px}
-  .p9-public .nc .f6-today {font-size:12px}
   .p9-public .f6-grid .nc {contain-intrinsic-block-size:auto 358px}
 }
 @media(max-width:375px) {

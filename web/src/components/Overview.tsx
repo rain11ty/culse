@@ -44,28 +44,37 @@ export function StatusText({ node, detail }: { node: NodeState; detail?: boolean
   </span>;
 }
 
+function TodayLabel({ partial }: { partial: boolean }) {
+  const t = overview();
+  return <span class={partial ? "today-partial" : undefined}>
+    {t.today}{partial && <span class="sr"> · {t.partial}</span>}
+  </span>;
+}
+
 export function TodayLine({ nodes }: { nodes: NodeState[] }) {
   const { rx, tx, count, partial } = trafficPair(nodes, "today");
   const t = overview(), b = board();
   const tip = `${t.since} · ${count}/${nodes.length} ${t.unit}${partial ? " · " + t.partial : ""}`;
   return <div class="today-row" title={tip}>
-    <dt>{t.today}{partial && <sup>*</sup>}</dt>
+    <dt><TodayLabel partial={partial} /></dt>
     <dd class="io up" aria-label={t.today + " " + b.upload}><Icon name="up" size={11} />{count ? <Bytes bytes={tx} /> : "—"}</dd>
     <dd class="io dn" aria-label={t.today + " " + b.download}><Icon name="down" size={11} />{count ? <Bytes bytes={rx} /> : "—"}</dd>
   </div>;
 }
 
 export function CardFoot({ node, today }: { node: NodeState; today: number }) {
-  const bill = fmtPrice(node.price, node.currency, node.bill_cycle);
+  const bill = fmtPrice(node.price, node.currency, node.bill_cycle, "compact");
   const left = daysLeft(node.expires_at, today);
   const { total, partial } = trafficPair([node], "today");
   const t = overview();
   return <div class="nc-bill f6-foot">
-    <span class="f6-today" title={partial ? t.partial : t.todayTip}>
-      {t.today} <b>{total === null ? "—" : bytesParts(total).join(" ")}{partial && <sup>*</sup>}</b>
+    <span class="f6-today" title={partial ? t.todayTip + " · " + t.partial : t.todayTip}>
+      <TodayLabel partial={partial} /><b>{total === null ? "—" : bytesParts(total).join(" ")}</b>
     </span>
     {bill && <span class="f6-price" title={bill}>{bill}</span>}
-    {left !== null && <span class={left < 0 ? "err" : left <= EXPIRY_SOON_DAYS ? "warn" : ""}>{fmtDaysLeft(left)}</span>}
+    {left !== null && <span class={"f6-expiry" + (left < 0 ? " err" : left <= EXPIRY_SOON_DAYS ? " warn" : "")}>
+      {fmtDaysLeft(left)}
+    </span>}
   </div>;
 }
 
