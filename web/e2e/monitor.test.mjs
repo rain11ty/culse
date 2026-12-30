@@ -826,6 +826,67 @@ for (const lang of languages) describe(`node monitoring [${lang}]`, () => {
     await expectCount(".t10-loss-note",0);
   });
 
+  test("a sustained slowdown leaves both bands readable as the window rolls", async () => {
+    for (const slow of [36,37]) {
+      hub.reset();
+      const series = [1,2,3].map(carrier => ({
+        carrier, points: Array.from({length:60}, (_,i) => [i,2,2,
+          carrier === 1 ? (i >= 60-slow ? 610 : 160) : carrier === 2 ? 210 : 190])
+      }));
+      hub.setLatency({start:Date.UTC(2026,11,21,15)/1000 + slow*60,step:60,count:60,series});
+      await open("/node/de-01",".t10-upper.gap",390);
+      await expectCount(".t10-level",5);
+      const before = await text(".t10-legend");
+      await click(".t10-scale");
+      await expectCount(".t10-level",3);
+      assert.equal(await text(".t10-legend"),before);
+      await click(".t10-scale");
+      await expectCount(".t10-level",5);
+    }
+  });
+
+  test("isolated latency peaks retain their readings and can return to a linear scale without reflow", async () => {
+    hub.reset();
+    const series = [1,2,3].map(carrier => ({
+      carrier, points: Array.from({length:60}, (_,i) => {
+        if (carrier === 1 && i === 20) return [i,2,2,695];
+        if (carrier === 3 && i === 59) return [i,2,1,1231];
+        return [i,2,2,[152,210,200][carrier-1] + i%14];
+      })
+    }));
+    hub.setLatency({start: Date.UTC(2026,11,21,15) / 1000, step:60, count:60, series});
+    await open("/node/de-01",".t10-plot",1280);
+    await expectCount(".t10-level",4);
+    const layout = () => page.eval(`return [".net-pane",".t10-zone",".t10-plot",".t10-scale",".t10-time"].map(q=>{
+      const el=document.querySelector(q); return [el.offsetLeft, el.offsetHeight, el.offsetWidth];
+    })`);
+    for (const width of [1280,390,320]) {
+      await page.setViewport(width,820,1);
+      await checkWidth();
+      const baseline = await layout();
+      const average = await text(".t10-legend");
+      const overflow = await page.eval("const h=document.querySelector('.t10-head');return h.scrollWidth-h.clientWidth");
+      assert.ok(overflow <= 1, `${width}px header overflowed by ${overflow}px`);
+      await page.eval("const p=document.querySelector('.t10-plot');p.focus();p.dispatchEvent(new KeyboardEvent('keydown',{key:'End',bubbles:true}));");
+      await find(".t10-stamp");
+      assert.match(await text(".t10-legend-key.lane2 .t10-ms"),/1231/);
+      assert.match(await text(".t10-loss-note"),/50%/);
+      assert.deepEqual(await layout(),baseline);
+      await page.eval("document.querySelector('.t10-plot').dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));");
+      await click(".t10-scale");
+      await expectCount(".t10-level",3);
+      assert.equal(await text(".t10-legend"),average);
+      assert.deepEqual(await layout(),baseline);
+      await click(".t10-scale");
+      await expectCount(".t10-level",4);
+      assert.deepEqual(await layout(),baseline);
+    }
+    await click(".t10-legend-key.lane1");
+    await expectCount(".t10-stroke",1);
+    await expectCount(".t10-level",3);
+    await expectCount(".t10-scale",0);
+  });
+
   test("loss bands are passive and inspectable by hovering or keyboard, including across midnight", async () => {
     hub.reset();
     const series = [

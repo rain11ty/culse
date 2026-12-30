@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "preact/hooks";
 import { api } from "../api";
 import { fmtLoss } from "../format";
-import { latencyAxis, latencyPath, latencyRanges, latencySeries, loss, lossSpans, observed, spanReading, yAt, type LossSpan, type Reading } from "../history";
+import { latencyAxis, latencyPath, latencyRanges, latencySeries, loss, lossSpans, observed, spanReading, yAt, type LatencyAxis, type LossSpan, type Reading } from "../history";
 import { historyLabels } from "../i18n/history";
 import { overview } from "../i18n/overview";
 import { common } from "../i18n/common";
@@ -46,7 +46,7 @@ function Axes({ data, range }: { data: LatencyHistory; range: LatencyRange }) {
   </div>;
 }
 
-function Stroke({ row, axis, at }: { row: Line; axis: number[]; at: number }) {
+function Stroke({ row, axis, at }: { row: Line; axis: LatencyAxis; at: number }) {
   const { points } = row;
   const path = useMemo(() => latencyPath(points, axis), [points, axis]);
   const markers = useMemo(() => points.map(({ ms }, i) =>
@@ -135,6 +135,7 @@ export function LatencyPlot({ nodeId, nodes, clock, eventAt, initial }: PlotProp
   const names = comparison ? [nodeId, ...comparison.peers].map(id => nodes.find(n => n.id === id)?.name ?? "—") : carriers;
   const [range, setRange] = useState<LatencyRange>(() => initial ?? preferred(storageGet(RANGE_PREF), latencyRanges, "24h"));
   const [solo, setSolo] = useState(0);
+  const [linear, setLinear] = useState(false);
   const [report, setReport] = useState<{ key: string; data: LatencyHistory; span?: LossSpan }>();
   const key = JSON.stringify([nodeId, range, comparison]);
   const samples = report?.key === key ? report : undefined;
@@ -159,7 +160,15 @@ export function LatencyPlot({ nodeId, nodes, clock, eventAt, initial }: PlotProp
   const lines = useMemo(() => value ? latencySeries(value).slice(0,names.length) : [], [value, names.length]);
   const focus = lines.find(r => r.carrier === solo && r.total.sent);
   const visible = useMemo(() => focus ? [focus] : lines, [focus, lines]);
-  const axis = useMemo(() => latencyAxis(visible.flatMap(r => r.points)), [visible]);
+  const scales = useMemo(() => {
+    const points = visible.flatMap(r => r.points);
+    const auto = latencyAxis(points);
+    return { auto, full: auto.length > 3 ? latencyAxis(points, true) : auto };
+  }, [visible]);
+  const axis = linear ? scales.full : scales.auto;
+  const scaleLabel = linear ? t.linear : t.split;
+  const scaleHelp = linear ? t.toSplit : scales.auto.length === 5
+    ? t.gapToLinear(scales.auto[2], scales.auto[3]) : t.toLinear(scales.auto[2]);
   const spans = useMemo(() => lossSpans(visible), [visible]);
   const synced = useSharedTime(clock, "latency");
   const external = latencyAt(value, synced ?? eventAt);
@@ -193,6 +202,14 @@ export function LatencyPlot({ nodeId, nodes, clock, eventAt, initial }: PlotProp
         onClick={() => setReport(samples ? undefined : { key, data: value, span: selectedSlots })}>
         {samples ? t.backPlot : t.latency}<span aria-hidden="true">{samples ? "‹" : "ⓘ"}</span>
       </button> : t.latency}{!samples && <small><span>{at < 0 ? t.avg : t.selected}</span><span class="t10-unit">ms</span></small>}</h2>
+      {!samples && scales.auto.length > 3 && <button type="button" class="t10-scale"
+        title={scaleHelp} aria-label={scaleLabel + " · " + scaleHelp} onClick={() => setLinear(!linear)}>
+        <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true" fill="none"
+          stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+          <path d={linear ? "M4 2v12M4 2h7M4 8h5M4 14h7" : "M4 2h7M4 2v3M4 10v4h7M2 8l4-2M2 11l4-2"} />
+        </svg>
+        <span>{scaleLabel}</span>
+      </button>}
       <Period range={range} set={r => { setReport(undefined); setRange(r); storageSet(RANGE_PREF, r); }} />
     </div>
     {hasData && value ? <div class="t10-body">
@@ -216,6 +233,8 @@ export function LatencyPlot({ nodeId, nodes, clock, eventAt, initial }: PlotProp
       </div>
       <div class="t10-plot-shell">
         <div ref={control} class="t10-plot" {...props} aria-label={t.scrub} aria-valuetext={time + " " + text}>
+          {axis.length !== 3 && <i class={axis.length === 5 ? "t10-upper gap" : "t10-upper"} aria-hidden="true"
+            style={{ top: yAt(axis[3],axis) + "%", bottom: 100 - yAt(axis[2],axis) + "%" }} />}
           <LossBands spans={spans} count={value.count} active={active} />
           {axis.map(v => <div key={v} class="t10-level" style={{ top: yAt(v, axis) + "%" }}><span>{v}</span></div>)}
           {at >= 0 && <i class="t10-marker" style={{ left: x(at, value.count) }} />}

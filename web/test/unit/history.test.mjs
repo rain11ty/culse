@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
-  availability, bucketTone, latencyAxis, latencyPath, latencyRanges, latencySeries, loss, lossSpans, spanReading, percent
+  availability, bucketTone, latencyAxis, latencyPath, latencyRanges, latencySeries, loss, lossSpans, spanReading, percent, yAt
 } from "../../src/history.ts";
 import { beijingDay, nodeGroups, renewalWindow, summarizeCosts, trafficPair } from "../../src/overview.ts";
 
@@ -74,6 +74,73 @@ test("loss and missing measurements both break a polyline, zero RTT is a real sa
   assert.equal(path.replace(/[^ML]/g, ""), "MLMM");
   assert.doesNotMatch(path, /NaN|Infinity/);
   assert.equal(latencyPath([], latencyAxis([])), "");
+});
+
+const readings = values => values.map(ms => ({ ms, sent: 1, answered: ms === null ? 0 : 1 }));
+
+test("a few high latencies share a labelled upper scale without flattening the body", () => {
+  const points = readings([...Array.from({ length: 55 }, (_, i) => 152 + i % 17),
+    205, 228, 680, 1196, 1231, null]);
+  const saved = structuredClone(points);
+  const axis = latencyAxis(points);
+  assert.equal(axis.length, 4);
+  assert.ok(axis[0] <= 152 && axis[2] >= 228 && axis[2] < 680 && axis[3] >= 1231);
+  assert.ok(yAt(152, axis) - yAt(228, axis) > 40);
+  assert.ok(yAt(680, axis) > yAt(1196, axis) && yAt(1196, axis) > yAt(1231, axis));
+  assert.equal(yAt(axis[0], axis), 94);
+  assert.equal(yAt(axis[3], axis), 6);
+  const full = latencyAxis(points, true);
+  assert.equal(full.length, 3);
+  assert.ok(full[2] >= 1231);
+  assert.equal(yAt(full[1], full), 50);
+  assert.deepEqual(points, saved);
+});
+
+test("a sustained slow lane preserves both scales across the 36 to 37 minute boundary", () => {
+  for (const minutes of [35,36,37,45,60]) {
+    const points = readings(Array.from({length:180}, (_,i) =>
+      i < minutes ? 590 + i % 41 : i < 60 ? 160 : i < 120 ? 210 : 190));
+    const axis = latencyAxis(points);
+    assert.equal(axis.length, 5);
+    assert.ok(points.every(p => p.ms <= axis[2] || p.ms >= axis[3]));
+    const separation = yAt(190,axis) - yAt(210,axis);
+    assert.ok(separation > 9);
+    assert.ok(Math.abs(separation - (yAt(600,axis)-yAt(620,axis))) < 1e-6);
+    assert.equal(latencyAxis(points,true).length, 3);
+  }
+});
+
+test("ordinary, sparse and gradually increasing readings keep a linear scale", () => {
+  for (const readingsMs of [[], [null,null], [0,0,0], [4,4,4,4,700],
+    [150,160,170,180,190,200,210,220,230,240],
+    [150,170,201,270,315,450,510,640,720,780,800,805]]) {
+    const ps = readings(readingsMs);
+    const axis = latencyAxis(ps);
+    assert.equal(axis.length, 3);
+    for (const {ms} of ps) if (ms !== null) assert.ok(yAt(ms, axis) >= 6 && yAt(ms, axis) <= 94);
+  }
+  assert.equal(latencyAxis(readings([0,0,0,0,0,0,0,0,0,750])).length, 5);
+});
+
+test("the smooth path visits every reading without overshooting or crossing gaps", () => {
+  const points = readings([160,170,225,225,189,1231,160,160,null,180,190,null,205]);
+  const axis = latencyAxis(points);
+  const segments = latencyPath(points, axis).match(/[MLC][^MLC]+/g);
+  assert.equal(segments.map(s => s[0]).join(""), "MCCCCCCCMLM");
+  let lastY;
+  points.forEach(({ms}, i) => {
+    if (ms === null) { lastY = undefined; return; }
+    const part = segments.shift(), coords = part.slice(1).trim().split(/[ ,]+/).map(Number);
+    assert.equal(coords.at(-2), +(1000 * i / (points.length-1)).toFixed(2));
+    const y = +yAt(ms, axis).toFixed(2);
+    assert.equal(coords.at(-1), y);
+    if (part[0] === "C") {
+      const [,a,,b] = coords;
+      assert.ok(lastY <= y ? lastY <= a && a <= b && b <= y : lastY >= a && a >= b && b >= y);
+    }
+    lastY = y;
+  });
+  assert.equal(segments.length, 0);
 });
 
 test("the yearly window is bounded and bad or repeated bins cannot inflate averages", () => {

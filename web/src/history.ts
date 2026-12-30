@@ -90,26 +90,96 @@ export function latencySeries(h: LatencyHistory) {
   });
 }
 
-/** Keep isolated peaks in view without drawing negative milliseconds. */
-export function latencyAxis(points: Reading[]) {
-  const values = points.flatMap(v => v.ms === null ? [] : [v.ms]);
-  if (!values.length) return [0, 50, 100];
-  const lo = Math.min(...values), hi = Math.max(...values);
+/** Linear ticks, a compressed tail, or two equal-scale bands separated by an empty gap. */
+type Ticks = [number, number, number];
+export type LatencyAxis = Ticks | [...Ticks, number] | [...Ticks, number, number];
+
+function linearAxis(lo: number, hi: number, minStep = 5): Ticks {
   const mid = Math.round((hi + lo) / 10) * 5;
-  const needed = Math.max(hi - mid, mid - lo, (hi - lo) * 0.56);
+  const needed = Math.max(minStep, hi - mid, mid - lo, (hi - lo) * 0.56);
   const step = [5,10,15,20,25,30,40,50,60,80,100,150,200,250,500,750,1000]
     .find(n => n >= needed) ?? Math.ceil(needed / 100) * 100;
   const base = Math.max(0, mid - step);
   return [base, base + step, base + 2 * step];
 }
 
-export function latencyPath(points: Reading[], axis: number[]) {
-  let join = false;
-  return points.map(({ ms }, i) => {
-    if (ms === null) { join = false; return ""; }
-    const cmd = join ? "L" : "M";
-    join = true;
-    return cmd + (1000 * i / Math.max(1, points.length - 1)).toFixed(2) + "," + yAt(ms, axis).toFixed(2);
+/** Look for an unoccupied interval, independent of how many samples are
+ * above it. Leave room for two labels on top and three below the break. */
+function gapAxis(values: number[]): LatencyAxis | undefined {
+  const lo = values[0], hi = values[values.length - 1];
+  let split = 0, gap = 0;
+  for (let i = 1; i < values.length; i++) {
+    const width = values[i] - values[i-1];
+    if (width > gap) { gap = width; split = i; }
+  }
+  if (gap < Math.max(50, (hi - lo) * .52)) return;
+  const first = values[split], center = Math.round((first + hi) / 20) * 10;
+  const pad = Math.max(30, Math.ceil((Math.max(hi - center, center - first) + 6) / 10) * 10);
+  const body = linearAxis(lo, values[split-1], pad * .65);
+  const half = Math.max(pad, Math.ceil((body[2] - body[0]) / 8));
+  if (center - half - body[2] < 50) return;
+  return [...body, center - half, center + half];
+}
+
+export function latencyAxis(points: Reading[], linear = false): LatencyAxis {
+  const values = points.flatMap(v => v.ms === null ? [] : [v.ms]);
+  if (!values.length) return [0, 50, 100];
+  const lo = Math.min(...values), hi = Math.max(...values);
+  if (!linear && values.length >= 8) {
+    values.sort((a, b) => a - b);
+    const separated = gapAxis(values);
+    if (separated) return separated;
+    // Widely scattered spikes can lack a single dominant empty interval.
+    // Prefer the widest gap relative to the spread below it.
+    let cutoff = hi, best = 1;
+    for (let i = Math.ceil(values.length * .8); i < values.length; i++) {
+      const last = values[i-1];
+      const gap = (values[i] - last) / Math.max(30, last - lo);
+      if (gap > best) { best = gap; cutoff = last; }
+    }
+    const body = linearAxis(lo, cutoff);
+    if (hi - body[2] >= 1.5 * (body[2] - body[0])) {
+      const unit = 10 ** (Math.floor(Math.log10(hi)) - 1);
+      return [...body, Math.ceil(hi / unit) * unit];
+    }
+  }
+  return linearAxis(lo, hi);
+}
+
+export function yAt(ms: number, axis: LatencyAxis) {
+  if (axis.length === 5) {
+    const [lo, , lower, upper, top] = axis;
+    // Reserve 16% for the hatched break. Both occupied bands use the same slope.
+    const scale = 72 / (lower - lo + top - upper);
+    if (ms <= lower) return 94 - (ms - lo) * scale;
+    if (ms >= upper) return 6 + (top - ms) * scale;
+    return 94 - (lower - lo) * scale - (ms - lower) * 16 / (upper - lower);
+  }
+  const [lo, , knee, top] = axis;
+  if (top !== undefined && ms > knee) return 28 - (ms - knee) / (top - knee) * 22;
+  return 94 - (ms - lo) / (knee - lo) * (top === undefined ? 88 : 66);
+}
+
+/** Limit each tangent to the gentler neighbouring slope. A turning point has
+ * zero slope, so the curve passes through every sample without overshooting. */
+function tangent(prev: number | null, y: number, next: number | null) {
+  if (prev == null) return next == null ? 0 : next - y;
+  if (next == null) return y - prev;
+  const a = y - prev, b = next - y;
+  return a * b <= 0 ? 0 : Math.sign(a) * Math.min(Math.abs(a), Math.abs(b));
+}
+
+export function latencyPath(points: Reading[], axis: LatencyAxis) {
+  const ys = points.map(({ ms }) => ms === null ? null : yAt(ms, axis));
+  const dx = 1000 / Math.max(1, points.length - 1);
+  const point = (x: number, y: number) => x.toFixed(2) + "," + y.toFixed(2);
+  return ys.map((y, i) => {
+    if (y === null) return "";
+    const prev = ys[i-1], x = i * dx;
+    if (prev == null) return "M" + point(x, y);
+    if (ys[i-2] == null && ys[i+1] == null) return "L" + point(x, y);
+    const left = tangent(ys[i-2], prev, y), right = tangent(prev, y, ys[i+1]);
+    return "C" + point(x - 2*dx/3, prev + left/3) + " " +
+      point(x - dx/3, y - right/3) + " " + point(x, y);
   }).join("");
 }
-export const yAt = (ms: number, axis: number[]) => 94 - (ms - axis[0]) / (axis[2] - axis[0]) * 88;

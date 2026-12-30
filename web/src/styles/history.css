@@ -137,8 +137,16 @@
 .t10-zone {margin-top:17px;padding-top:14px;border-top:1px solid var(--line)}
 .t10-head {display:flex;align-items:center;gap:6px;justify-content:space-between;min-height:28px}
 .v10 .t10-head h2 {margin:0;white-space:nowrap;font-size:14px;letter-spacing:-.015em}
+.t10-scale {
+  margin-right:auto;display:inline-flex;align-items:center;justify-content:center;gap:3px;
+  min-width:24px;min-height:24px;padding:0 5px;border:none;border-radius:5px;cursor:pointer;
+  font-size:11px;white-space:nowrap;color:var(--ink-3);background:none
+}
+.t10-scale:lang(en) span {min-width:5.4em;text-align:left}
+.t10-scale:hover,.t10-scale:focus-visible {background:var(--surface-2);color:var(--ink)}
 .t10-time {display:flex;align-items:center;gap:0;border-radius:8px;background:var(--surface-2)}
-.t10-time .seg {height:28px;display:flex}
+/* Keep the animated thumb inside the selector when long labels collapse on resize. */
+.t10-time .seg {height:28px;display:flex;overflow:clip;overflow-clip-margin:3px}
 .t10-time .seg>button {height:24px;padding:0 10px;font-size:12px;letter-spacing:-.01em}
 .t10-choose,.t10-return,.t10-legend-key {
   display:inline-flex;justify-content:center;align-items:center;color:inherit;cursor:pointer;
@@ -168,6 +176,15 @@
 .t10-plot-shell {min-width:0;position:relative;margin-left:var(--pad);padding-bottom:24px}
 .t10-plot {outline-offset:4px;touch-action:pan-y;cursor:crosshair;user-select:none;-webkit-user-select:none}
 .t10-plot {height:var(--plot-h);position:relative;isolation:isolate}
+.t10-upper {position:absolute;inset-inline:0;background:color-mix(in srgb,var(--ink) 3%,transparent);pointer-events:none}
+.t10-upper.gap {
+  background:repeating-linear-gradient(-45deg,transparent 0 3px,color-mix(in srgb,var(--ink) 5%,transparent) 3px 4px)
+}
+.t10-upper.gap::before {height:3px}
+.t10-upper::before {
+  content:"";position:absolute;right:calc(100% + 12px);top:50%;width:9px;height:4px;
+  border-block:1px solid var(--ink-3);transform:translateY(-50%) rotate(-22deg)
+}
 .t10-level {position:absolute;inset-inline:0;border-top:1px dashed var(--line);pointer-events:none}
 .t10-level span {position:absolute;right:calc(100% + 10px);top:-.5px;transform:translateY(-50%);font-size:10.5px;color:var(--ink-3)}
 .t10-stroke,.t10-stroke svg {position:absolute;inset:0;width:100%;height:100%;pointer-events:none;color:var(--lane)}
@@ -203,6 +220,7 @@
 /* Match the loaded legend, plot, axis and status line during a refresh. */
 .t10-blank {height:calc(var(--plot-h) + var(--legend-h) + 67px);display:grid;place-items:center;color:var(--ink-3)}
 @container (max-width:500px){
+  .t10-scale span {display:none}
   .t10-head .seg>button {padding-inline:8px}
   .t10-legend {gap:3.2cqi}
   .t10-legend-key {gap:5px}
@@ -225,6 +243,7 @@
   .t10-name{gap:5px}
 }
 @container (max-width:329px){
+  .t10-head:has(.t10-scale) {gap:2px}
   .t10-time .seg>button {min-width:31px;padding-inline:5px}
   .t10-time .t10-choose {min-width:23px;padding:0 4px}
   .t10-legend-key {font-size:11.5px}
@@ -256,6 +275,7 @@
 
 .v10 .t10-head h2 small {font:11.5px/1.45 var(--sans);color:var(--ink-3);letter-spacing:0}
 .t10-head h2 small>span {margin-left:7px}
+.t10-head h2:lang(en) small>span:first-child {display:inline-block;min-width:2.2em}
 .v10 .t10-time .sel-m {scrollbar-width:thin}
 .t10-legend-key:focus-visible,.t10-plot:focus-visible {outline:2px solid var(--ink-3)}
 @container(max-width:426px){
