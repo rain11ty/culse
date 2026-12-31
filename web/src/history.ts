@@ -126,7 +126,7 @@ function tangent(prev: number | null, y: number, next: number | null) {
   return a * b <= 0 ? 0 : Math.sign(a) * Math.min(Math.abs(a), Math.abs(b));
 }
 
-export function latencyPath(points: Reading[], axis: LatencyAxis) {
+export function latencyPath(points: Pick<Reading, 'ms'>[], axis: LatencyAxis) {
   const ys = points.map(({ ms }) => ms === null ? null : yAt(ms, axis));
   const dx = 1000 / Math.max(1, points.length - 1);
   const point = (x: number, y: number) => x.toFixed(2) + "," + y.toFixed(2);

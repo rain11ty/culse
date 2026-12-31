@@ -15,6 +15,15 @@
 #define CULSE_METRICS_IO_V1  "io-v1"
 #define CULSE_STEAL_HEADER "X-Culse-CPU"
 #define CULSE_STEAL_V1 "steal-v1"
+#define CULSE_PERF_HEADER "X-Culse-Perf"
+#define CULSE_PERF_V1 "perf-v1"
+#define CULSE_PERF_LOAD 1U
+#define CULSE_PERF_IOPS 2U
+#define CULSE_PERF_TCP  4U
+#define CULSE_PERF_CPU  8U
+#define CULSE_PERF_MEM 16U
+#define CULSE_PERF_IO  32U
+#define CULSE_PERF_ALL 63U
 
 /* Optional upgrade request, confirmed by an extended read-only probe configuration. */
 #define CULSE_NET_HEADER "X-Culse-Network"
@@ -61,6 +70,9 @@ typedef struct {
     uint64_t ts_mono_ms;
     uint64_t uptime_sec;
     uint16_t cpu_permille;    /* 0..1000 (0.1% steps) */
+    /* Optional interval deltas. Missing counters are distinct from zero activity. */
+    uint16_t perf_mask;
+    uint32_t perf_ms, stalled_us[3], reads, writes, out_segs, retrans_segs;
     bool     has_steal;
     uint16_t steal_permille;  /* optional component of busy CPU, not extra usage */
     uint16_t load1_x100;

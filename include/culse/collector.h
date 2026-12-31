@@ -38,6 +38,10 @@ typedef struct {
     uint64_t              cached_disk_used;
     uint64_t              cached_disk_total;
 
+    bool                  perf_v1;
+    uint64_t              prev_reads, prev_writes, prev_perf_ms;
+    uint64_t              prev_stalled[3], prev_out, prev_retrans;
+    unsigned              prev_valid;
     bool                  legacy_metrics;
     uint64_t              prev_io_ms;
     uint64_t              prev_read_sectors;
@@ -53,6 +57,7 @@ typedef struct {
     uint32_t              nl_seq;
 } culse_collector_t;
 
+void culse_collect_perf_from(culse_collector_t *c, const char *proc, culse_msg_metrics_t *out);
 void culse_collector_init(culse_collector_t *c);
 void culse_collector_destroy(culse_collector_t *c);
 

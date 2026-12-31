@@ -617,7 +617,7 @@ for (const lang of languages) describe(`node monitoring [${lang}]`, () => {
     };
     await check("/",".nc",1440,[".strip-tr",".nc .m-t .v",".nc .tr",".nc .pings",".nc .f6-foot"]);
     for (const width of [900,320]) {
-      await check("/node/de-01",".chart-cv canvas",width,[
+      await check("/node/de-01",".pf-plot",width,[
         ".d-net .up",".d-net .dn",".d-tr",".net-pane",".connections",".connections.i3",
         ".net-pane .kv .io.up",".net-pane .kv .io.dn",".t10-zone",".charts"
       ]);
@@ -696,11 +696,19 @@ for (const lang of languages) describe(`node monitoring [${lang}]`, () => {
     }
   });
 
-  test("a window without connection counters falls back to throughput", async () => {
+  test("metric picker keeps the period, focus, gaps and zoom selection", async () => {
     hub.reset();
-    await open("/node/de-01",".chart-toggle");
-    await click(".chart-toggle");
-    await page.waitFor("document.querySelector('.chart:nth-child(3) .lg')?.textContent.includes('TCP')");
+    await open("/node/de-01",".pf-trigger");
+    const last=".pf-grid .pf-panel:last-child";
+    assert.match(await text(last+" .pf-trigger"),/PSI/);
+    await expectCount(".pf-grid .pf-line path",11);
+    await click(".pf-grid .pf-panel:first-child .pf-key button:last-child");
+    await expectCount(".pf-grid .pf-line path",9);
+    await click(".pf-grid .pf-panel:first-child .pf-key button:last-child");
+    await click(last+" .pf-zoom");
+    await select(".pf-dialog .pf-trigger",3);
+    assert.match(await text(".pf-dialog .pf-key"),/TCP.*UDP/);
+    await click(".pf-dialog .pf-zoom");
     await page.eval(`
       const realFetch = window.fetch.bind(window);
       window.fetch = async (url, init) => {
@@ -708,27 +716,22 @@ for (const lang of languages) describe(`node monitoring [${lang}]`, () => {
         if (!url.includes("range=m1y")) return res;
         const data = await res.json();
         for (const point of data.metrics) delete point.conns;
-        window.olderHistory = true;
         return Response.json(data);
       };
     `);
     await click(".charts-h .seg button:last-of-type");
-    await page.waitFor("window.olderHistory && !document.querySelector('.chart:nth-child(3) .lg')?.textContent.includes('TCP')");
-    assert.ok(await text(".chart:nth-child(3) .lg"));
-    assert.equal(await text(".chart-toggle"), undefined);
+    await find(last+" .pf-empty");
+    assert.equal(await text(last+" .pf-key b"),"—");
     await click(".charts-h .seg button:nth-of-type(2)");
-    await page.waitFor("document.querySelector('.chart:nth-child(3) .lg')?.textContent.includes('TCP')");
+    await page.waitFor("!document.querySelector('.pf-empty')");
+    assert.match(await text(last+" .pf-key"),/TCP.*UDP/);
   });
 
-  test("connections share the network chart, UTC cursor and fixed panel height", async () => {
+  test("four charts share a UTC cursor and fixed height through metric changes", async () => {
     hub.reset();
-    await open("/node/de-01",".chart-toggle");
+    await open("/node/de-01",".pf-trigger");
     await find(".t10-plot");
-    const layout = () => page.eval("return [...document.querySelectorAll('.chart')].map(el => el.offsetHeight)");
-    const initial = await layout();
-    await click(".chart-toggle");
-    await page.waitFor("document.querySelector('.chart:nth-child(3) .lg')?.textContent.includes('TCP')");
-    assert.deepEqual(await layout(),initial);
+    const layout = () => page.eval("return [...document.querySelectorAll('.pf-grid .pf-panel')].map(el => el.offsetHeight)");
     for (const width of [1440,390,320]) {
       await page.setViewport(width,900,1);
       const pointer = async (s,ratio) => {
@@ -737,46 +740,47 @@ for (const lang of languages) describe(`node monitoring [${lang}]`, () => {
         await page.mouseMove(...pt);
       };
       const before = await layout();
-      await pointer(".chart:nth-child(3) canvas",.54);
+      for(const id of [1,2,4,5,6,3]){
+        await select(".pf-trigger",id);
+        assert.deepEqual(await layout(),before);
+        await checkWidth();
+      }
+      await pointer(".pf-panel:nth-child(4) .pf-plot",.54);
       await find(".t10-marker");
-      await expectCount(".chart-ro",3);
-      assert.match(await text(".chart:nth-child(3) .chart-ro"),/TCP.*UDP/);
+      await expectCount(".pf-stamp",4);
+      assert.match(await text(".pf-panel:nth-child(4) .pf-key"),/TCP.*UDP/);
       assert.deepEqual(await layout(),before);
       await page.mouseMove(1,1);
       await pointer(".t10-plot",.52);
-      await expectCount(".chart-ro",3);
-      assert.match(await text(".chart:nth-child(3) .chart-ro"),/TCP.*UDP/);
+      await expectCount(".pf-stamp",4);
       assert.deepEqual(await layout(),before);
-      await checkWidth();
       await page.mouseMove(1,1);
     }
-    await click(".chart-toggle");
-    await page.waitFor("document.querySelector('.chart-toggle').textContent.includes('/s')");
   });
 
   test("hovered chart readouts fit and leave each plot in place", async () => {
     hub.reset();
-    await open("/node/de-01",".chart-cv canvas");
+    await open("/node/de-01",".pf-plot");
     for (const width of [1440,390,320]) {
       await page.setViewport(width,900,1);
-      const layout = () => page.eval(`return Array.from(document.querySelectorAll(".chart-cv canvas"),el=>{
+      const layout = () => page.eval(`return Array.from(document.querySelectorAll(".pf-plot"),el=>{
         const r=el.getBoundingClientRect();
         return [r.left,r.top+scrollY,r.width,r.height];
       })`);
-      for (let i = 1; i <= 3; i++) {
-        const selector = `.chart:nth-child(${i}) .chart-cv canvas`;
+      for (let i = 1; i <= 4; i++) {
+        const selector = `.pf-panel:nth-child(${i}) .pf-plot`;
         await page.mouseMove(1,1);
         const point = await page.eval(`const el=${el(selector)};el.scrollIntoView({block:"center"});
           const b=el.getBoundingClientRect();return [b.x+b.width*.55,b.y+b.height/2]`);
         const initial = await layout();
         await page.mouseMove(...point);
-        await expectCount(".chart-ro",3);
+        await expectCount(".pf-stamp",4);
         assert.deepEqual(await layout(),initial);
-        const clipped = await page.eval(`return [...document.querySelectorAll(".chart-ro, .chart-values")].some(
+        const clipped = await page.eval(`return [...document.querySelectorAll(".pf-row, .pf-key, .pf-stamp")].some(
           el => el.clientWidth > 0 && el.scrollWidth > el.clientWidth + 1)`);
         assert.equal(clipped,false,`readouts truncated at ${width}px`);
         await page.mouseMove(1,1);
-        await expectCount(".chart-ro",0);
+        await expectCount(".pf-stamp",0);
         assert.deepEqual(await layout(),initial);
       }
     }

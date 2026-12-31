@@ -1002,6 +1002,33 @@ static bool retain_hourly(culse_hub_t *hub, const char *node_id, int64_t ts, uin
     return true;
 }
 
+static void accumulate_perf(culse_perf_t *p, const culse_msg_metrics_t *m) {
+    if (m->has_steal) {
+        p->steal_sum += m->steal_permille;
+        p->steal_n++;
+    }
+    if (m->has_disk_io) {
+        p->read_sum = sat_add_u64(p->read_sum, culse_limit_rate(m->disk_read_bps));
+        p->write_sum = sat_add_u64(p->write_sum, culse_limit_rate(m->disk_write_bps));
+        p->disk_n++;
+    }
+    if (m->perf_mask & CULSE_PERF_LOAD) {
+        p->load_one += m->load1_x100;
+        p->load_five += m->load5_x100;
+        p->load_fifteen += m->load15_x100;
+        p->load_n++;
+    }
+    if (m->perf_mask & CULSE_PERF_IOPS) {
+        p->read_ops += m->reads;
+        p->write_ops += m->writes;
+        p->ops_ms += m->perf_ms;
+    }
+    if (m->perf_mask & CULSE_PERF_CPU) { p->cpu_us += m->stalled_us[0]; p->cpu_ms += m->perf_ms; }
+    if (m->perf_mask & CULSE_PERF_MEM) { p->mem_us += m->stalled_us[1]; p->mem_ms += m->perf_ms; }
+    if (m->perf_mask & CULSE_PERF_IO)  { p->io_us  += m->stalled_us[2]; p->io_ms  += m->perf_ms; }
+    if (m->perf_mask & CULSE_PERF_TCP) { p->sent += m->out_segs; p->resent += m->retrans_segs; }
+}
+
 bool hub_coalesce_metric_sample(culse_hub_t *hub, const char *node_id, int64_t now_utc,
                                    const culse_msg_metrics_t *m, uint64_t rx_delta, uint64_t tx_delta) {
     int64_t ts_min = (now_utc / 60LL) * 60LL;
@@ -1019,6 +1046,7 @@ bool hub_coalesce_metric_sample(culse_hub_t *hub, const char *node_id, int64_t n
             a->zram_sum  += zram_pct;
             a->swap_sum  += swap_pct;
             a->load1_sum += m->load1_x100;
+            accumulate_perf(&a->perf, m);
             /* Rates are raw 64-bit values from the agent: a sum must not wrap into a small mean */
             if (m->net_invalid) ++a->net_missing;
             else {
@@ -1047,6 +1075,7 @@ bool hub_coalesce_metric_sample(culse_hub_t *hub, const char *node_id, int64_t n
     a->zram_sum  = zram_pct;
     a->swap_sum  = swap_pct;
     a->load1_sum = m->load1_x100;
+    accumulate_perf(&a->perf, m);
     if (m->net_invalid) a->net_missing = 1;
     else {
         a->rx_sum    = m->net_rx_bps;
@@ -1085,6 +1114,7 @@ culse_err_t culse_hub_flush_now(culse_hub_t *hub) {
         r->zram_pct     = (uint8_t)(a->zram_sum / n);
         r->swap_pct     = (uint8_t)(a->swap_sum / n);
         r->load1_x100   = (uint16_t)(a->load1_sum / n);
+        r->perf = a->perf;
         uint32_t valid = a->samples - a->net_missing;
         r->net_missing  = a->net_missing;
         r->rx_bps       = valid ? a->rx_sum / valid : 0;
@@ -1514,6 +1544,7 @@ void hub_ws_upgrade_agent(culse_hub_t *hub, hub_conn_t *c, const culse_http_req_
                      "Connection: Upgrade\r\n"
                      CULSE_METRICS_HEADER ": " CULSE_METRICS_IO_V1 "\r\n"
                      CULSE_STEAL_HEADER ": " CULSE_STEAL_V1 "\r\n"
+                     CULSE_PERF_HEADER ": " CULSE_PERF_V1 "\r\n"
                      "Sec-WebSocket-Accept: %s\r\n\r\n",
                      accept_key);
     culse_strlcpy(c->node_id, sizeof(c->node_id), node_id);

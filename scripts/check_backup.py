@@ -1,4 +1,4 @@
-"""Verify a detached Culse 9/10/11 database without modifying it or printing private fields."""
+"""Verify a detached Culse 9/10/11/12 database without modifying it or printing private fields."""
 import hashlib
 import json
 import os
@@ -55,7 +55,7 @@ def inspect(path):
         db.execute("PRAGMA trusted_schema=OFF")
         db.execute("PRAGMA query_only=ON")
         version = db.execute("PRAGMA user_version").fetchone()[0]
-        if version not in (9, 10, 11):
+        if version not in (9, 10, 11, 12):
             raise InvalidCopy("unsupported Culse schema; no migration was attempted")
         if db.execute("PRAGMA integrity_check(1)").fetchone() != ("ok",):
             raise InvalidCopy("integrity check failed")
@@ -73,8 +73,14 @@ def inspect(path):
         columns = {col[1].lower() for col in db.execute("PRAGMA table_xinfo(nodes)")}
         if version < 11 and columns & streak:
             raise InvalidCopy("schema conflicts with version 11 migration")
-        if version == 11 and not streak <= columns:
+        if version >= 11 and not streak <= columns:
             raise InvalidCopy("incomplete schema for version 11")
+        perf = set(("steal_sum steal_n load_one load_five load_fifteen load_n read_sum write_sum disk_n "
+                    "read_ops write_ops ops_ms cpu_us cpu_ms mem_us mem_ms io_us io_ms sent resent").split())
+        for table in ("metrics_1m", "metrics_10m", "metrics_1h"):
+            present = {r[1].lower() for r in db.execute(f"PRAGMA table_xinfo({table})")} & perf
+            if present != (perf if version >= 12 else set()):
+                raise InvalidCopy("performance columns conflict with schema")
         if version == 9:
             check_v9(db)
         else:

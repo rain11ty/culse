@@ -124,6 +124,7 @@ typedef struct {
     uint64_t rx_delta, tx_delta;
     uint64_t tcp_sum;
     uint64_t udp_sum;
+    culse_perf_t perf;
 } metric_acc_t;
 
 /*

@@ -50,7 +50,7 @@ const Back = () => {
 };
 
 /** The performance panels, named here so their boxes hold their place while the chart chunk loads. */
-const CHART_KEYS = ["cpu", "mem", "net"] as const;
+const CHART_KEYS = ["cpu", "mem", "disk", "psi"] as const;
 
 const RANGE_PREF = "culse.resources.range";
 /** A range gains a point as often as the tier behind it is written: every minute, ten minutes or hour. */
@@ -76,7 +76,7 @@ function Gauge({ k, note, hint, v, pct, warnAt, errAt, marker, children }: {
   );
 }
 
-export function DetailView({ hub, theme, trail, nodeId }: DetailViewProps) {
+export function DetailView({ hub, trail, nodeId }: DetailViewProps) {
   const node = hub.nodes.find((n) => n.id === nodeId);
   const clock = useMemo(createCursor, [nodeId]);
   const [eventAt, setEventAt] = useState(() => eventTime(location.search, hub.server_ts));
@@ -327,11 +327,12 @@ export function DetailView({ hub, theme, trail, nodeId }: DetailViewProps) {
 
       <section class="pane">
         <div class="charts-h">
-          <h2>{t.history}</h2>
+          <h2>{t.history}</h2><span class="pf-caption">{t.perf.clock}</span>
           <Seg label={t.rangeLabel} value={range} onChange={r => { setRange(r); storageSet(RANGE_PREF, r); }} options={RANGES.map((r) => ({ value: r, label: t.range[r] }))} />
         </div>
         {chunk.kind === "ready" ? (
-          <chunk.mod.ScopeCharts cursor={clock} eventAt={eventAt} state={chartView} theme={theme} onRetry={retryHistory} />
+          <chunk.mod.ScopeCharts cursor={clock} eventAt={eventAt} state={chartView} key={node.id}
+            node={node.name} range={range} onChange={r => { setRange(r); storageSet(RANGE_PREF, r); }} onRetry={retryHistory} />
         ) : (
           <div class="charts">
             {CHART_KEYS.map((k) => (

@@ -4,7 +4,7 @@ import { defineMessages } from "./index";
 /** A node's detail page and its history charts. */
 export const detail = defineMessages({
   allNodes: "全部节点",
-  charts: { cpu: "CPU · %", mem: "内存 · %", net: "网络", ping: "TCPing · ms" },
+  charts: { cpu: "CPU · %", mem: "内存 · %", disk: "硬盘 IO", psi: "资源压力 PSI", net: "网络", ping: "TCPing · ms" },
   /** the network chart's title with the unit of its scale */
   netIn: (unit: string) => `网络 · ${unit}`,
   range: { "1h": "1 小时", "24h": "24 小时", "7d": "7 天", "30d": "30 天", "1y": "1 年" } as Record<HistoryRange, string>,
@@ -34,6 +34,16 @@ export const detail = defineMessages({
   privateNote: "私有备注",
   network: "网络",
   conns: "连接数",
+  perf: {
+    load:"系统负载", iops:"磁盘 IOPS", net:"网络速率", retrans:"TCP 重传率", read:"读取", write:"写入",
+    retry:"重传", pick:"切换指标", show:"显示全部", only:"单看", enlarge:"放大", close:"收起",
+    clock:"北京时间", interval:"区间统计", empty:"暂无有效样本",
+    psiNote:"每个时间段内，至少一个任务因等待对应资源而停顿的时间占比（some）。三项可重叠。",
+    cpuNote:"Steal 表示虚拟 CPU 等待宿主机调度的时间占比，已计入 CPU 使用率。峰值为区间内最高分钟均值。",
+    loadNote:"1、5、15 分钟的系统平均负载，包括可运行和不可中断等待的任务。",
+    retransNote:"TCP 重传段数与发出段数之比，按主机协议栈统计。没有发出段的时段留空。",
+    iopsNote:"每秒完成的读写操作次数。"
+  },
   showConnections: "查看 TCP / UDP 平均连接数", showThroughput: "查看网络吞吐量",
   cycle: "流量周期",
   totalTraffic: "累计流量",
@@ -54,7 +64,7 @@ export const detail = defineMessages({
   targetLow: (name: string) => `${name} 谷值`
 }, {
   allNodes: "All nodes",
-  charts: { cpu: "CPU · %", mem: "Memory · %", net: "Network", ping: "TCPing · ms" },
+  charts: { cpu: "CPU · %", mem: "Memory · %", disk: "Disk IO", psi: "Pressure PSI", net: "Network", ping: "TCPing · ms" },
   netIn: (unit) => `Network · ${unit}`,
   range: { "1h": "1 hour", "24h": "24 hours", "7d": "7 days", "30d": "30 days", "1y": "1 year" },
   cycleTraffic: "Traffic",
@@ -83,6 +93,16 @@ export const detail = defineMessages({
   privateNote: "Private note",
   network: "Network",
   conns: "Connections",
+  perf: {
+    load:"Load average", iops:"Disk IOPS", net:"Network rate", retrans:"TCP retries", read:"Read", write:"Write",
+    retry:"Retrans.", pick:"Switch metric", show:"Show all", only:"Isolate", enlarge:"Expand", close:"Collapse",
+    clock:"UTC+8", interval:"Period", empty:"No samples",
+    psiNote:"Share of each interval with at least one stalled task (some). Resources can overlap.",
+    cpuNote:"Steal is the share of time waiting for the host to schedule vCPUs. CPU usage includes it. Peak is the highest minute average.",
+    loadNote:"Runnable and uninterruptible tasks averaged over 1, 5 and 15 minutes.",
+    retransNote:"Host TCP retransmissions divided by outgoing segments. Intervals without outgoing segments are blank.",
+    iopsNote:"Read and write operations completed per second."
+  },
   showConnections: "Show average TCP / UDP counts", showThroughput: "Show network throughput",
   cycle: "Traffic cycle",
   totalTraffic: "Total traffic",

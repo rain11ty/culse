@@ -302,6 +302,12 @@ export interface HubState {
 export interface HistoryMetricPoint {
   ts: number;
   conns?: [tcp: number, udp: number];
+  disk?: [readBps: number, writeBps: number];
+  iops?: [reads: number, writes: number];
+  steal?: number;
+  load?: [number, number, number];
+  psi?: [number | null, number | null, number | null];
+  retrans?: number;
   cpu: number;
   mem: number;
   zram: number;

@@ -644,10 +644,23 @@ static void series(culse_hub_t *h) {
     assert(!hub_hist_cache_get(h, "node", "p1y", false, 1234+1800000));
     hub_forget_unknown_ping_samples(h); /* drop the test entries */
     culse_err_t result;
+    /* Real-time projection fixtures must not leak into the fixed-date annual rollup. */
+    culse_storage_t *saved_storage = h->storage;
+    h->storage = NULL;
+    assert(culse_storage_open(":memory:", &h->storage) == CULSE_OK);
+    culse_metric_row_t extra = {.node_id="node", .ts=culse_now_utc_sec()-120,
+        .perf={.cpu_us=125000,.cpu_ms=2000,.io_ms=2000,.ops_ms=2000,.read_ops=7,
+               .steal_sum=25,.steal_n=2,.disk_n=1,.read_sum=1536,.sent=1000,.resent=3}};
+    assert(culse_storage_flush_batch(h->storage,&extra,1,NULL,0,NULL,0) == CULSE_OK);
     char *metrics = culse_proj_history_json(h, "node", "m24h", false, &result);
     assert(metrics && result == CULSE_OK && strstr(metrics, "\"range\":\"24h\"") &&
            strstr(metrics, "\"pings\":[]") && strstr(metrics, "\"metrics\":"));
+    assert(strstr(metrics,"\"psi\":[6.25,null,0.0]") && strstr(metrics,"\"iops\":[3.5,0.0]"));
+    assert(strstr(metrics,"\"steal\":1.25") && strstr(metrics,"\"retrans\":0.3") && strstr(metrics,"\"disk\":[1536,0]"));
+    assert(!strstr(metrics,"steal_permille") && !strstr(metrics,"out_segs"));
     free(metrics);
+    culse_storage_close(h->storage);
+    h->storage = saved_storage;
     assert(culse_proj_history_check(h, "node", "mup7d", false) == CULSE_ERR_INVAL);
     assert(culse_proj_history_check(h, "node", "mp1y", false) == CULSE_ERR_INVAL);
     const char *ranges[] = {"p10m","p30m","p1h","p6h","p12h","p24h","p2d","p4d","p7d","p30d","p1y",
@@ -696,7 +709,20 @@ static void missing_network(culse_hub_t *h, const char *file) {
      * and do not mark an hour with just missing samples as traffic coverage. */
     int64_t t = 1800000000;
     culse_msg_metrics_t m = {.cpu_permille=400, .net_rx_bps=120, .net_tx_bps=30, .tcp_conns=18};
+    m.perf_mask = CULSE_PERF_CPU | CULSE_PERF_IOPS | CULSE_PERF_TCP | CULSE_PERF_LOAD;
+    m.perf_ms = 2000;
+    m.stalled_us[0] = 400000;
+    m.reads = 30;
+    m.writes = 5;
+    m.out_segs = 400;
+    m.retrans_segs = 12;
+    m.load5_x100 = 125;
+    m.has_steal = m.has_disk_io = true;
+    m.steal_permille = 15;
+    m.disk_read_bps = 65536;
     assert(hub_coalesce_metric_sample(h, "node", t, &m, 300, 100));
+    m.perf_mask = 0;
+    m.has_steal = m.has_disk_io = false;
     m.cpu_permille = 600;
     m.net_invalid = true;
     m.tcp_conns = 30;
@@ -727,6 +753,11 @@ static void missing_network(culse_hub_t *h, const char *file) {
         assert(culse_storage_query_metrics(h->storage, "node", ranges[i], t+7200, pts, 360, &count) == CULSE_OK);
         assert(count && !pts[0].net_missing && pts[0].rx_avg == 120 && pts[0].tx_avg == 30);
         assert(pts[0].has_connections && pts[0].udp_avg == 0);
+        const culse_perf_t *perf = &pts[0].perf;
+        assert(perf->cpu_us == 400000 && perf->cpu_ms == 2000 && !perf->mem_ms);
+        assert(perf->disk_n == 1 && perf->read_sum == 65536 && perf->load_five == 125);
+        assert(perf->steal_n == 1 && perf->steal_sum == 15 && perf->read_ops == 30 && perf->ops_ms == 2000);
+        assert(perf->sent == 400 && perf->resent == 12);
         assert(pts[0].tcp_avg == (i == 2 ? 27U : 26U));
         if (i != 2) {
             assert(count == 2 && pts[1].net_missing && pts[1].cpu_avg == 600);

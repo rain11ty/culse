@@ -65,6 +65,19 @@ bool culse_storage_renewal(culse_storage_t *db, const char *node, const char *ex
                            int channel, int *status, bool write);
 bool culse_storage_fx(culse_storage_t *db, culse_fx_t *fx, bool write);
 
+/* Additive statistics survive repeated minute flushes and coarser rollups.
+ * Keep this v12 field list immutable: it also defines the migration. */
+#define CULSE_PERF_FIELDS(X) \
+    X(steal_sum) X(steal_n) X(load_one) X(load_five) X(load_fifteen) X(load_n) \
+    X(read_sum) X(write_sum) X(disk_n) X(read_ops) X(write_ops) X(ops_ms) \
+    X(cpu_us) X(cpu_ms) X(mem_us) X(mem_ms) X(io_us) X(io_ms) X(sent) X(resent)
+
+typedef struct {
+#define PERF_FIELD(field) uint64_t field;
+    CULSE_PERF_FIELDS(PERF_FIELD)
+#undef PERF_FIELD
+} culse_perf_t;
+
 typedef struct {
     char     node_id[32];
     int64_t  ts;
@@ -80,6 +93,7 @@ typedef struct {
     uint32_t samples;    /* agent samples the means above cover; 0 counts as 1 */
     uint32_t net_missing; /* exclude unavailable interfaces from rates and hourly coverage */
     uint64_t rx_delta, tx_delta; /* actual interface increments, not averaged rates */
+    culse_perf_t perf;
     bool     traffic_only; /* reserve row when minute history is full */
 } culse_metric_row_t;
 
@@ -113,6 +127,7 @@ typedef struct {
     bool net_missing;
     bool has_connections;
     uint32_t tcp_avg, udp_avg;
+    culse_perf_t perf;
 } culse_hist_point_t;
 
 typedef struct {
@@ -147,7 +162,7 @@ typedef struct {
 } culse_traffic_ledger_t;
 
 /* The schema this build writes, kept in the file as PRAGMA user_version */
-#define CULSE_STORAGE_SCHEMA_VERSION 11
+#define CULSE_STORAGE_SCHEMA_VERSION 12
 
 /* Notification history holds only structured, non-secret metadata. */
 #define CULSE_EVENT_LIMIT 500U

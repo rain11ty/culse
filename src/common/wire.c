@@ -6,6 +6,7 @@
 #define METRICS_DISK_IO   0x0002U /* two extra big-endian u64 byte rates */
 
 #define METRICS_STEAL     0x0004U /* optional big-endian u16 after all other extensions */
+#define METRICS_PERF 0x0020U
 #define NETWORK_V1 0x0010U
 
 bool culse_iface_valid(const char *name) {
@@ -197,7 +198,7 @@ culse_err_t culse_wire_peek_header(const uint8_t *buf, size_t len, culse_wire_hd
         r_u32(&r, &out_hdr->seq) != CULSE_OK) {
         return CULSE_ERR_PROTO;
     }
-    unsigned allowed = out_hdr->type == CULSE_MSG_METRICS ? METRICS_PID_COUNT | METRICS_DISK_IO | METRICS_STEAL | NETWORK_V1 :
+    unsigned allowed = out_hdr->type == CULSE_MSG_METRICS ? METRICS_PID_COUNT | METRICS_DISK_IO | METRICS_STEAL | NETWORK_V1 | METRICS_PERF :
                        out_hdr->type == CULSE_MSG_PING_CONFIG ? NETWORK_V1 : 0U;
     if (out_hdr->version != CULSE_WIRE_VERSION || (out_hdr->flags & ~allowed) != 0U) {
         return CULSE_ERR_PROTO;
@@ -267,6 +268,15 @@ culse_err_t culse_wire_decode_hello(const uint8_t *buf, size_t len,
     return err;
 }
 
+static bool perf_valid(const culse_msg_metrics_t *m) {
+    if (!m->perf_mask || (m->perf_mask & ~CULSE_PERF_ALL) || m->perf_ms > 60000U) return false;
+    if (!m->perf_ms && m->perf_mask != CULSE_PERF_LOAD) return false;
+    for (unsigned i = 0; i < 3; ++i)
+        if ((m->perf_mask & (CULSE_PERF_CPU << i)) && m->stalled_us[i] > m->perf_ms * 1000U)
+            return false;
+    return true;
+}
+
 culse_err_t culse_wire_encode_metrics(uint32_t seq, const culse_msg_metrics_t *msg,
                                       uint8_t *out, size_t cap, size_t *out_len) {
     if (msg == NULL || out == NULL || out_len == NULL) return CULSE_ERR_INVAL;
@@ -275,6 +285,10 @@ culse_err_t culse_wire_encode_metrics(uint32_t seq, const culse_msg_metrics_t *m
     wire_writer_t w = { .buf = out, .cap = cap > CULSE_MAX_FRAME_BYTES ? CULSE_MAX_FRAME_BYTES : cap, .pos = 0 };
     uint16_t flags = (msg->has_processes ? METRICS_PID_COUNT : 0U) | (msg->has_disk_io ? METRICS_DISK_IO : 0U);
     if (msg->has_steal) flags |= METRICS_STEAL;
+    if (msg->perf_mask) {
+        if (!perf_valid(msg)) return CULSE_ERR_INVAL;
+        flags |= METRICS_PERF;
+    }
     if (msg->net_v1) flags |= NETWORK_V1;
     culse_err_t err = w_hdr(&w, CULSE_MSG_METRICS, flags, seq);
     if (err == CULSE_OK) err = w_u64(&w, msg->ts_mono_ms);
@@ -311,6 +325,20 @@ culse_err_t culse_wire_encode_metrics(uint32_t seq, const culse_msg_metrics_t *m
         if (err == CULSE_OK) err = w_str(&w, msg->available, sizeof(msg->available));
     }
     if (err == CULSE_OK && msg->has_steal) err = w_u16(&w, msg->steal_permille);
+    if (err == CULSE_OK && msg->perf_mask) {
+        err = w_u16(&w, msg->perf_mask);
+        if (err == CULSE_OK) err = w_u32(&w, msg->perf_ms);
+        for (unsigned i = 0; i < 3 && err == CULSE_OK; ++i)
+            if (msg->perf_mask & (CULSE_PERF_CPU << i)) err = w_u32(&w, msg->stalled_us[i]);
+        if (msg->perf_mask & CULSE_PERF_IOPS) {
+            if (err == CULSE_OK) err = w_u32(&w, msg->reads);
+            if (err == CULSE_OK) err = w_u32(&w, msg->writes);
+        }
+        if (msg->perf_mask & CULSE_PERF_TCP) {
+            if (err == CULSE_OK) err = w_u32(&w, msg->out_segs);
+            if (err == CULSE_OK) err = w_u32(&w, msg->retrans_segs);
+        }
+    }
     if (err == CULSE_OK) *out_len = w.pos;
     return err;
 }
@@ -367,6 +395,21 @@ culse_err_t culse_wire_decode_metrics(const uint8_t *buf, size_t len,
         out_msg->has_steal = true;
         err = r_u16(&r, &out_msg->steal_permille);
         if (out_msg->steal_permille > 1000U) return CULSE_ERR_PROTO;
+    }
+    if (err == CULSE_OK && (hdr.flags & METRICS_PERF)) {
+        err = r_u16(&r, &out_msg->perf_mask);
+        if (err == CULSE_OK) err = r_u32(&r, &out_msg->perf_ms);
+        for (unsigned i = 0; i < 3 && err == CULSE_OK; ++i)
+            if (out_msg->perf_mask & (CULSE_PERF_CPU << i)) err = r_u32(&r, &out_msg->stalled_us[i]);
+        if (out_msg->perf_mask & CULSE_PERF_IOPS) {
+            if (err == CULSE_OK) err = r_u32(&r, &out_msg->reads);
+            if (err == CULSE_OK) err = r_u32(&r, &out_msg->writes);
+        }
+        if (out_msg->perf_mask & CULSE_PERF_TCP) {
+            if (err == CULSE_OK) err = r_u32(&r, &out_msg->out_segs);
+            if (err == CULSE_OK) err = r_u32(&r, &out_msg->retrans_segs);
+        }
+        if (!perf_valid(out_msg)) return CULSE_ERR_PROTO;
     }
     if (err == CULSE_OK && (r.pos != r.len || out_msg->cpu_permille > 1000U)) {
         return CULSE_ERR_PROTO;

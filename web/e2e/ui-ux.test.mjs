@@ -385,38 +385,26 @@ for (const LANG of LANGS) describe(`culse E2E UI/UX & Performance Invariants [${
 
     // 2. DetailView + 4 bespoke Canvas2D ScopeCharts + hover readout + mobile 375px Seg bar
     await page.click(".nc");
-    await page.waitFor("document.querySelectorAll('.chart-cv canvas').length === 3");
+    await page.waitFor("document.querySelectorAll('.pf-grid .pf-line').length === 4");
     await sleep(80);
 
-    // Verify all 4 ScopeCharts are DPR-crisp, non-blank, and show hover readout
     const chartsAudit = await page.eval(`
-      const dpr = window.devicePixelRatio || 1;
-      const cvs = [...document.querySelectorAll(".chart-cv canvas")];
-      return cvs.map((cv) => {
-        const r = cv.getBoundingClientRect();
-        const data = cv.getContext("2d").getImageData(0, 0, cv.width, cv.height).data;
-        let px = 0;
-        for (let i = 3; i < data.length; i += 8) if (data[i] > 10) px++;
-        return { okSize: cv.width >= Math.floor(r.width * dpr) - 1 && cv.height >= Math.floor(r.height * dpr) - 1, px };
-      });
+      return Array.from(document.querySelectorAll(".pf-line"), svg =>
+        svg.clientWidth > 100 && svg.clientHeight > 80 && [...svg.querySelectorAll("path")].some(path =>
+          path.getTotalLength() > 100 && path.getAttribute("vector-effect")==="non-scaling-stroke"));
     `);
-    assert.equal(chartsAudit.length, 3);
-    for (const c of chartsAudit) {
-      assert.equal(c.okSize, true, "ScopeCharts canvas must be DPR-native");
-      assert.ok(c.px > 50, "ScopeCharts canvas must draw visible data");
-    }
-
-    // Hover over first chart and confirm synced hover readout renders in .chart-ro
+    assert.deepEqual(chartsAudit,[true,true,true,true]);
+    // Hover over first chart and confirm synced hover readout renders in .pf-stamp
     const chartPt = await page.eval(`
-      const el = document.querySelector(".chart-cv");
+      const el = document.querySelector(".pf-plot");
       el.scrollIntoView({ block: "center", inline: "nearest" });
       const r = el.getBoundingClientRect();
       return { x: r.left + r.width * 0.55, y: r.top + r.height * 0.5 };
     `);
     await page.mouseMove(chartPt.x, chartPt.y);
     await sleep(60);
-    const readoutCount = await page.eval(`return document.querySelectorAll(".chart-ro").length;`);
-    assert.ok(readoutCount >= 3, `Expected synced hover readouts across charts, got ${readoutCount}`);
+    const readoutCount = await page.eval(`return document.querySelectorAll(".pf-stamp").length;`);
+    assert.ok(readoutCount === 4, `Expected synced hover readouts across charts, got ${readoutCount}`);
 
     // Verify DetailView at 375px mobile (including 5-button .charts-h .seg & .bk left-aligned tooltip)
     await page.setViewport(375, 812, 2);
@@ -533,48 +521,34 @@ for (const LANG of LANGS) describe(`culse E2E UI/UX & Performance Invariants [${
     // previous suite's saved range; explicit persistence is covered in monitor.test.mjs.
     await page.eval('localStorage.removeItem("culse.latency.range");');
     await page.click(".nc");
-    await page.waitFor("document.querySelectorAll('.chart-cv canvas').length === 3");
+    await page.waitFor("document.querySelectorAll('.pf-grid .pf-line').length === 4");
     await page.waitFor("document.querySelector('.t10-plot') && document.querySelector('.hb-strip')");
     const ranges = [{ nth: 1, label: "1h" }, { nth: 3, label: "7d" }, { nth: 5, label: "1y" }];
     let place = null;
     for (const r of ranges) {
       await page.click(`.charts-h .seg > button:nth-of-type(${r.nth})`);
       await sleep(80);
-      await page.waitFor("!document.querySelector('.chart-cv.stale')");
+      await page.waitFor("!document.querySelector('.pf-plot.stale')");
       const res = await page.eval(`
         const dpr = window.devicePixelRatio || 1;
-        const charts = [...document.querySelectorAll(".chart-cv canvas")].map((cv) => {
+        const charts = [...document.querySelectorAll(".pf-grid .pf-line")].map((cv) => {
           const b = cv.getBoundingClientRect();
-          return { cw: cv.width, ch: cv.height, rw: b.width, rh: b.height };
+          return { paths: cv.querySelectorAll("path").length, rw: b.width, rh: b.height };
         });
         const plot = document.querySelector(".t10-plot");
         const s = plot.getBoundingClientRect();
         return { dpr, charts, sx: s.left, sw: s.width, count: plot.getAttribute("aria-valuemax"),
           days: document.querySelector(".hb-strip").children.length };
       `);
-      assert.equal(res.charts.length, 3);
+      assert.equal(res.charts.length, 4);
       // The four charts span the same time and put their time labels in the same places
       const strips = await page.eval(`
-        return [...document.querySelectorAll(".chart-cv canvas")].map((cv) => {
-          const dpr = devicePixelRatio, y0 = Math.round((cv.clientHeight - 16) * dpr), hgt = Math.round(14 * dpr);
-          const d = cv.getContext("2d").getImageData(0, y0, cv.width, hgt).data;
-          const cols = [];
-          for (let x = 0; x < cv.width; x++) {
-            let on = 0;
-            for (let yy = 0; yy < hgt; yy++) if (d[(yy * cv.width + x) * 4 + 3] > 60) on = 1;
-            cols.push(on);
-          }
-          return cols.join("");
-        });
+        return Array.from(document.querySelectorAll(".pf-x"),el=>el.textContent);
       `);
-      assert.ok(strips[0].includes("1"), `time labels are drawn at ${r.label}`);
-      assert.ok(strips[0] === strips[1], `CPU and RAM use identical axes at ${r.label}`);
-      assert.ok(strips[2].includes("1"), "The full-width network graph labels its axis");
-      const netTitle = await page.eval(`return document.querySelector(".chart:nth-child(3) .chart-h .t").textContent;`);
-      assert.match(netTitle, /· (B|KiB|MiB|GiB)\/s$/, `the network chart names its unit: ${netTitle}`);
-      for (const c of res.charts) {
-        assert.ok(c.cw >= Math.floor(c.rw * res.dpr) - 1 && c.ch >= Math.floor(c.rh * res.dpr) - 1, `Blurry chart after switching to ${r.label}: ${JSON.stringify(c)}`);
-      }
+      assert.equal(strips.length,4);
+      assert.ok(strips[0].length && strips.every(s=>s===strips[0]), "four identical time axes");
+      assert.match(await page.eval('return document.querySelector(".pf-panel:nth-child(3) h3").textContent'), /· (B|KiB|MiB|GiB)\/s$/);
+      for (const c of res.charts) assert.ok(c.paths && c.rw>100 && c.rh>80);
       assert.equal(res.count, "144", "Changing performance range must not change the 24h latency range");
       assert.equal(res.days, 30, "Availability remains on 30 days");
       if (place) assert.ok(Math.abs(res.sx - place.sx) < .5 && Math.abs(res.sw - place.sw) < .5);
@@ -799,7 +773,7 @@ for (const LANG of LANGS) describe(`culse E2E UI/UX & Performance Invariants [${
 
     // The detail page
     await page.goto(`${hub.url}/node/au-01`);
-    await page.waitFor("document.querySelectorAll('.chart-cv canvas').length === 3");
+    await page.waitFor("document.querySelectorAll('.pf-grid .pf-line').length === 4");
     const det = await page.eval(`
       return {
         pill: document.querySelector(".ph .x-age").textContent.trim(),
@@ -856,7 +830,7 @@ for (const LANG of LANGS) describe(`culse E2E UI/UX & Performance Invariants [${
     await page.click(".t10-time [role=option]:last-child");
     await page.waitFor("document.querySelector('.t10-plot')?.getAttribute('aria-valuemax') === '365'");
     assert.equal(await page.eval("return document.querySelectorAll('.hb-strip i').length"), 30);
-    assert.equal(await page.eval("return document.querySelectorAll('.charts .chart').length"), 3);
+    assert.equal(await page.eval("return document.querySelectorAll('.pf-grid .pf-panel').length"), 4);
   });
 
   test("E2E-UI-10: Globe labels never cover each other or a dot that is not theirs, while turning, pointed at or selected", async () => {
@@ -927,7 +901,7 @@ for (const LANG of LANGS) describe(`culse E2E UI/UX & Performance Invariants [${
     hub.setAdmin(false);
     await page.setViewport(1440, 900, 2);
     await page.goto(`${hub.url}/node/de-01`);
-    await page.waitFor("document.querySelectorAll('.chart-cv canvas').length === 3");
+    await page.waitFor("document.querySelectorAll('.pf-grid .pf-line').length === 4");
     const st = await page.eval(`
       const s = await (await fetch("/api/state")).json();
       return { site: s.site.title, node: s.nodes.find((n) => n.id === "de-01").name, title: document.title };
@@ -956,21 +930,22 @@ for (const LANG of LANGS) describe(`culse E2E UI/UX & Performance Invariants [${
     await page.waitFor("document.querySelectorAll('.nc').length >= 10");
     const boardRate = await page.eval(`return getComputedStyle(document.querySelector(".strip .rate")).fontFamily;`);
     await page.goto(`${hub.url}/node/de-01`);
-    await page.waitFor("document.querySelectorAll('.chart-cv canvas').length === 3");
+    await page.waitFor("document.querySelectorAll('.pf-grid .pf-line').length === 4");
     const f = await page.eval(`
       const fam = (s) => getComputedStyle(document.querySelector(s)).fontFamily;
       const probe = document.createElement("i");
       document.body.append(probe);
       const of = (v) => { probe.style.fontFamily = v; return getComputedStyle(probe).fontFamily; };
       const out = { sans: of("var(--sans)"), display: of("var(--display)"), mono: of("var(--font-mono-cjk)"),
-        h1: fam(".ph h1"), gv: fam(".g-v"), rate: fam(".d-net .rate"), kv: fam(".kv dd"), lg: fam(".chart-h .lg"), t: fam(".chart-h .t") };
+        h1: fam(".ph h1"), gv: fam(".g-v"), rate: fam(".d-net .rate"), kv: fam(".kv dd"), lg: fam(".pf-key b"), t: fam(".pf-y") };
       probe.remove();
       return out;
     `);
     assert.equal(f.h1, f.sans, "the node name is set in the page's sans face");
     assert.equal(f.gv, f.display, "gauge values use the display face, as on the board");
     assert.equal(f.rate, boardRate, "network rates match the board's totals");
-    for (const k of ["kv", "lg", "t"]) assert.equal(f[k], f.mono, `${k} stays mono`);
+    assert.equal(f.kv, f.mono);
+    assert.equal(f.lg,f.t,"axis and legend numbers share a font");
   });
 
   test("E2E-UI-13: A phone starts with the atlas folded until the visitor chooses; a desktop follows the site", async () => {
@@ -1152,7 +1127,7 @@ describe("culse E2E I18N", () => {
     await page.click(".bar-h .seg button:nth-of-type(1)");
 
     await page.click(".nc");
-    await page.waitFor("document.querySelectorAll('.chart-cv canvas').length === 3");
+    await page.waitFor("document.querySelectorAll('.pf-grid .pf-line').length === 4");
     await check("detail");
 
     for (const path of ["/admin/nodes", "/admin/add", "/admin/alerts", "/admin/settings"]) {

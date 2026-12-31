@@ -484,9 +484,86 @@ static bool disk_is_leaf(const char *root, const char *name) {
     return leaf;
 }
 
+/* Parse by field name. /proc/net/snmp columns can vary between kernels. */
+static bool tcp_counters(const char *path, uint64_t *sent, uint64_t *resent) {
+    FILE *fp = fopen(path, "r");
+    if (!fp) return false;
+    char keys[1024], vals[1024];
+    unsigned found = 0;
+    while (fgets(keys, sizeof(keys), fp)) {
+        if (strncmp(keys, "Tcp: ", 5)) continue;
+        if (!fgets(vals, sizeof(vals), fp) || strncmp(vals, "Tcp: ", 5)) break;
+        char *ks = NULL, *vs = NULL;
+        char *k = strtok_r(keys+5, " \n", &ks), *v = strtok_r(vals+5, " \n", &vs);
+        while (k && v) {
+            bool out = strcmp(k, "OutSegs") == 0;
+            if (out || !strcmp(k, "RetransSegs")) {
+                char *end = NULL;
+                errno = 0;
+                uint64_t x = strtoull(v, &end, 10);
+                if (!isdigit((unsigned char)*v) || errno || *end) break;
+                if (out) *sent = x;
+                else *resent = x;
+                found |= out ? 1U : 2U;
+            }
+            k = strtok_r(NULL, " \n", &ks);
+            v = strtok_r(NULL, " \n", &vs);
+        }
+        break;
+    }
+    fclose(fp);
+    return found == 3U;
+}
+
+/* Use PSI some.total deltas, not overlapping avg10 snapshots. Each file has
+ * its own validity bit so an unsupported resource leaves a gap, not a zero. */
+void culse_collect_perf_from(culse_collector_t *c, const char *proc, culse_msg_metrics_t *out) {
+    static const char *const names[] = {"cpu", "memory", "io"};
+    char path[512], buf[256];
+    uint64_t dt = out->ts_mono_ms - c->prev_perf_ms;
+    out->perf_ms = c->prev_perf_ms && dt <= 60000U ? (uint32_t)dt : 0;
+    c->prev_perf_ms = out->ts_mono_ms;
+    unsigned valid = 0;
+    for (unsigned i = 0; i < 3; i++) {
+        int n = snprintf(path, sizeof(path), "%s/pressure/%s", proc, names[i]);
+        if (n <= 0 || (size_t)n >= sizeof(path) || !read_first_line(path, buf, sizeof(buf)) ||
+            strncmp(buf, "some ", 5)) continue;
+        char *p = strstr(buf, " total="), *end = NULL;
+        if (!p || !isdigit((unsigned char)p[7])) continue;
+        errno = 0;
+        uint64_t now = strtoull(p+7, &end, 10);
+        if (errno || *end) continue;
+        unsigned flag = CULSE_PERF_CPU << i;
+        valid |= flag;
+        uint64_t prev = c->prev_stalled[i];
+        if (out->perf_ms && (c->prev_valid & flag) && now >= prev) {
+            uint64_t us = now - prev, span = dt * 1000U;
+            out->stalled_us[i] = (uint32_t)(us > span ? span : us);
+            out->perf_mask |= (uint16_t)flag;
+        }
+        c->prev_stalled[i] = now;
+    }
+    int n = snprintf(path, sizeof(path), "%s/net/snmp", proc);
+    uint64_t sent = 0, resent = 0;
+    if (n > 0 && (size_t)n < sizeof(path) && tcp_counters(path, &sent, &resent)) {
+        valid |= CULSE_PERF_TCP;
+        if (out->perf_ms && (c->prev_valid & CULSE_PERF_TCP) && sent >= c->prev_out &&
+            resent >= c->prev_retrans && sent-c->prev_out <= UINT32_MAX && resent-c->prev_retrans <= UINT32_MAX) {
+            out->perf_mask |= CULSE_PERF_TCP;
+            out->out_segs = (uint32_t)(sent-c->prev_out);
+            out->retrans_segs = (uint32_t)(resent-c->prev_retrans);
+        }
+        c->prev_out = sent;
+        c->prev_retrans = resent;
+    }
+    c->prev_valid = valid;
+}
+
 void culse_collect_disk_io_from(culse_collector_t *c, const char *sys_block, culse_msg_metrics_t *out) {
     if (c == NULL || out == NULL || sys_block == NULL) return;
     out->has_disk_io = false;
+    out->perf_mask &= (uint16_t)~CULSE_PERF_IOPS;
+    uint64_t rops = 0, wops = 0;
     out->disk_read_bps = out->disk_write_bps = 0;
     uint64_t reads = 0, writes = 0, hash = 14695981039346656037ULL;
     bool found = false;
@@ -498,10 +575,13 @@ void culse_collect_disk_io_from(culse_collector_t *c, const char *sys_block, cul
             if (!disk_is_leaf(sys_block, e->d_name)) continue;
             char path[512], line[512];
             int n = snprintf(path, sizeof(path), "%s/%s/stat", sys_block, e->d_name);
-            unsigned long long rd, wr;
+            unsigned long long rd, wr, rc, wc;
             if (n <= 0 || (size_t)n >= sizeof(path) || !read_first_line(path, line, sizeof(line)) ||
-                sscanf(line, "%*s %*s %llu %*s %*s %*s %llu", &rd, &wr) != 2 ||
+                sscanf(line, "%llu %*s %llu %*s %llu %*s %llu", &rc, &rd, &wc, &wr) != 4 ||
+                rc > UINT64_MAX - rops || wc > UINT64_MAX - wops ||
                 rd > UINT64_MAX - reads || wr > UINT64_MAX - writes) continue;
+            rops += rc;
+            wops += wc;
             reads += rd;
             writes += wr;
             hash = fnv1a_64(hash, e->d_name);
@@ -522,9 +602,17 @@ void culse_collect_disk_io_from(culse_collector_t *c, const char *sys_block, cul
             out->disk_read_bps = dr * scale / dt;
             out->disk_write_bps = dw * scale / dt;
             out->has_disk_io = true;
+            if (c->perf_v1 && dt == out->perf_ms && rops >= c->prev_reads && wops >= c->prev_writes &&
+                rops-c->prev_reads <= UINT32_MAX && wops-c->prev_writes <= UINT32_MAX) {
+                out->perf_mask |= CULSE_PERF_IOPS;
+                out->reads = (uint32_t)(rops-c->prev_reads);
+                out->writes = (uint32_t)(wops-c->prev_writes);
+            }
         }
     }
     c->prev_io_ms = found ? now : 0;
+    c->prev_reads = rops;
+    c->prev_writes = wops;
     c->prev_read_sectors = reads;
     c->prev_write_sectors = writes;
     c->prev_disk_hash = hash;
@@ -997,6 +1085,7 @@ culse_err_t culse_collect_metrics(culse_collector_t *c, culse_msg_metrics_t *out
 
     uint64_t now_ms = culse_now_mono_ms();
     out->ts_mono_ms = now_ms;
+    if (c && c->perf_v1) culse_collect_perf_from(c, "/proc", out);
     out->cpu_permille = collect_cpu_permille(c, out);
 
     char buf[128];
@@ -1009,6 +1098,7 @@ culse_err_t culse_collect_metrics(culse_collector_t *c, culse_msg_metrics_t *out
         double l1 = 0.0, l5 = 0.0, l15 = 0.0;
         unsigned int run_p = 0, tot_p = 0;
         if (sscanf(buf, "%lf %lf %lf %u/%u", &l1, &l5, &l15, &run_p, &tot_p) >= 3) {
+            if (c && c->perf_v1) out->perf_mask |= CULSE_PERF_LOAD;
             out->load1_x100  = (uint16_t)(l1 * 100.0 > 65535.0 ? 65535.0 : (l1 < 0 ? 0 : l1 * 100.0));
             out->load5_x100  = (uint16_t)(l5 * 100.0 > 65535.0 ? 65535.0 : (l5 < 0 ? 0 : l5 * 100.0));
             out->load15_x100 = (uint16_t)(l15 * 100.0 > 65535.0 ? 65535.0 : (l15 < 0 ? 0 : l15 * 100.0));

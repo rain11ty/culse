@@ -202,6 +202,9 @@ function buildHistory(nodeId, range) {
     metrics.push({
       ts,
       cpu: Number(base.toFixed(1)),
+      disk: [Math.round(108000 * base), Math.round(34000 * base)],
+      iops: [base * 2, base], load: [base / 12, base / 18, base / 24],
+      psi: [base / 3, i === 4 ? null : base / 8, base / 7], retrans: base / 20, steal: base / 10,
       conns: i === 3 ? undefined : [Math.round(138 + base * 2), Math.round(14 + base / 2)],
       cpu_min: Number(Math.max(2, base - 7).toFixed(1)),
       cpu_max: Number(Math.min(99, base + 14).toFixed(1)),

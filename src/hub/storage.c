@@ -447,6 +447,15 @@ static bool migrate_v11(sqlite3 *conn) {
         "retaining verified online streaks across Hub restarts");
 }
 
+static bool migrate_perf(sqlite3 *conn) {
+#define ADD_PERF(field) \
+    "ALTER TABLE metrics_1m ADD COLUMN " #field " INT NOT NULL DEFAULT 0;" \
+    "ALTER TABLE metrics_10m ADD COLUMN " #field " INT NOT NULL DEFAULT 0;" \
+    "ALTER TABLE metrics_1h ADD COLUMN " #field " INT NOT NULL DEFAULT 0;"
+    return exec_logged(conn, CULSE_PERF_FIELDS(ADD_PERF), "adding performance counters");
+#undef ADD_PERF
+}
+
 /*
  * The schema version lives in PRAGMA user_version; 0 is a new file or one written before versions
  * existed. Opening a database runs every step above its version in order, each in a transaction of
@@ -474,6 +483,7 @@ static const migration_t k_migrations[] = {
     { "node operations",         migrate_operations },
     { "security and monitoring", migrate_v10 },
     { "online streaks",          migrate_v11 },
+    { "performance counters",    migrate_perf },
 };
 
 _Static_assert(sizeof(k_migrations) / sizeof(k_migrations[0]) == CULSE_STORAGE_SCHEMA_VERSION,
@@ -537,15 +547,21 @@ static culse_err_t migrate_schema(sqlite3 *conn, const char *path) {
     "(" NET_WEIGHT "+excluded.net_samples)/2)/NULLIF(" NET_WEIGHT "+excluded.net_samples,0),0),"
 #define NET_AVG(c) "COALESCE(CAST(TOTAL(" #c "*" NET_WEIGHT ")/SUM(" NET_WEIGHT ") AS INTEGER),0)"
 
+#define PERF_COLUMN(f) "," #f
+#define PERF_PARAM(f) ",?"
+#define PERF_MERGE(f) #f "=" #f "+excluded." #f ","
+#define PERF_TOTAL(f) ",TOTAL(" #f ")"
+
 static bool prepare_batch_stmts(culse_storage_t *db) {
     /* A minute that already has a row (an earlier flush of the same minute) is merged, not replaced */
     static const char *const k_ins_metric =
         "INSERT INTO metrics_1m "
-        "(node_id,ts,cpu,mem_pct,zram_pct,swap_pct,rx_bps,tx_bps,load1,tcp,udp,samples,net_samples) "
-        "VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13) "
+        "(node_id,ts,cpu,mem_pct,zram_pct,swap_pct,rx_bps,tx_bps,load1,tcp,udp,samples,net_samples" CULSE_PERF_FIELDS(PERF_COLUMN) ") "
+        "VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13" CULSE_PERF_FIELDS(PERF_PARAM) ") "
         "ON CONFLICT(node_id,ts) DO UPDATE SET "
         MERGE_MEAN(cpu) MERGE_MEAN(mem_pct) MERGE_MEAN(zram_pct) MERGE_MEAN(swap_pct)
         MERGE_RATE(rx_bps) MERGE_RATE(tx_bps) MERGE_MEAN(load1) MERGE_MEAN(tcp) MERGE_MEAN(udp)
+        CULSE_PERF_FIELDS(PERF_MERGE)
         "net_samples=" NET_WEIGHT "+excluded.net_samples,"
         "samples=samples+excluded.samples;";
     static const char *const k_add_bytes =
@@ -1301,6 +1317,10 @@ culse_err_t culse_storage_flush_batch(culse_storage_t *db,
                 if (r->net_missing > samples) { res = CULSE_ERR_INVAL; break; }
                 sqlite3_bind_int64(st, 12, samples);
                 sqlite3_bind_int64(st, 13, samples - r->net_missing);
+                int param = 14;
+#define BIND_PERF(f) sqlite3_bind_int64(st, param++, (sqlite3_int64)(r->perf.f > INT64_MAX ? INT64_MAX : r->perf.f));
+                CULSE_PERF_FIELDS(BIND_PERF)
+#undef BIND_PERF
                 if (sqlite3_step(st) != SQLITE_DONE) { res = CULSE_ERR_IO; break; }
                 if (samples == r->net_missing) continue; /* no traffic measurement in this minute */
             }
@@ -1497,13 +1517,13 @@ static bool prune_tables(culse_storage_t *db, int64_t ref_utc, int *remaining) {
     return storage_prune_activity(db, ref_utc, remaining);
 }
 
-#define CONN_MINUTES ",SUM(tcp*samples),SUM(udp*samples),SUM(samples) "
-#define CONN_ROLLUPS ",SUM(tcp_sum),SUM(udp_sum),SUM(conn_samples) "
+#define CONN_MINUTES ",SUM(tcp*samples),SUM(udp*samples),SUM(samples)" CULSE_PERF_FIELDS(PERF_TOTAL) " "
+#define CONN_ROLLUPS ",SUM(tcp_sum),SUM(udp_sum),SUM(conn_samples)" CULSE_PERF_FIELDS(PERF_TOTAL) " "
 
 /* Minutes weighted by the agent samples they cover */
 static const char *const k_rollup_10m =
     "INSERT OR REPLACE INTO metrics_10m "
-    "  (node_id,ts,cpu_avg,cpu_min,cpu_max,mem_avg,mem_min,mem_max,zram_avg,swap_avg,rx_avg,rx_max,tx_avg,tx_max,samples,net_samples,tcp_sum,udp_sum,conn_samples) "
+    "  (node_id,ts,cpu_avg,cpu_min,cpu_max,mem_avg,mem_min,mem_max,zram_avg,swap_avg,rx_avg,rx_max,tx_avg,tx_max,samples,net_samples,tcp_sum,udp_sum,conn_samples" CULSE_PERF_FIELDS(PERF_COLUMN) ") "
     "SELECT node_id,(ts/600)*600,"
     "  SUM(cpu*samples)/SUM(samples),MIN(cpu),MAX(cpu),"
     "  SUM(mem_pct*samples)/SUM(samples),MIN(mem_pct),MAX(mem_pct),"
@@ -1514,7 +1534,7 @@ static const char *const k_rollup_10m =
 /* Weighted average across 10m buckets using sample counts */
 static const char *const k_rollup_1h =
     "INSERT OR REPLACE INTO metrics_1h "
-    "  (node_id,ts,cpu_avg,cpu_min,cpu_max,mem_avg,mem_min,mem_max,zram_avg,swap_avg,rx_avg,rx_max,tx_avg,tx_max,samples,net_samples,tcp_sum,udp_sum,conn_samples) "
+    "  (node_id,ts,cpu_avg,cpu_min,cpu_max,mem_avg,mem_min,mem_max,zram_avg,swap_avg,rx_avg,rx_max,tx_avg,tx_max,samples,net_samples,tcp_sum,udp_sum,conn_samples" CULSE_PERF_FIELDS(PERF_COLUMN) ") "
     "SELECT node_id,(ts/3600)*3600,"
     "  CASE WHEN SUM(samples)>0 THEN CAST(SUM(cpu_avg*samples)/SUM(samples) AS INTEGER) ELSE 0 END,MIN(cpu_min),MAX(cpu_max),"
     "  CASE WHEN SUM(samples)>0 THEN CAST(SUM(mem_avg*samples)/SUM(samples) AS INTEGER) ELSE 0 END,MIN(mem_min),MAX(mem_max),"
@@ -1715,6 +1735,10 @@ culse_err_t culse_storage_query_metrics(culse_storage_t *db, const char *node_id
         pt->has_connections = samples > 0;
         pt->tcp_avg = samples > 0 ? (uint32_t)(sqlite3_column_int64(st,14) / samples) : 0;
         pt->udp_avg = samples > 0 ? (uint32_t)(sqlite3_column_int64(st,15) / samples) : 0;
+        int col = 17;
+#define READ_PERF(f) pt->perf.f = (uint64_t)sqlite3_column_int64(st, col++);
+        CULSE_PERF_FIELDS(READ_PERF)
+#undef READ_PERF
     }
     sqlite3_finalize(st);
     if (rc != SQLITE_DONE) return CULSE_ERR_IO;

@@ -75,6 +75,37 @@ static void fake_disk_stat(const char *root, const char *name, unsigned rd, unsi
     fclose(fp);
 }
 
+static void test_pressure(void) {
+    char root[] = "/tmp/culse_perf_XXXXXX", cpu[512], tcp[512];
+    assert(mkdtemp(root));
+    fake_mkdir(root, "pressure");
+    fake_mkdir(root, "net");
+    snprintf(cpu, sizeof(cpu), "%s/pressure/cpu", root);
+    snprintf(tcp, sizeof(tcp), "%s/net/snmp", root);
+    culse_collector_t c = {0};
+    for (unsigned i=0; i<3; i++) {
+        FILE *fp = fopen(cpu, "w");
+        assert(fp);
+        fprintf(fp, "some avg10=0.0 total=%u\nfull total=0\n", i == 1 ? 250100U : 100U);
+        fclose(fp);
+        fp = fopen(tcp, "w");
+        assert(fp);
+        fprintf(fp, "Tcp: RetransSegs Other OutSegs\nTcp: %u 0 %u\n", i == 1 ? 8 : 5, i == 1 ? 700 : 500);
+        fclose(fp);
+        culse_msg_metrics_t m = {.ts_mono_ms = 1000U+2000U*i};
+        culse_collect_perf_from(&c, root, &m);
+        if (i != 1) assert(!m.perf_mask);
+        else {
+            assert(m.perf_mask == (CULSE_PERF_CPU|CULSE_PERF_TCP));
+            assert(m.stalled_us[0] == 250000U && m.perf_ms == 2000U);
+            assert(m.out_segs == 200 && m.retrans_segs == 3);
+        }
+    }
+    unlink(cpu); unlink(tcp);
+    *strrchr(cpu,'/') = *strrchr(tcp,'/') = 0;
+    rmdir(cpu); rmdir(tcp); rmdir(root);
+}
+
 static void test_disk_io(void) {
     char root[] = "/tmp/culse_io_XXXXXX";
     assert(mkdtemp(root) != NULL);
@@ -89,13 +120,15 @@ static void test_disk_io(void) {
     for (size_t i = 0; i < ndisks; i++) fake_disk_stat(root, disks[i], 100, 100);
     culse_collector_t c;
     culse_collector_init(&c);
-    culse_msg_metrics_t m = { .ts_mono_ms = 1000U };
+    c.perf_v1 = true;
+    culse_msg_metrics_t m = { .ts_mono_ms = 1000U, .perf_ms = 2000 };
     culse_collect_disk_io_from(&c, root, &m);
     assert(!m.has_disk_io);
     for (size_t i = 0; i < ndisks; i++) fake_disk_stat(root, disks[i], 103, 105);
     m.ts_mono_ms += 2000U;
     culse_collect_disk_io_from(&c, root, &m);
     assert(m.has_disk_io && m.disk_read_bps == 1536U && m.disk_write_bps == 2560U);
+    assert((m.perf_mask & CULSE_PERF_IOPS) && !m.reads && !m.writes);
     fake_disk_stat(root, "sda", 0, 1);
     m.ts_mono_ms += 2000U;
     culse_collect_disk_io_from(&c, root, &m);
@@ -435,6 +468,7 @@ static void test_agent_e2e_session(bool advertise_io) {
 
 int main(void) {
     test_collector_and_zram_parser();
+    test_pressure();
     test_disk_io();
     test_net_totals_skip_stacked_interfaces();
     test_cleartext_hub_url_warning();

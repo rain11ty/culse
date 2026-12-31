@@ -5680,6 +5680,12 @@ static void test_last_seen_and_start_grace(void) {
     bool upgrade = sqlite3_libversion_number() >= 3035000;
     if (upgrade) {
         raw_exec(db_path,
+#define DROP_PERF(f) \
+            "ALTER TABLE metrics_1m DROP COLUMN " #f ";" \
+            "ALTER TABLE metrics_10m DROP COLUMN " #f ";" \
+            "ALTER TABLE metrics_1h DROP COLUMN " #f ";"
+            CULSE_PERF_FIELDS(DROP_PERF)
+#undef DROP_PERF
             "ALTER TABLE nodes DROP COLUMN online_since;"
             "ALTER TABLE nodes DROP COLUMN online_boot;"
             "UPDATE nodes SET access_state=0 WHERE id='seen-1';"

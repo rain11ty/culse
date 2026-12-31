@@ -587,6 +587,49 @@ culse_err_t culse_proj_history_check(culse_hub_t *hub, const char *node_id, cons
     return CULSE_ERR_AUTH;
 }
 
+/* Counts, device metadata and live steal stay off the guest feed. Only
+ * bounded time-bucket aggregates go to the visible node's history. */
+static double rounded_ratio(uint64_t value, uint64_t weight, double factor) {
+    double ratio = (double)value / (double)weight * factor;
+    /* Round once after aggregation. Guard conversion for malformed stored counters. */
+    if (ratio >= 1e12) return ratio;
+    return (double)(uint64_t)(ratio * 100.0 + 0.5) / 100.0;
+}
+
+static void add_pressure(yyjson_mut_doc *doc, yyjson_mut_val *a, uint64_t us, uint64_t ms) {
+    if (!ms) yyjson_mut_arr_add_null(doc, a);
+    else yyjson_mut_arr_add_real(doc, a, rounded_ratio(us, ms, 0.1));
+}
+
+static void add_perf(yyjson_mut_doc *doc, yyjson_mut_val *o, const culse_perf_t *p) {
+    if (p->disk_n) {
+        yyjson_mut_val *a = yyjson_mut_obj_add_arr(doc, o, "disk");
+        yyjson_mut_arr_add_uint(doc, a, p->read_sum / p->disk_n);
+        yyjson_mut_arr_add_uint(doc, a, p->write_sum / p->disk_n);
+    }
+    if (p->steal_n)
+        yyjson_mut_obj_add_real(doc, o, "steal", rounded_ratio(p->steal_sum, p->steal_n, 0.1));
+    if (p->load_n) {
+        yyjson_mut_val *a = yyjson_mut_obj_add_arr(doc, o, "load");
+        yyjson_mut_arr_add_real(doc, a, rounded_ratio(p->load_one, p->load_n, 0.01));
+        yyjson_mut_arr_add_real(doc, a, rounded_ratio(p->load_five, p->load_n, 0.01));
+        yyjson_mut_arr_add_real(doc, a, rounded_ratio(p->load_fifteen, p->load_n, 0.01));
+    }
+    if (p->cpu_ms || p->mem_ms || p->io_ms) {
+        yyjson_mut_val *a = yyjson_mut_obj_add_arr(doc, o, "psi");
+        add_pressure(doc, a, p->cpu_us, p->cpu_ms);
+        add_pressure(doc, a, p->mem_us, p->mem_ms);
+        add_pressure(doc, a, p->io_us, p->io_ms);
+    }
+    if (p->ops_ms) {
+        yyjson_mut_val *a = yyjson_mut_obj_add_arr(doc, o, "iops");
+        yyjson_mut_arr_add_real(doc, a, rounded_ratio(p->read_ops, p->ops_ms, 1000.0));
+        yyjson_mut_arr_add_real(doc, a, rounded_ratio(p->write_ops, p->ops_ms, 1000.0));
+    }
+    if (p->sent)
+        yyjson_mut_obj_add_real(doc, o, "retrans", rounded_ratio(p->resent, p->sent, 100.0));
+}
+
 char *culse_proj_history_json(culse_hub_t *hub, const char *node_id,
                               const char *range, bool is_admin, culse_err_t *out_err) {
     culse_err_t chk = culse_proj_history_check(hub, node_id, range, is_admin);
@@ -654,6 +697,7 @@ char *culse_proj_history_json(culse_hub_t *hub, const char *node_id,
         yyjson_mut_obj_add_uint(doc, o, "mem", mpts[i].mem_avg);
         yyjson_mut_obj_add_uint(doc, o, "zram", mpts[i].zram_avg);
         yyjson_mut_obj_add_uint(doc, o, "swap", mpts[i].swap_avg);
+        if (metrics_only) add_perf(doc, o, &mpts[i].perf);
         if (metrics_only && mpts[i].has_connections) {
             yyjson_mut_val *pair = yyjson_mut_obj_add_arr(doc, o, "conns");
             yyjson_mut_arr_add_uint(doc, pair, mpts[i].tcp_avg);
