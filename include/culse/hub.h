@@ -72,7 +72,9 @@ typedef struct {
     bool                   net_baseline_pending;
     struct {
         int64_t start, sample, witnessed_end, disconnected, reconnected, saved, wall;
-        uint64_t mono;
+        /* The displayed streak can span several observed intervals. */
+        int64_t online_since;
+        uint64_t mono, resume_until_ms;
         bool down;
         char boot[48];
     } observation;

@@ -58,13 +58,24 @@ static void node_note_seen(culse_node_live_t *lv, int64_t now_utc) {
     lv->last_seen_dirty = true;
 }
 
+/* Persist only a fresh, witnessed session. A pending recovery is never
+ * advertised as online. Ordinary node updates share the last-seen transaction. */
+static void seen_row(const culse_node_live_t *lv, culse_node_seen_t *row) {
+    memset(row, 0, sizeof(*row));
+    culse_strlcpy(row->node_id, sizeof(row->node_id), lv->node_id);
+    row->last_seen = lv->last_seen_utc;
+    if (!culse_node_is_online(lv) || lv->observation.down || !lv->observation.start ||
+        lv->observation.disconnected || !lv->observation.boot[0] ||
+        lv->last_seen_utc - lv->observation.sample >= 10) return;
+    row->online_since = lv->observation.online_since;
+    culse_strlcpy(row->online_boot, sizeof(row->online_boot), lv->observation.boot);
+}
+
 /* Writes one node's last-seen time now (an agent that went away); a failure is retried at the next flush */
 static void store_last_seen(culse_hub_t *hub, culse_node_live_t *lv) {
     if (hub->storage == NULL || !lv->last_seen_dirty) return;
     culse_node_seen_t row;
-    memset(&row, 0, sizeof(row));
-    culse_strlcpy(row.node_id, sizeof(row.node_id), lv->node_id);
-    row.last_seen = lv->last_seen_utc;
+    seen_row(lv, &row);
     if (culse_storage_last_seen_save(hub->storage, &row, 1U) == CULSE_OK) lv->last_seen_dirty = false;
 }
 
@@ -575,6 +586,7 @@ static void agent_conn_gone(culse_hub_t *hub, hub_conn_t *c) {
     if (lv != NULL) {
         node_set_presence(lv, CULSE_NODE_OFFLINE_GRACE, culse_now_mono_ms());
         hub_observe(hub, lv, culse_now_utc_sec(), culse_now_mono_ms(), NULL, true, true);
+        lv->last_seen_dirty = true; /* Revoke any saved streak even on a same-second disconnect. */
         store_last_seen(hub, lv);
         CULSE_LOGI("hub", "agent disconnected: node=%s", c->node_id);
     }
@@ -1140,8 +1152,7 @@ culse_err_t culse_hub_flush_now(culse_hub_t *hub) {
         for (size_t i = 0; i < hub->live_count; i++) {
             const culse_node_live_t *lv = &hub->live[i];
             if (!lv->last_seen_dirty) continue;
-            culse_strlcpy(hub->flush_seen[scnt].node_id, sizeof(hub->flush_seen[scnt].node_id), lv->node_id);
-            hub->flush_seen[scnt].last_seen = lv->last_seen_utc;
+            seen_row(lv, &hub->flush_seen[scnt]);
             hub->flush_seen_idx[scnt] = i;
             scnt++;
         }
@@ -2149,11 +2160,16 @@ static void periodic_housekeeping(culse_hub_t *hub) {
  * notice the new hub and reconnect: a node that went down while the hub was down is still reported.
  * A node never heard from stays NEVER_SEEN and is never reported.
  */
-static void on_stored_last_seen(const char *node_id, int64_t last_seen, void *ud) {
-    culse_node_live_t *lv = culse_hub_find_live((culse_hub_t *)ud, node_id, false);
+static void on_stored_last_seen(const culse_node_seen_t *row, void *ud) {
+    culse_hub_t *hub = ud;
+    culse_node_live_t *lv = culse_hub_find_live(hub, row->node_id, false);
     if (lv == NULL) return;
-    lv->last_seen_utc = last_seen;
-    node_set_presence(lv, CULSE_NODE_OFFLINE_GRACE, culse_now_mono_ms());
+    lv->last_seen_utc = row->last_seen;
+    uint64_t ms = culse_now_mono_ms();
+    const culse_node_cfg_t *node = hub_find_node_cfg(hub, row->node_id);
+    if (node && node->access_state == CULSE_ACCESS_ACTIVE)
+        hub_resume_observation(lv, row, culse_now_utc_sec(), ms);
+    node_set_presence(lv, CULSE_NODE_OFFLINE_GRACE, ms);
     lv->grace_extra_ms = CULSE_START_GRACE_EXTRA_MS;
 }
 
@@ -2291,7 +2307,8 @@ void culse_hub_destroy(culse_hub_t *hub) {
         hub_observe(hub, &hub->live[i], culse_now_utc_sec(), culse_now_mono_ms(), NULL, false, true);
     (void)culse_hub_flush_now(hub);
     for (size_t i = 0; i < CULSE_MAX_CONNS; i++) {
-        hub_conn_close(hub, &hub->conns[i]);
+        /* Shutdown ends observation, not the node's connection history. */
+        hub_conn_close_ex(hub, &hub->conns[i], false);
     }
     if (hub->listen_fd >= 0) close(hub->listen_fd);
     if (hub->epfd >= 0) close(hub->epfd);

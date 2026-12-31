@@ -221,7 +221,7 @@ try {
   if (valid.error) throw valid.error;
   assert.equal(valid.status, 0, "detached backup verification failed");
   const manifest = JSON.parse(valid.stdout);
-  assert(manifest.ok && manifest.schema === 10 && manifest.counts.nodes === 1);
+  assert(manifest.ok && manifest.schema === 11 && manifest.counts.nodes === 1);
   assert(!valid.stdout.includes("draft") && !valid.stdout.includes(password));
   assert(copy.equals(await readFile(join(dir,"restored.db"))));
   console.log("PASS detached backup inventory and assignment checks");

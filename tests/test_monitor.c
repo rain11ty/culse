@@ -337,6 +337,33 @@ static void observations(culse_hub_t *h, culse_node_live_t *lv) {
     assert(!lv->today_gap && !lv->today.hours);
 }
 
+static void restart_streak(culse_hub_t *h) {
+    const int64_t t = 1800000000;
+    culse_node_seen_t prior = { .last_seen=t-600, .online_since=t-7200, .online_boot="same" };
+    culse_node_live_t *lv = culse_hub_find_live(h, "resume", true);
+    assert(lv);
+    for (int k=0; k<5; ++k) {
+        memset(&lv->observation, 0, sizeof(lv->observation));
+        lv->presence = CULSE_NODE_OFFLINE_GRACE;
+        hub_resume_observation(lv, &prior, t, 1000);
+        hub_observe_reconnect(h, lv, t+3, 4000);
+        assert(!lv->observation.start); /* not even a fresh handshake is a sample */
+        lv->presence = CULSE_NODE_ONLINE;
+        int delay = k==3 ? 30 : 5;
+        hub_observe(h, lv, t+delay, 1000+1000U*(unsigned)delay,
+                    k==1 ? "new" : k==2 ? "" : "same", false, false);
+        assert(lv->observation.start == t+delay);
+        assert(lv->observation.online_since == (k==0 ? t-7200 : t+delay));
+        if (!k) {
+            hub_observe(h, lv, t+7, 8000, "same", false, true);
+            culse_uptime_bucket_t b = { .start=t-600, .stop=t+7 };
+            assert(culse_storage_buckets(h->storage, "resume", &b, 1));
+            assert(b.up==2 && b.down==0); /* no fabricated coverage during downtime */
+        }
+        if (k==3) prior.last_seen=t+1; /* future timestamp */
+    }
+}
+
 static void disconnect_clock(culse_hub_t *h) {
     const int64_t t = 1799998000;
     culse_node_live_t *lv = culse_hub_find_live(h, "clock", true);
@@ -757,6 +784,7 @@ int main(void) {
     assert(lv);
     guest_probes(h,lv);
     observations(h,lv);
+    restart_streak(h);
     disconnect_clock(h);
     pending_intervals(h, file);
     retry_today(h, file);

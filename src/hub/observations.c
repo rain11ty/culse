@@ -6,6 +6,19 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* Only arm a candidate. A handshake alone must never publish uptime.
+ * The restart grace runs from Hub startup, not the last sample: downtime
+ * of the observer cannot prove a node outage. */
+void hub_resume_observation(culse_node_live_t *lv, const culse_node_seen_t *row, int64_t now, uint64_t ms) {
+    if (row->online_since <= 0 || row->online_since > row->last_seen ||
+        row->last_seen > now || !row->online_boot[0]) return;
+    lv->observation.online_since = row->online_since;
+    lv->observation.resume_until_ms = ms + 30000U;
+    lv->observation.wall = now;
+    lv->observation.mono = ms;
+    culse_strlcpy(lv->observation.boot, sizeof(lv->observation.boot), row->online_boot);
+}
+
 static void checkpoint(culse_hub_t *hub, culse_node_live_t *lv, int64_t stop) {
     if (!lv->observation.start || stop <= lv->observation.start || stop <= lv->observation.saved) return;
     if (!hub->storage || culse_storage_interval(hub->storage, lv->node_id, lv->observation.start,
@@ -38,6 +51,11 @@ void hub_observe(culse_hub_t *hub, culse_node_live_t *lv, int64_t now, uint64_t 
     }
     lv->observation.wall = now;
     lv->observation.mono = ms;
+    if (lv->observation.resume_until_ms && ms >= lv->observation.resume_until_ms) {
+        lv->observation.resume_until_ms = 0;
+        lv->observation.online_since = 0;
+        lv->last_seen_dirty = true;
+    }
     if (disconnect && last && !lv->observation.down) {
         /* A socket without metrics may reset the outage grace clock, never
          * the last witnessed end of an online interval. */
@@ -92,6 +110,11 @@ void hub_observe(culse_hub_t *hub, culse_node_live_t *lv, int64_t now, uint64_t 
                 (void)culse_storage_incident(hub->storage, lv->node_id, now,
                                              "presence", "reboot", "boot_changed", 3);
             }
+            /* Never backfill the availability graph across a Hub outage. */
+            if (!lv->observation.resume_until_ms || !boot[0] || changed)
+                lv->observation.online_since = now;
+            lv->observation.resume_until_ms = 0;
+            lv->last_seen_dirty = true;
             lv->observation.start = now;
             lv->observation.saved = now;
             lv->observation.down = false;

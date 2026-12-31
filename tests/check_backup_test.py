@@ -136,6 +136,16 @@ class BackupCheck(unittest.TestCase):
         self.db.write_bytes(b"truncated")
         self.check(False)
 
+    def test_streak_columns(self):
+        self.change("ALTER TABLE nodes ADD COLUMN online_since INTEGER")
+        self.check(False)
+        self.change("PRAGMA user_version=11")
+        self.check(False)
+        self.change("ALTER TABLE nodes ADD COLUMN online_boot TEXT")
+        self.assertEqual(self.check(True)["schema"], 11)
+        self.change("PRAGMA user_version=12")
+        self.check(False)
+
     def test_version(self):
         self.db.write_bytes(self.v9)
         self.assertEqual(self.check(True)["schema"], 9)

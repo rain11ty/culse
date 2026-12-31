@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "preact/hooks";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import { api } from "../api";
 import { fmtLoss } from "../format";
 import { latencyAxis, latencyLevels, latencyPath, latencyRanges, latencySeries, loss, lossSpans, observed, spanReading, yAt, type LatencyAxis, type LossSpan, type Reading } from "../history";
@@ -10,7 +10,7 @@ import { latencyAt, latencyCSV, preferred, sameLine, type Comparison } from "../
 import { storageGet, storageSet } from "../theme";
 import { ProbeTools } from "./ProbeTools";
 import { Icon } from "./Icon";
-import { Seg, Select } from "./ui";
+import { Modal, Seg, Select } from "./ui";
 import { rangeLabel, stamp, useScrubber, useWindowData, useSharedTime, type ChartCursor } from "./history-hooks";
 
 const quick: LatencyRange[] = ["1h", "6h", "24h", "7d"];
@@ -135,6 +135,15 @@ export function LatencyPlot({ nodeId, nodes, clock, eventAt, initial }: PlotProp
   const names = comparison ? [nodeId, ...comparison.peers].map(id => nodes.find(n => n.id === id)?.name ?? "—") : carriers;
   const [range, setRange] = useState<LatencyRange>(() => initial ?? preferred(storageGet(RANGE_PREF), latencyRanges, "24h"));
   const [solo, setSolo] = useState(0);
+  const zone = useRef<HTMLDivElement>(null);
+  const expand = useRef<HTMLButtonElement>(null);
+  const [inlineHeight, setInlineHeight] = useState(0);
+  const enlarged = inlineHeight > 0;
+  const switchingSize = useRef(false);
+  useLayoutEffect(() => {
+    if (switchingSize.current && !enlarged) expand.current?.focus({ preventScroll: true });
+    switchingSize.current = false;
+  }, [enlarged]);
   const [linear, setLinear] = useState(false);
   const [report, setReport] = useState<{ key: string; data: LatencyHistory; span?: LossSpan }>();
   const key = JSON.stringify([nodeId, range, comparison]);
@@ -171,7 +180,7 @@ export function LatencyPlot({ nodeId, nodes, clock, eventAt, initial }: PlotProp
   const spans = useMemo(() => lossSpans(visible), [visible]);
   const synced = useSharedTime(clock, "latency");
   const external = latencyAt(value, synced ?? eventAt);
-  const at = cursor >= 0 ? cursor : external;
+  const at = cursor >= 0 ? cursor : enlarged ? -1 : external;
   const timeAt = value && cursor >= 0 && !samples ? value.start + cursor*value.step : null;
   useEffect(() => clock.publish("latency", timeAt), [clock,timeAt]);
   const active = spans.findIndex(s => at >= s.first && at <= s.last);
@@ -192,9 +201,22 @@ export function LatencyPlot({ nodeId, nodes, clock, eventAt, initial }: PlotProp
     setSolo(0);
     compare(next);
   };
-  return <div class={"t10-zone" + (comparison ? " comparing" : "")} role="group" aria-label={t.latency}>
+  const toggleSize = () => {
+    // Moving the slider into a dialog blurs it before focus enters the dialog.
+    switchingSize.current = true;
+    setInlineHeight(enlarged ? 0 : zone.current?.getBoundingClientRect().height ?? 0);
+  };
+  const zoomLabel = enlarged ? t.closePlot : t.expandPlot;
+  const zoom = <button type="button" class="t10-zoom" ref={expand} title={zoomLabel} aria-label={zoomLabel}
+    data-keep-reading="" aria-haspopup={enlarged ? undefined : "dialog"} onMouseDown={e => e.preventDefault()}
+    onClick={toggleSize}>
+    <Icon name={enlarged ? "shrink" : "enlarge"} size={16} />
+  </button>;
+
+  // The dialog and the compact view share a single subscription and cursor.
+  const chart = <>
     <div class="t10-head">
-      <h2>{comparison ? <button class="t10-sample-button t10-exit" type="button" onClick={() => switchMode()}
+      <h2 id={enlarged ? "latency-title" : undefined}>{comparison ? <button class="t10-sample-button t10-exit" type="button" onClick={() => switchMode()}
         aria-label={t.leaveCompare}>{carriers[comparison.carrier-1]}<span aria-hidden="true">×</span></button> : hasData && value ? <button type="button" class="t10-sample-button" aria-expanded={!!samples}
         aria-label={samples ? t.backPlot : t.latency + " · " + t.samples} title={samples ? t.backPlot : t.samples}
         onMouseDown={e => e.preventDefault()}
@@ -210,6 +232,7 @@ export function LatencyPlot({ nodeId, nodes, clock, eventAt, initial }: PlotProp
         <span>{scaleLabel}</span>
       </button>}
       <Period range={range} set={r => { setReport(undefined); setRange(r); storageSet(RANGE_PREF, r); }} />
+      {!enlarged && !samples && zoom}
     </div>
     {hasData && value ? <div class="t10-body">
       {samples && <ProbeTools data={samples.data} nodeId={nodeId} range={range} nodes={nodes} choose={switchMode}>
@@ -231,7 +254,8 @@ export function LatencyPlot({ nodeId, nodes, clock, eventAt, initial }: PlotProp
         })}
       </div>
       <div class="t10-plot-shell">
-        <div ref={control} class="t10-plot" {...props} aria-label={t.scrub} aria-valuetext={time + " " + text}>
+        <div ref={control} class="t10-plot" {...props} onBlur={() => { if (!switchingSize.current) clear(); }}
+          aria-label={t.scrub} aria-valuetext={time + " " + text}>
           {axis[3] !== undefined && <i class="t10-upper" aria-hidden="true"
             style={{ top: yAt(axis[3],axis) + "%", bottom: 100 - yAt(axis[2],axis) + "%" }} />}
           <LossBands spans={spans} count={value.count} active={active} />
@@ -264,5 +288,15 @@ export function LatencyPlot({ nodeId, nodes, clock, eventAt, initial }: PlotProp
       {failed ? <span>{t.failed} <button type="button" class="btn sm" onClick={retry}>{common().retry}</button></span> :
         latest === null ? t.noMatch : !value ? t.loading : lines.some(r => r.enabled) ? t.noSamples : t.noTargets}
     </div>}
+  </>;
+  return <div ref={zone} class={"t10-zone" + (comparison ? " comparing" : "")}
+    style={enlarged ? { height: inlineHeight + "px" } : undefined} role="group" aria-label={t.latency}>
+    {enlarged ? <Modal class="t10-large" labelledBy="latency-node latency-title" onCancel={toggleSize}>
+      <div class="t10-caption">
+        <strong id="latency-node">{nodes.find(n => n.id === nodeId)?.name ?? nodeId}</strong>
+        {zoom}
+      </div>
+      {chart}
+    </Modal> : chart}
   </div>;
 }

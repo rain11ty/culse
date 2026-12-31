@@ -386,3 +386,59 @@
 .inspect-link:hover,.inspect-link:focus-visible {text-decoration-color:currentColor}
 .inspect-time {display:flex;flex-wrap:wrap;gap:5px 12px;align-items:center;font-size:12px;color:var(--ink-2);font-variant-numeric:tabular-nums}
 .inspect-time button {margin-left:auto}
+
+/* Expand the existing chart without changing the layout below it. */
+.t10-zoom {
+  display:inline-grid;place-items:center;flex:none;width:28px;height:28px;padding:0;
+  border:0;border-radius:7px;background:none;color:var(--ink-2);cursor:pointer
+}
+.t10-zoom:hover,.t10-zoom:focus-visible {background:var(--surface-2);color:var(--ink)}
+.t10-head .t10-time {margin-left:auto}
+.t10-large {
+  margin:auto;padding:clamp(14px,2.5vw,32px);width:min(1200px,96vw);max-width:none;
+  max-height:96dvh;border:1px solid var(--line);border-radius:16px;background:var(--surface);
+  color:var(--ink);font:inherit;container-type:inline-size;overscroll-behavior:contain;
+  box-shadow:0 16px 60px #0002;--pad:43px
+}
+.t10-large::backdrop {background:color-mix(in srgb,var(--ink) 25%,transparent)}
+html:has(.t10-large[open]) {overflow:hidden}
+.t10-caption {display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:16px}
+.t10-caption strong {font-size:16px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.t10-caption .t10-zoom {width:34px;height:34px;background:var(--surface-2)}
+.t10-large :is(.t10-body,.t10-blank) {--plot-h:clamp(148px,calc(86dvh - 228px),540px)}
+.t10-large .t10-legend {margin-block:16px}
+.t10-large .t10-level span {font-size:12px}
+.t10-large .t10-ticks {font-size:12px}
+@container(max-width:560px){
+  .t10-head .t10-scale span {display:none}
+  .t10-head {gap:3px}
+}
+@container(max-width:365px){
+  .t10-head .t10-zoom {width:24px}
+  .t10-head .t10-time .seg>button {min-width:28px;padding-inline:4px}
+}
+@container(max-width:320px){
+  .t10-head:has(.t10-zoom) h2 small {display:none}
+  .t10-head:has(.t10-zoom) {gap:1px}
+  .t10-head .t10-choose {padding-inline:2px}
+}
+@media(max-width:600px){
+  .t10-large {width:100vw;max-height:100dvh;border:0;border-radius:0;padding:16px 12px;--pad:34px}
+  .t10-large .t10-level span {font-size:10px}
+  .t10-large .t10-legend {margin-block:10px}
+  .t10-caption {margin-bottom:10px}
+}
+@media(max-height:480px){
+  .t10-large {padding-block:8px;max-height:100dvh}
+  .t10-caption {margin-bottom:4px}
+  .t10-large .t10-legend {margin-block:4px}
+  .t10-large :is(.t10-body,.t10-blank) {--plot-h:max(116px,calc(100dvh - 190px))}
+}
+
+@container(max-width:300px){
+  .t10-head .t10-time .seg {gap:0;padding-inline:2px}
+  .v10 .t10-head .t10-time .seg>button {min-width:24px;padding-inline:2px}
+  .v10 .t10-head .t10-time .t10-choose.longer {padding-inline:2px;gap:0}
+  .t10-head .t10-choose {min-width:22px}
+  .t10-head .t10-scale {min-width:20px;padding-inline:1px}
+}

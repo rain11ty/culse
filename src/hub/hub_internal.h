@@ -307,6 +307,7 @@ bool hub_notify_renewal(culse_hub_t *hub, const culse_node_cfg_t *n, unsigned da
 bool hub_parse_fx(const char *xml, const char *today, culse_fx_t *snapshot);
 void hub_update_fx(culse_hub_t *hub, int64_t now, bool schedule);
 /* observations.c */
+void hub_resume_observation(culse_node_live_t *lv, const culse_node_seen_t *row, int64_t now, uint64_t ms);
 void hub_observe_reconnect(culse_hub_t *hub, culse_node_live_t *lv, int64_t now, uint64_t ms);
 void hub_observe(culse_hub_t *hub, culse_node_live_t *lv, int64_t now, uint64_t ms,
                  const char *boot, bool disconnect, bool checkpoint);

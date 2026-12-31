@@ -1,4 +1,4 @@
-"""Verify a detached Culse 9/10 database without modifying it or printing private fields."""
+"""Verify a detached Culse 9/10/11 database without modifying it or printing private fields."""
 import hashlib
 import json
 import os
@@ -55,7 +55,7 @@ def inspect(path):
         db.execute("PRAGMA trusted_schema=OFF")
         db.execute("PRAGMA query_only=ON")
         version = db.execute("PRAGMA user_version").fetchone()[0]
-        if version not in (9, 10):
+        if version not in (9, 10, 11):
             raise InvalidCopy("unsupported Culse schema; no migration was attempted")
         if db.execute("PRAGMA integrity_check(1)").fetchone() != ("ok",):
             raise InvalidCopy("integrity check failed")
@@ -69,6 +69,12 @@ def inspect(path):
         node_id = ("traffic_ledger", "traffic_1h", "metrics_1m", "metrics_10m",
                    "metrics_1h", "ping_1m", "ping_1h")
         tables = ("nodes", "settings", "ping_targets", "alert_events", "fx_snapshot") + node + node_id
+        streak = {"online_since", "online_boot"}
+        columns = {col[1].lower() for col in db.execute("PRAGMA table_xinfo(nodes)")}
+        if version < 11 and columns & streak:
+            raise InvalidCopy("schema conflicts with version 11 migration")
+        if version == 11 and not streak <= columns:
+            raise InvalidCopy("incomplete schema for version 11")
         if version == 9:
             check_v9(db)
         else:

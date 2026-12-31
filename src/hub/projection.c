@@ -404,7 +404,9 @@ static char *project_state(culse_hub_t *hub, bool is_admin, bool include_ping_hi
             if (lv->observation.down) {
                 yyjson_mut_obj_add_uint(doc, no, "offline_sec", (uint64_t)(now-lv->observation.start));
             } else if (online && lv->last_metric_ms && now-lv->observation.sample < 10) {
-                yyjson_mut_obj_add_uint(doc, no, "online_sec", (uint64_t)(now-lv->observation.start));
+                int64_t since = lv->observation.online_since;
+                if (since <= 0 || since > lv->observation.start) since = lv->observation.start;
+                yyjson_mut_obj_add_uint(doc, no, "online_sec", (uint64_t)(now-since));
             }
         }
         if (lv && lv->today_start == hub_window_start(now, 1, 8)) {

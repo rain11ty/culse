@@ -5675,6 +5675,47 @@ static void test_last_seen_and_start_grace(void) {
     culse_hub_destroy(hub);
 
 #if CULSE_HAVE_SQLITE3
+    /* Recreate an older installation with a recent shutdown, including
+     * its independently persisted boot identity. */
+    bool upgrade = sqlite3_libversion_number() >= 3035000;
+    if (upgrade) {
+        raw_exec(db_path,
+            "ALTER TABLE nodes DROP COLUMN online_since;"
+            "ALTER TABLE nodes DROP COLUMN online_boot;"
+            "UPDATE nodes SET access_state=0 WHERE id='seen-1';"
+            "INSERT INTO availability(node,start,stop,online)"
+            " SELECT id,last_seen-7200,last_seen,1 FROM nodes WHERE id='seen-1';"
+            "INSERT INTO traffic_ledger(node_id,cycle_key,rx_bytes,tx_bytes,last_raw_rx,last_raw_tx,boot_id,iface_hash)"
+            " VALUES('seen-1',202612,0,0,0,0,'boot',1);"
+            "PRAGMA user_version=10;");
+    }
+    /* Keep the displayed streak across multiple observer restarts, but
+     * never extend the measured availability interval into the blind gap. */
+    for (int round=0; round<3; ++round) {
+        assert(culse_hub_create(ini_path, &hub) == CULSE_OK);
+        culse_node_live_t *live = culse_hub_find_live(hub, "seen-1", false);
+        assert(live && !live->observation.start);
+        int64_t current = culse_now_utc_sec();
+        uint64_t mono = culse_now_mono_ms();
+        live->presence = CULSE_NODE_ONLINE;
+        live->last_seen_utc = current;
+        live->last_metric_ms = mono;
+        live->has_metrics = true;
+        hub_observe(hub, live, current, mono, "boot", false, false);
+        if (!round && !upgrade) {
+            hub_first_report(hub, hub_find_node_cfg(hub, "seen-1"));
+            live->observation.online_since = ls - 7200;
+        }
+        assert(live->observation.online_since == ls - 7200 && live->observation.start == current);
+        char *view = culse_proj_state_json(hub, false);
+        int64_t streak = 0;
+        assert(view && state_node_int(view, "seen-1", "online_sec", &streak) && streak >= 7200);
+        assert(!strstr(view, "online_boot"));
+        free(view);
+        culse_hub_destroy(hub);
+        assert(raw_int(db_path, "SELECT online_since FROM nodes WHERE id='seen-1'") == ls-7200);
+        if (round==2) ls = current;
+    }
     /* After a restart the time is still known */
     hub = NULL;
     assert(culse_hub_create(ini_path, &hub) == CULSE_OK);

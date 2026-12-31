@@ -434,6 +434,19 @@ static bool migrate_v10(sqlite3 *conn) {
         "adding short-lived probe detail, billing units and bounded administrator history");
 }
 
+/* A v10 shutdown saved its last observed interval and traffic boot ID.
+ * Only carry those across a short upgrade with a fresh, online tail. */
+static bool migrate_v11(sqlite3 *conn) {
+    return exec_logged(conn,
+        "ALTER TABLE nodes ADD COLUMN online_since INTEGER NOT NULL DEFAULT 0;"
+        "ALTER TABLE nodes ADD COLUMN online_boot TEXT NOT NULL DEFAULT '';"
+        "UPDATE nodes SET online_since=coalesce((SELECT CASE WHEN online=1 AND stop>=nodes.last_seen-10"
+        " THEN start END FROM availability WHERE node=nodes.id ORDER BY start DESC LIMIT 1),0),"
+        " online_boot=coalesce((SELECT boot_id FROM traffic_ledger WHERE node_id=nodes.id),'')"
+        " WHERE access_state=0 AND strftime('%s','now')-last_seen BETWEEN 0 AND 29;",
+        "retaining verified online streaks across Hub restarts");
+}
+
 /*
  * The schema version lives in PRAGMA user_version; 0 is a new file or one written before versions
  * existed. Opening a database runs every step above its version in order, each in a transaction of
@@ -460,6 +473,7 @@ static const migration_t k_migrations[] = {
     { "monitoring policies",     migrate_monitoring },
     { "node operations",         migrate_operations },
     { "security and monitoring", migrate_v10 },
+    { "online streaks",          migrate_v11 },
 };
 
 _Static_assert(sizeof(k_migrations) / sizeof(k_migrations[0]) == CULSE_STORAGE_SCHEMA_VERSION,
@@ -1869,12 +1883,14 @@ culse_err_t culse_storage_last_seen_save(culse_storage_t *db, const culse_node_s
     if (n == 0U) return CULSE_OK;
     if (sqlite3_exec(db->conn, "BEGIN IMMEDIATE;", NULL, NULL, NULL) != SQLITE_OK) return CULSE_ERR_IO;
     sqlite3_stmt *st = NULL;
-    bool ok = sqlite3_prepare_v2(db->conn, "UPDATE nodes SET last_seen=?2 WHERE id=?1;", -1, &st, NULL) == SQLITE_OK;
+    bool ok = sqlite3_prepare_v2(db->conn, "UPDATE nodes SET last_seen=?2,online_since=?3,online_boot=?4 WHERE id=?1;", -1, &st, NULL) == SQLITE_OK;
     for (size_t i = 0; ok && i < n; i++) {
         sqlite3_reset(st);
         sqlite3_bind_text(st, 1, rows[i].node_id, -1, SQLITE_TRANSIENT);
-        sqlite3_bind_int64(st, 2, rows[i].last_seen);
-        ok = (sqlite3_step(st) == SQLITE_DONE);
+        ok = sqlite3_bind_int64(st, 2, rows[i].last_seen) == SQLITE_OK &&
+             sqlite3_bind_int64(st, 3, rows[i].online_since) == SQLITE_OK &&
+             sqlite3_bind_text(st, 4, rows[i].online_boot, -1, SQLITE_TRANSIENT) == SQLITE_OK &&
+             sqlite3_step(st) == SQLITE_DONE;
     }
     sqlite3_finalize(st);
     if (!ok || sqlite3_exec(db->conn, "COMMIT;", NULL, NULL, NULL) != SQLITE_OK) {
@@ -1888,15 +1904,18 @@ culse_err_t culse_storage_last_seen_save(culse_storage_t *db, const culse_node_s
 culse_err_t culse_storage_last_seen_each(culse_storage_t *db, culse_last_seen_fn fn, void *ud) {
     if (db == NULL || db->conn == NULL || fn == NULL) return CULSE_ERR_INVAL;
     sqlite3_stmt *st = NULL;
-    if (sqlite3_prepare_v2(db->conn, "SELECT id,last_seen FROM nodes WHERE last_seen>0 ORDER BY rowid;",
+    if (sqlite3_prepare_v2(db->conn, "SELECT id,last_seen,online_since,online_boot FROM nodes WHERE last_seen>0 ORDER BY rowid;",
                            -1, &st, NULL) != SQLITE_OK) {
         return CULSE_ERR_IO;
     }
     int rc;
     while ((rc = sqlite3_step(st)) == SQLITE_ROW) {
-        const unsigned char *id = sqlite3_column_text(st, 0);
-        if (!id) break;
-        fn((const char *)id, sqlite3_column_int64(st, 1), ud);
+        culse_node_seen_t row = {0};
+        if (!col_text(st, 0, row.node_id, sizeof(row.node_id)) ||
+            !col_text(st, 3, row.online_boot, sizeof(row.online_boot))) break;
+        row.last_seen = sqlite3_column_int64(st, 1);
+        row.online_since = sqlite3_column_int64(st, 2);
+        fn(&row, ud);
     }
     sqlite3_finalize(st);
     return rc == SQLITE_DONE ? CULSE_OK : CULSE_ERR_IO;

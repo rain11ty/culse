@@ -112,6 +112,14 @@ for (const lang of languages) describe(`node monitoring [${lang}]`, () => {
         return n.offsetWidth > 0 && n.parentElement.scrollWidth <= n.parentElement.clientWidth + 1 &&
           [...n.children].every(c => c.scrollWidth <= c.clientWidth+1);`), "numbered loss labels fit at "+w);
     }
+    await click(".t10-zoom");
+    await expectCount(".t10-large .t10-stroke",3);
+    await expectCount(".t10-large .t10-loss-note span",3);
+    await click(".t10-large .t10-legend-key.lane1");
+    await expectCount(".t10-large .t10-stroke",1);
+    await click(".t10-large .t10-zoom");
+    await expectCount(".t10-large",0);
+    await expectCount(".comparing .t10-stroke",1);
     await click(".t10-exit");
     await expectCount(".t10-stroke",3);
     await click(".t10-time .seg button:first-of-type");
@@ -845,6 +853,47 @@ for (const lang of languages) describe(`node monitoring [${lang}]`, () => {
     }
   });
 
+  test("enlarged latency shares the existing chart, pinned values, period and focus", async () => {
+    hub.reset();
+    await open("/node/de-01",".t10-zoom",1280);
+    const dimensions = () => page.eval(`return [".net-pane",".t10-zone",".t10-plot"].map(q=>document.querySelector(q).offsetHeight)`);
+    const escape = async () => {
+      for (const type of ["keyDown","keyUp"]) await page.send("Input.dispatchKeyEvent",
+        { type, key:"Escape", code:"Escape", windowsVirtualKeyCode:27 });
+    };
+    for (const [width,height] of [[1280,880],[390,844],[320,660],[846,390]]) {
+      await page.setViewport(width,height,1);
+      await page.eval("document.querySelector('.t10-plot').focus()");
+      await page.send("Input.dispatchKeyEvent",{ type:"keyDown",key:"End",code:"End",windowsVirtualKeyCode:35 });
+      await find(".t10-stamp");
+      const before = await dimensions(), pinned = await text(".t10-stamp");
+      await click(".t10-zoom");
+      await find(".t10-large[open] .t10-plot");
+      await expectCount(".t10-plot",1);
+      await expectCount(".t10-large .t10-stroke",3);
+      await find(".t10-large .t10-stamp");
+      assert.equal(await text(".t10-stamp"),pinned);
+      const after = await dimensions();
+      assert.deepEqual(after.slice(0,2),before.slice(0,2));
+      assert.ok(after[2]>before[2]);
+      assert.ok(await page.eval(`const el=document.querySelector('dialog');
+        return el.scrollWidth<=el.clientWidth+1 && el.getBoundingClientRect().bottom<=innerHeight+1;`));
+      await click(".t10-large .t10-time .seg button:first-of-type");
+      await find(".t10-ticks.span-1h");
+      await click(".t10-large .t10-legend-key.lane1");
+      await expectCount(".t10-stroke",1);
+      await escape();
+      await expectCount(".t10-large",0);
+      await find(".t10-zone .t10-zoom:focus");
+      await find(".t10-ticks.span-1h");
+      await expectCount(".t10-stroke",1);
+      await click(".t10-legend-key.lane1");
+      await expectCount(".t10-stroke",3);
+      assert.deepEqual(await dimensions(),before);
+      await checkWidth();
+    }
+  });
+
   test("isolated latency peaks retain their readings and can return to a linear scale without reflow", async () => {
     hub.reset();
     const series = [1,2,3].map(carrier => ({
@@ -881,6 +930,15 @@ for (const lang of languages) describe(`node monitoring [${lang}]`, () => {
       await expectCount(".t10-level",5);
       assert.deepEqual(await layout(),baseline);
     }
+    await select(".t10-choose",2); // 30m uses the extra period label.
+    await find(".t10-choose.longer");
+    assert.ok(await page.eval("const h=document.querySelector('.t10-head');return h.scrollWidth<=h.clientWidth+1"));
+    await click(".t10-zoom");
+    await find(".t10-large .t10-upper");
+    await click(".t10-large .t10-scale");
+    await expectCount(".t10-large .t10-upper",0);
+    await click(".t10-large .t10-zoom");
+    await find(".t10-choose.longer");
     await click(".t10-legend-key.lane1");
     await expectCount(".t10-stroke",1);
     await expectCount(".t10-level",7);

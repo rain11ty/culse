@@ -147,7 +147,7 @@ typedef struct {
 } culse_traffic_ledger_t;
 
 /* The schema this build writes, kept in the file as PRAGMA user_version */
-#define CULSE_STORAGE_SCHEMA_VERSION 10
+#define CULSE_STORAGE_SCHEMA_VERSION 11
 
 /* Notification history holds only structured, non-secret metadata. */
 #define CULSE_EVENT_LIMIT 500U
@@ -310,11 +310,13 @@ uint64_t culse_storage_disk_bytes(const culse_storage_t *db);
 typedef struct {
     char    node_id[32];
     int64_t last_seen;
+    int64_t online_since;
+    char online_boot[48];
 } culse_node_seen_t;
 /* Writes the times in one transaction; a node that no longer exists is skipped. */
 culse_err_t culse_storage_last_seen_save(culse_storage_t *db, const culse_node_seen_t *rows, size_t n);
 /* Calls fn for every node that has reported at least once, in creation order. */
-typedef void (*culse_last_seen_fn)(const char *node_id, int64_t last_seen, void *ud);
+typedef void (*culse_last_seen_fn)(const culse_node_seen_t *row, void *ud);
 culse_err_t culse_storage_last_seen_each(culse_storage_t *db, culse_last_seen_fn fn, void *ud);
 
 /*

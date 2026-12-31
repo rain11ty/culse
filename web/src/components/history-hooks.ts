@@ -104,6 +104,8 @@ export function useScrubber<T>(latest: T, size: (window: T) => number, key: stri
   useEffect(() => {
     if (pinned < 0) return;
     const dismiss = (e: PointerEvent) => {
+      const owner = control.current?.closest(".t10-zone");
+      if (owner && e.target instanceof Element && owner.contains(e.target) && e.target.closest("[data-keep-reading]")) return;
       if (!control.current?.contains(e.target as Node)) clear();
     };
     document.addEventListener("pointerdown", dismiss, true);
@@ -130,7 +132,10 @@ export function useScrubber<T>(latest: T, size: (window: T) => number, key: stri
     },
     onPointerLeave: () => preview(-1), onPointerCancel: clear, onBlur: clear,
     onKeyDown(e) {
-      if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); clear(); return; }
+      if (e.key === "Escape") {
+        if (pinned < 0 && e.currentTarget.closest("dialog")) return;
+        e.preventDefault(); e.stopPropagation(); clear(); return;
+      }
       const i = at < 0 ? count - 1 : at;
       const keys: Record<string, number> = { Home: 0, End: count - 1, ArrowLeft: i - 1, ArrowDown: i - 1, ArrowRight: i + 1, ArrowUp: i + 1 };
       if (!Object.hasOwn(keys, e.key)) return;
