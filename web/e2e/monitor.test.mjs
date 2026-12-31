@@ -834,11 +834,11 @@ for (const lang of languages) describe(`node monitoring [${lang}]`, () => {
           carrier === 1 ? (i >= 60-slow ? 610 : 160) : carrier === 2 ? 210 : 190])
       }));
       hub.setLatency({start:Date.UTC(2026,11,21,15)/1000 + slow*60,step:60,count:60,series});
-      await open("/node/de-01",".t10-upper.gap",390);
+      await open("/node/de-01",".t10-upper",390);
       await expectCount(".t10-level",5);
       const before = await text(".t10-legend");
       await click(".t10-scale");
-      await expectCount(".t10-level",3);
+      await expectCount(".t10-level",6);
       assert.equal(await text(".t10-legend"),before);
       await click(".t10-scale");
       await expectCount(".t10-level",5);
@@ -856,7 +856,7 @@ for (const lang of languages) describe(`node monitoring [${lang}]`, () => {
     }));
     hub.setLatency({start: Date.UTC(2026,11,21,15) / 1000, step:60, count:60, series});
     await open("/node/de-01",".t10-plot",1280);
-    await expectCount(".t10-level",4);
+    await expectCount(".t10-level",5);
     const layout = () => page.eval(`return [".net-pane",".t10-zone",".t10-plot",".t10-scale",".t10-time"].map(q=>{
       const el=document.querySelector(q); return [el.offsetLeft, el.offsetHeight, el.offsetWidth];
     })`);
@@ -874,16 +874,17 @@ for (const lang of languages) describe(`node monitoring [${lang}]`, () => {
       assert.deepEqual(await layout(),baseline);
       await page.eval("document.querySelector('.t10-plot').dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));");
       await click(".t10-scale");
-      await expectCount(".t10-level",3);
+      await expectCount(".t10-level",6);
       assert.equal(await text(".t10-legend"),average);
       assert.deepEqual(await layout(),baseline);
       await click(".t10-scale");
-      await expectCount(".t10-level",4);
+      await expectCount(".t10-level",5);
       assert.deepEqual(await layout(),baseline);
     }
     await click(".t10-legend-key.lane1");
     await expectCount(".t10-stroke",1);
-    await expectCount(".t10-level",3);
+    await expectCount(".t10-level",7);
+    assert.deepEqual(await page.eval("return [...document.querySelectorAll('.t10-level span')].map(el=>Number(el.textContent))"), [0,50,100,150,200,250,300]);
     await expectCount(".t10-scale",0);
   });
 

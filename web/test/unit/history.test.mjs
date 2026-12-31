@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
-  availability, bucketTone, latencyAxis, latencyPath, latencyRanges, latencySeries, loss, lossSpans, spanReading, percent, yAt
+  availability, bucketTone, latencyAxis, latencyLevels, latencyPath, latencyRanges, latencySeries, loss, lossSpans, spanReading, percent, yAt
 } from "../../src/history.ts";
 import { beijingDay, nodeGroups, renewalWindow, summarizeCosts, trafficPair } from "../../src/overview.ts";
 
@@ -69,7 +69,7 @@ test("loss and missing measurements both break a polyline, zero RTT is a real sa
   const { points } = history([[0,1,1,0], [1,1,1,1], [2,1,0,null], [3,1,1,3], [5,1,1,5000]])[1];
   const axis = latencyAxis(points);
   assert.equal(axis[0], 0);
-  assert.ok(axis[2] >= 5000);
+  assert.ok(axis.at(-1) >= 5000);
   const path = latencyPath(points, axis);
   assert.equal(path.replace(/[^ML]/g, ""), "MLMM");
   assert.doesNotMatch(path, /NaN|Infinity/);
@@ -85,7 +85,8 @@ test("a few high latencies share a labelled upper scale without flattening the b
   const axis = latencyAxis(points);
   assert.equal(axis.length, 4);
   assert.ok(axis[0] <= 152 && axis[2] >= 228 && axis[2] < 680 && axis[3] >= 1231);
-  assert.ok(yAt(152, axis) - yAt(228, axis) > 40);
+  assert.equal(yAt(300, axis), 28);
+  assert.ok(yAt(152, axis) - yAt(228, axis) > 16);
   assert.ok(yAt(680, axis) > yAt(1196, axis) && yAt(1196, axis) > yAt(1231, axis));
   assert.equal(yAt(axis[0], axis), 94);
   assert.equal(yAt(axis[3], axis), 6);
@@ -96,30 +97,42 @@ test("a few high latencies share a labelled upper scale without flattening the b
   assert.deepEqual(points, saved);
 });
 
-test("a sustained slow lane preserves both scales across the 36 to 37 minute boundary", () => {
-  for (const minutes of [35,36,37,45,60]) {
-    const points = readings(Array.from({length:180}, (_,i) =>
-      i < minutes ? 590 + i % 41 : i < 60 ? 160 : i < 120 ? 210 : 190));
-    const axis = latencyAxis(points);
-    assert.equal(axis.length, 5);
-    assert.ok(points.every(p => p.ms <= axis[2] || p.ms >= axis[3]));
-    const separation = yAt(190,axis) - yAt(210,axis);
-    assert.ok(separation > 9);
-    assert.ok(Math.abs(separation - (yAt(600,axis)-yAt(620,axis))) < 1e-6);
-    assert.equal(latencyAxis(points,true).length, 3);
+test("stable latency stays on the same zero-based 50 ms grid, even without answers", () => {
+  for (const values of [[], [null], [0], [128.9, 150.8], [299, 300]]) {
+    const axis = latencyAxis(readings(values));
+    assert.deepEqual(latencyLevels(axis), [0, 50, 100, 150, 200, 250, 300]);
+    assert.equal(yAt(0, axis), 94);
+    assert.equal(yAt(150, axis), 50);
+    assert.equal(yAt(300, axis), 6);
   }
 });
 
-test("ordinary, sparse and gradually increasing readings keep a linear scale", () => {
-  for (const readingsMs of [[], [null,null], [0,0,0], [4,4,4,4,700],
-    [150,160,170,180,190,200,210,220,230,240],
-    [150,170,201,270,315,450,510,640,720,780,800,805]]) {
-    const ps = readings(readingsMs);
-    const axis = latencyAxis(ps);
-    assert.equal(axis.length, 3);
-    for (const {ms} of ps) if (ms !== null) assert.ok(yAt(ms, axis) >= 6 && yAt(ms, axis) <= 94);
+test("headroom expands in steps and compression starts at 600 ms without clipping", () => {
+  for (const [peak, top] of [[300.1,350],[400,400],[450.1,500],[599.9,600],[600,600],
+    [610,650],[1000,1000],[1000.1,1100],[1231,1300],[5000,5000]]) {
+    const ps = readings([140, null, peak]);
+    for (const linear of [true, false]) {
+      const axis = latencyAxis(ps, linear);
+      const levels = latencyLevels(axis);
+      assert.equal(axis.at(-1), top);
+      if (peak >= 600 && !linear) assert.deepEqual(levels, [0,100,200,300,top]);
+      else assert.equal(axis.length, 3);
+      assert.ok(levels.every((v,i) => !i || yAt(v,axis) < yAt(levels[i-1],axis)));
+      assert.ok(yAt(peak,axis) >= 6);
+      assert.equal(yAt(top,axis), 6);
+    }
   }
-  assert.equal(latencyAxis(readings([0,0,0,0,0,0,0,0,0,750])).length, 5);
+});
+
+test("a sustained slow lane uses the same scale as a short spike", () => {
+  for (const minutes of [1,35,36,37,45,60]) {
+    const points = readings(Array.from({length:180}, (_,i) =>
+      i < minutes ? 610 : i < 60 ? 160 : i < 120 ? 210 : 190));
+    const axis = latencyAxis(points);
+    assert.deepEqual(latencyLevels(axis), [0,100,200,300,650]);
+    assert.ok(yAt(190,axis) > yAt(210,axis));
+    assert.ok(yAt(610,axis) < yAt(300,axis));
+  }
 });
 
 test("the smooth path visits every reading without overshooting or crossing gaps", () => {

@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "preact/hooks";
 import { api } from "../api";
 import { fmtLoss } from "../format";
-import { latencyAxis, latencyPath, latencyRanges, latencySeries, loss, lossSpans, observed, spanReading, yAt, type LatencyAxis, type LossSpan, type Reading } from "../history";
+import { latencyAxis, latencyLevels, latencyPath, latencyRanges, latencySeries, loss, lossSpans, observed, spanReading, yAt, type LatencyAxis, type LossSpan, type Reading } from "../history";
 import { historyLabels } from "../i18n/history";
 import { overview } from "../i18n/overview";
 import { common } from "../i18n/common";
@@ -167,8 +167,7 @@ export function LatencyPlot({ nodeId, nodes, clock, eventAt, initial }: PlotProp
   }, [visible]);
   const axis = linear ? scales.full : scales.auto;
   const scaleLabel = linear ? t.linear : t.split;
-  const scaleHelp = linear ? t.toSplit : scales.auto.length === 5
-    ? t.gapToLinear(scales.auto[2], scales.auto[3]) : t.toLinear(scales.auto[2]);
+  const scaleHelp = linear ? t.toSplit : t.toLinear(scales.auto[2]);
   const spans = useMemo(() => lossSpans(visible), [visible]);
   const synced = useSharedTime(clock, "latency");
   const external = latencyAt(value, synced ?? eventAt);
@@ -233,10 +232,10 @@ export function LatencyPlot({ nodeId, nodes, clock, eventAt, initial }: PlotProp
       </div>
       <div class="t10-plot-shell">
         <div ref={control} class="t10-plot" {...props} aria-label={t.scrub} aria-valuetext={time + " " + text}>
-          {axis.length !== 3 && <i class={axis.length === 5 ? "t10-upper gap" : "t10-upper"} aria-hidden="true"
+          {axis[3] !== undefined && <i class="t10-upper" aria-hidden="true"
             style={{ top: yAt(axis[3],axis) + "%", bottom: 100 - yAt(axis[2],axis) + "%" }} />}
           <LossBands spans={spans} count={value.count} active={active} />
-          {axis.map(v => <div key={v} class="t10-level" style={{ top: yAt(v, axis) + "%" }}><span>{v}</span></div>)}
+          {latencyLevels(axis).map(v => <div key={v} class="t10-level" style={{ top: yAt(v, axis) + "%" }}><span>{v}</span></div>)}
           {at >= 0 && <i class="t10-marker" style={{ left: x(at, value.count) }} />}
           {visible.map(r => <Stroke key={r.carrier} row={r} axis={axis} at={at} />)}
           <Axes data={value} range={range} />

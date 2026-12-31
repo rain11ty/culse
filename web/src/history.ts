@@ -90,71 +90,28 @@ export function latencySeries(h: LatencyHistory) {
   });
 }
 
-/** Linear ticks, a compressed tail, or two equal-scale bands separated by an empty gap. */
-type Ticks = [number, number, number];
-export type LatencyAxis = Ticks | [...Ticks, number] | [...Ticks, number, number];
-
-function linearAxis(lo: number, hi: number, minStep = 5): Ticks {
-  const mid = Math.round((hi + lo) / 10) * 5;
-  const needed = Math.max(minStep, hi - mid, mid - lo, (hi - lo) * 0.56);
-  const step = [5,10,15,20,25,30,40,50,60,80,100,150,200,250,500,750,1000]
-    .find(n => n >= needed) ?? Math.ceil(needed / 100) * 100;
-  const base = Math.max(0, mid - step);
-  return [base, base + step, base + 2 * step];
-}
-
-/** Look for an unoccupied interval, independent of how many samples are
- * above it. Leave room for two labels on top and three below the break. */
-function gapAxis(values: number[]): LatencyAxis | undefined {
-  const lo = values[0], hi = values[values.length - 1];
-  let split = 0, gap = 0;
-  for (let i = 1; i < values.length; i++) {
-    const width = values[i] - values[i-1];
-    if (width > gap) { gap = width; split = i; }
-  }
-  if (gap < Math.max(50, (hi - lo) * .52)) return;
-  const first = values[split], center = Math.round((first + hi) / 20) * 10;
-  const pad = Math.max(30, Math.ceil((Math.max(hi - center, center - first) + 6) / 10) * 10);
-  const body = linearAxis(lo, values[split-1], pad * .65);
-  const half = Math.max(pad, Math.ceil((body[2] - body[0]) / 8));
-  if (center - half - body[2] < 50) return;
-  return [...body, center - half, center + half];
-}
+/** A stable zero baseline keeps small changes comparable as the window rolls.
+ * When the peak doubles the normal range, reserve the top quarter for spikes. */
+const normalMax = 300;
+export type LatencyAxis = [number, number, number, number?];
 
 export function latencyAxis(points: Reading[], linear = false): LatencyAxis {
-  const values = points.flatMap(v => v.ms === null ? [] : [v.ms]);
-  if (!values.length) return [0, 50, 100];
-  const lo = Math.min(...values), hi = Math.max(...values);
-  if (!linear && values.length >= 8) {
-    values.sort((a, b) => a - b);
-    const separated = gapAxis(values);
-    if (separated) return separated;
-    // Widely scattered spikes can lack a single dominant empty interval.
-    // Prefer the widest gap relative to the spread below it.
-    let cutoff = hi, best = 1;
-    for (let i = Math.ceil(values.length * .8); i < values.length; i++) {
-      const last = values[i-1];
-      const gap = (values[i] - last) / Math.max(30, last - lo);
-      if (gap > best) { best = gap; cutoff = last; }
-    }
-    const body = linearAxis(lo, cutoff);
-    if (hi - body[2] >= 1.5 * (body[2] - body[0])) {
-      const unit = 10 ** (Math.floor(Math.log10(hi)) - 1);
-      return [...body, Math.ceil(hi / unit) * unit];
-    }
-  }
-  return linearAxis(lo, hi);
+  let peak = 0;
+  for (const { ms } of points) if (ms !== null && ms > peak) peak = ms;
+  const unit = peak > 1000 ? 100 : 50;
+  const top = Math.max(normalMax, Math.ceil(peak / unit) * unit);
+  return !linear && peak >= 2 * normalMax
+    ? [0, normalMax / 2, normalMax, top]
+    : [0, top / 2, top];
+}
+
+export function latencyLevels([, , knee, top]: LatencyAxis) {
+  if (top !== undefined) return [0, 100, 200, knee, top];
+  const divisions = knee === normalMax ? 6 : 5;
+  return Array.from({ length: divisions + 1 }, (_, i) => knee * i / divisions);
 }
 
 export function yAt(ms: number, axis: LatencyAxis) {
-  if (axis.length === 5) {
-    const [lo, , lower, upper, top] = axis;
-    // Reserve 16% for the hatched break. Both occupied bands use the same slope.
-    const scale = 72 / (lower - lo + top - upper);
-    if (ms <= lower) return 94 - (ms - lo) * scale;
-    if (ms >= upper) return 6 + (top - ms) * scale;
-    return 94 - (lower - lo) * scale - (ms - lower) * 16 / (upper - lower);
-  }
   const [lo, , knee, top] = axis;
   if (top !== undefined && ms > knee) return 28 - (ms - knee) / (top - knee) * 22;
   return 94 - (ms - lo) / (knee - lo) * (top === undefined ? 88 : 66);

@@ -176,11 +176,10 @@
 .t10-plot-shell {min-width:0;position:relative;margin-left:var(--pad);padding-bottom:24px}
 .t10-plot {outline-offset:4px;touch-action:pan-y;cursor:crosshair;user-select:none;-webkit-user-select:none}
 .t10-plot {height:var(--plot-h);position:relative;isolation:isolate}
-.t10-upper {position:absolute;inset-inline:0;background:color-mix(in srgb,var(--ink) 3%,transparent);pointer-events:none}
-.t10-upper.gap {
+.t10-upper {
+  position:absolute;inset-inline:0;pointer-events:none;
   background:repeating-linear-gradient(-45deg,transparent 0 3px,color-mix(in srgb,var(--ink) 5%,transparent) 3px 4px)
 }
-.t10-upper.gap::before {height:3px}
 .t10-upper::before {
   content:"";position:absolute;right:calc(100% + 12px);top:50%;width:9px;height:4px;
   border-block:1px solid var(--ink-3);transform:translateY(-50%) rotate(-22deg)
